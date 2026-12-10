@@ -1,6 +1,3 @@
-> **Status: Parked / Retired**
-> This repository is parked/retired per [avd-ops decision 0034](https://avd-ops.dev/docs/decisions/0034-consolidate-control-planes-and-park-layers.html).
-
 # avd-benchmark
 
 Part of [avd-ops](https://avd-ops.dev/), the open toolkit for Azure Virtual Desktop.
