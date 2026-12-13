@@ -27,4 +27,5 @@ jobs:
       npm-audit: true
       pip-audit: true
       dependency-review: true
-      codeql-languages: 'javascript-typescript,actions'
+      # GitHub CodeQL Default Setup is already active on avd-benchmark.
+      codeql-languages: ''
