@@ -1,0 +1,30 @@
+name: security
+
+# CVE, SAST, dependency review, and SBOM verification via avd-ops (ADR 0038).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '33 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  gates:
+    uses: avd-ops/avd-ops/.github/workflows/reusable-security.yml@bd876608b4d79072e5b1210adf2aee354b567d12 # main
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
+      actions: read
+    with:
+      severity: 'HIGH,CRITICAL'
+      scan-fs: true
+      scan-sbom: true
+      check-sbom-sync: true
+      npm-audit: true
+      pip-audit: true
+      dependency-review: true
+      codeql-languages: 'javascript-typescript,actions'
