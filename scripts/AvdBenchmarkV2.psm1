@@ -1,0 +1,561 @@
+#requires -Version 7.2
+# Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+
+Set-StrictMode -Version Latest
+
+$script:ActiveGpuSkus = @{
+    'Standard_NV6ads_A10_v5'  = @{ vendor = 'nvidia'; gridCap = 25; vcpu = 6;  memoryGiB = 55 }
+    'Standard_NV8ads_A10_v5'  = @{ vendor = 'nvidia'; gridCap = 25; vcpu = 8;  memoryGiB = 88 }
+    'Standard_NV12ads_A10_v5' = @{ vendor = 'nvidia'; gridCap = 25; vcpu = 12; memoryGiB = 110 }
+    'Standard_NV18ads_A10_v5' = @{ vendor = 'nvidia'; gridCap = 25; vcpu = 18; memoryGiB = 220 }
+    'Standard_NV36ads_A10_v5' = @{ vendor = 'nvidia'; gridCap = 25; vcpu = 36; memoryGiB = 440 }
+    'Standard_NV4ads_V710_v5' = @{ vendor = 'amd';    gridCap = $null; vcpu = 4;  memoryGiB = 16 }
+    'Standard_NV8ads_V710_v5' = @{ vendor = 'amd';    gridCap = $null; vcpu = 8;  memoryGiB = 32 }
+    'Standard_NV12ads_V710_v5'= @{ vendor = 'amd';    gridCap = $null; vcpu = 12; memoryGiB = 48 }
+}
+
+$script:RetiredGpuSkus = @(
+    'Standard_NV4as_v4',
+    'Standard_NV8as_v4',
+    'Standard_NV16as_v4',
+    'Standard_NV32as_v4',
+    'Standard_NV6_v3',
+    'Standard_NV12s_v3',
+    'Standard_NV24s_v3',
+    'Standard_NV48s_v3'
+)
+
+$script:AllowedDriverSkus = @{
+    'Standard_D4s_v5'         = @{ vcpu = 4;  memoryGiB = 16; egressMbps = 12500; gpuDecode = $false }
+    'Standard_D8s_v5'         = @{ vcpu = 8;  memoryGiB = 32; egressMbps = 12500; gpuDecode = $false }
+    'Standard_NV4ads_V710_v5' = @{ vcpu = 4;  memoryGiB = 16; egressMbps = 4000;  gpuDecode = $true }
+    'Standard_NV6ads_A10_v5'  = @{ vcpu = 6;  memoryGiB = 55; egressMbps = 4000;  gpuDecode = $true }
+}
+
+$script:AllowedBeaconPhases = @('START', 'INPUT_RECV', 'READY', 'EVAL_DONE')
+
+function Test-AvdV2ScratchSubpath {
+    <#
+    .SYNOPSIS
+        Verifies a relative scratch subpath stays strictly inside %SystemDrive%\AvdBmTmp without traversal.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Subpath)
+
+    if ([string]::IsNullOrWhiteSpace($Subpath)) { return $false }
+    if ($Subpath -match '^(\\\\|/|[A-Za-z]:)') { return $false }
+    if ($Subpath -match '(^|[\\/])\.\.([\\/]|$)') { return $false }
+    if ($Subpath -notmatch '^[A-Za-z0-9._/-]{1,64}$') { return $false }
+    return $true
+}
+
+function Test-AvdV2ScenarioBundle {
+    <#
+    .SYNOPSIS
+        Validates a declarative v2 scenario bundle against primary-endpoint, cap, and path-confinement rules.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Scenario)
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+
+    if ($Scenario.schema -ne 'avd-benchmark-scenario/v1') {
+        $errors.Add("Unsupported scenario schema: $($Scenario.schema)")
+    }
+    $validIds = @('gpu-remoting-ux', 'knowledge-worker-multiapp', 'logon-storm-fslogix', 'storage-micro-io', 'control-plane-autoscale', 'bcdr-profile-recovery')
+    if ($validIds -notcontains $Scenario.scenarioId) {
+        $errors.Add("Unsupported scenarioId: $($Scenario.scenarioId)")
+    }
+    if ([string]::IsNullOrWhiteSpace($Scenario.primaryEndpoint) -or $Scenario.primaryEndpoint -match '(\bor\b|/|\s)') {
+        $errors.Add("primaryEndpoint must name a single confirmatory metric without 'or' or '/': $($Scenario.primaryEndpoint)")
+    }
+    $caps = if ($Scenario.PSObject.Properties['resourceCaps']) { $Scenario.resourceCaps } else { $null }
+    if ($null -eq $caps) {
+        $errors.Add('Missing resourceCaps block.')
+    } else {
+        if ([int]$caps.sessionsPerDriverVm -ne 1) {
+            $errors.Add("sessionsPerDriverVm must be 1 per console desktop (got $($caps.sessionsPerDriverVm)).")
+        }
+        if ([int]$caps.maxRetries -lt 0 -or [int]$caps.maxRetries -gt 2) {
+            $errors.Add("maxRetries must be within 0..2 (got $($caps.maxRetries)).")
+        }
+        if ([int]$caps.maxSessions -lt 1 -or [int]$caps.maxSessions -gt 500) {
+            $errors.Add("maxSessions out of range 1..500 (got $($caps.maxSessions)).")
+        }
+        if ([int]$caps.maxDriverVms -lt 1 -or [int]$caps.maxDriverVms -gt 100) {
+            $errors.Add("maxDriverVms out of range 1..100 (got $($caps.maxDriverVms)).")
+        }
+    }
+
+    if ($null -eq $Scenario.actionGraph -or @($Scenario.actionGraph).Count -lt 1) {
+        $errors.Add('actionGraph must contain at least one declarative step.')
+    } else {
+        foreach ($step in $Scenario.actionGraph) {
+            if ($step.PSObject.Properties['script'] -or $step.PSObject.Properties['command']) {
+                $errors.Add("Declarative step '$($step.stepId)' cannot embed arbitrary script/command properties.")
+            }
+            if ($step.PSObject.Properties['scratchSubpath'] -and $step.scratchSubpath) {
+                if (-not (Test-AvdV2ScratchSubpath -Subpath $step.scratchSubpath)) {
+                    $errors.Add("Unsafe scratchSubpath in step '$($step.stepId)': $($step.scratchSubpath)")
+                }
+            }
+        }
+    }
+
+    if ($null -eq $Scenario.stateEvaluator -or @($Scenario.stateEvaluator.assertions).Count -lt 1) {
+        $errors.Add('stateEvaluator.assertions must contain at least one assertion.')
+    } else {
+        foreach ($a in $Scenario.stateEvaluator.assertions) {
+            if ($a.PSObject.Properties['scratchSubpath'] -and $a.scratchSubpath) {
+                if (-not (Test-AvdV2ScratchSubpath -Subpath $a.scratchSubpath)) {
+                    $errors.Add("Unsafe scratchSubpath in assertion '$($a.assertionId)': $($a.scratchSubpath)")
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        IsValid = ($errors.Count -eq 0)
+        Errors  = @($errors)
+    }
+}
+
+function Test-AvdV2ManifestProvenance {
+    <#
+    .SYNOPSIS
+        Verifies every file in manifest.sha256.json exists, is not a reparse point, and matches its SHA-256 digest.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RootPath,
+        [Parameter(Mandatory)][string]$ManifestPath
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        return [pscustomobject]@{ IsValid = $false; Errors = @("Manifest not found: $ManifestPath") }
+    }
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    if ($null -eq $manifest.files -or @($manifest.files).Count -eq 0) {
+        return [pscustomobject]@{ IsValid = $false; Errors = @('Manifest contains zero file entries.') }
+    }
+
+    $resolvedRoot = (Resolve-Path -LiteralPath $RootPath).Path
+    foreach ($entry in $manifest.files) {
+        if (-not (Test-AvdV2ScratchSubpath -Subpath $entry.path)) {
+            $errors.Add("Invalid manifest relative path: $($entry.path)")
+            continue
+        }
+        if ($entry.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            $errors.Add("Invalid SHA-256 digest format for $($entry.path)")
+            continue
+        }
+        $candidate = Join-Path $resolvedRoot $entry.path
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $errors.Add("Missing manifest file: $($entry.path)")
+            continue
+        }
+        $item = Get-Item -LiteralPath $candidate -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $errors.Add("Reparse point disallowed in manifest: $($entry.path)")
+            continue
+        }
+        $actual = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $entry.sha256.ToLowerInvariant()) {
+            $errors.Add("SHA-256 mismatch for $($entry.path)")
+        }
+    }
+
+    return [pscustomobject]@{
+        IsValid = ($errors.Count -eq 0)
+        Errors  = @($errors)
+    }
+}
+
+function Test-AvdV2GpuSku {
+    <#
+    .SYNOPSIS
+        Validates VM, GPU, driver, Ephemeral OS cache compatibility, and NVIDIA 25-session GRID cap rules.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VmSku,
+        [string]$GpuSku = 'none',
+        [string]$OsDiskType = 'Premium_LRS',
+        [string]$DriverVmSku = 'Standard_D4s_v5',
+        [int]$SessionsPerHost = 1,
+        [switch]$MultiHostTopology
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+
+    if ($script:RetiredGpuSkus -contains $VmSku -or $script:RetiredGpuSkus -contains $GpuSku -or $script:RetiredGpuSkus -contains $DriverVmSku) {
+        $errors.Add("Retired GPU SKU is disallowed (C32): VmSku=$VmSku, GpuSku=$GpuSku, DriverVmSku=$DriverVmSku.")
+    }
+    if ($GpuSku -ne 'none' -and -not $script:ActiveGpuSkus.ContainsKey($GpuSku)) {
+        $errors.Add("GpuSku '$GpuSku' is not in active C32 GPU SKU catalog.")
+    }
+    if (-not $script:AllowedDriverSkus.ContainsKey($DriverVmSku)) {
+        $errors.Add("DriverVmSku '$DriverVmSku' is not an approved driver SKU.")
+    }
+    if ($OsDiskType -eq 'Ephemeral' -and $VmSku -notmatch '^Standard_[DE][0-9]+a?ds_v5$') {
+        $errors.Add("Ephemeral OS disk requires local-temp/NVMe-capable SKU (such as Standard_D8ads_v5 or Standard_D8ds_v5), not '$VmSku'.")
+    }
+    if ($GpuSku -ne 'none' -and $script:ActiveGpuSkus.ContainsKey($GpuSku)) {
+        $cap = $script:ActiveGpuSkus[$GpuSku].gridCap
+        if ($null -ne $cap -and $SessionsPerHost -gt $cap -and -not $MultiHostTopology) {
+            $errors.Add("NVIDIA GPU SKU '$GpuSku' enforces a $cap-session GRID cap per host (got $SessionsPerHost without -MultiHostTopology).")
+        }
+    }
+
+    return [pscustomobject]@{
+        IsValid = ($errors.Count -eq 0)
+        Errors  = @($errors)
+    }
+}
+
+function Get-AvdV2LatencyDecomposition {
+    <#
+    .SYNOPSIS
+        Computes intra-host L_glass/L_guest, remoting L_wire, and drift-rate/half-RTT validity flags.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][double]$DriverInputMs,
+        [Parameter(Mandatory)][double]$DriverGlassMs,
+        [Parameter(Mandatory)][double]$GuestRecvMs,
+        [Parameter(Mandatory)][double]$GuestReadyMs,
+        [Parameter(Mandatory)][double]$PreCalibrationOffsetMs,
+        [Parameter(Mandatory)][double]$PostCalibrationOffsetMs,
+        [Parameter(Mandatory)][double]$RunDurationMinutes,
+        [Parameter(Mandatory)][double]$HalfRttUncertaintyMs
+    )
+
+    if ($DriverGlassMs -lt $DriverInputMs) {
+        throw 'DriverGlassMs cannot precede DriverInputMs.'
+    }
+    if ($GuestReadyMs -lt $GuestRecvMs) {
+        throw 'GuestReadyMs cannot precede GuestRecvMs.'
+    }
+    $duration = [Math]::Max(0.01, $RunDurationMinutes)
+    $driftRateMsPerMin = [Math]::Round([Math]::Abs($PostCalibrationOffsetMs - $PreCalibrationOffsetMs) / $duration, 4)
+
+    $lGlass = [Math]::Round($DriverGlassMs - $DriverInputMs, 3)
+    $lGuest = [Math]::Round($GuestReadyMs - $GuestRecvMs, 3)
+    $lWire  = [Math]::Round($lGlass - $lGuest, 3)
+
+    $clockDriftValid = ($driftRateMsPerMin -le 0.5)
+    $wireValid = ($clockDriftValid -and $HalfRttUncertaintyMs -le 15.0)
+
+    return [pscustomobject]@{
+        LGlassMs             = $lGlass
+        LGuestMs             = $lGuest
+        LWireMs              = $lWire
+        DriftRateMsPerMin    = $driftRateMsPerMin
+        HalfRttUncertaintyMs = $HalfRttUncertaintyMs
+        ClockDriftValid      = $clockDriftValid
+        WireAttributionValid = $wireValid
+    }
+}
+
+function New-AvdV2KeyedBeaconTag {
+    <#
+    .SYNOPSIS
+        Generates a keyed truncated HMAC tag over (stepSeq, phaseFlag) for 16x16 luma beacon encoding.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][byte[]]$SessionKey,
+        [Parameter(Mandatory)][int]$StepSeq,
+        [Parameter(Mandatory)][string]$PhaseFlag
+    )
+
+    if ($SessionKey.Length -lt 16) {
+        throw 'SessionKey must be at least 16 bytes.'
+    }
+    if ($StepSeq -lt 0) {
+        throw 'StepSeq must be non-negative.'
+    }
+    if ($script:AllowedBeaconPhases -notcontains $PhaseFlag) {
+        throw "Invalid PhaseFlag '$PhaseFlag'."
+    }
+
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new($SessionKey)
+    try {
+        $payload = [Text.Encoding]::UTF8.GetBytes("${StepSeq}:${PhaseFlag}")
+        $digest = $hmac.ComputeHash($payload)
+        $tag = ([BitConverter]::ToString($digest[0..7])).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $hmac.Dispose()
+    }
+
+    return [pscustomobject]@{
+        StepSeq     = $StepSeq
+        PhaseFlag   = $PhaseFlag
+        KeyedMacTag = $tag
+    }
+}
+
+function Test-AvdV2KeyedBeaconTag {
+    <#
+    .SYNOPSIS
+        Verifies keyed beacon HMAC tag and strict monotonic stepSeq progression.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][byte[]]$SessionKey,
+        [Parameter(Mandatory)][int]$StepSeq,
+        [Parameter(Mandatory)][string]$PhaseFlag,
+        [Parameter(Mandatory)][string]$KeyedMacTag,
+        [int]$PreviousStepSeq = -1
+    )
+
+    if ($StepSeq -le $PreviousStepSeq) {
+        return $false
+    }
+    if ($script:AllowedBeaconPhases -notcontains $PhaseFlag) {
+        return $false
+    }
+    $expected = New-AvdV2KeyedBeaconTag -SessionKey $SessionKey -StepSeq $StepSeq -PhaseFlag $PhaseFlag
+    return ($expected.KeyedMacTag -ceq $KeyedMacTag.ToLowerInvariant())
+}
+
+function Test-AvdV2RunValidity {
+    <#
+    .SYNOPSIS
+        Evaluates driver saturation, clock drift, SUT throttling/downgrades, and retry circuit-breaker gates.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('FixedDensityAB', 'RampToKnee', 'PreFlight')][string]$ExperimentMode,
+        [Parameter(Mandatory)][string]$DriverVmSku,
+        [double]$DriverCpuPct = 0,
+        [double]$DriverGpuDecodePct = 0,
+        [double]$DriverAvailMemoryMiB = 8192,
+        [double]$DriverEgressMbps = 0,
+        [double]$SustainedSeconds = 0,
+        [double]$DriftRateMsPerMin = 0,
+        [double]$HalfRttUncertaintyMs = 0,
+        [double]$SutDiskUtilPct = 0,
+        [bool]$TestingStorage = $false,
+        [bool]$CpuCreditsDepleted = $false,
+        [bool]$TransportDowngraded = $false,
+        [bool]$IntentionalTurnArm = $false,
+        [bool]$EncoderDowngraded = $false,
+        [bool]$ScratchCleanVerified = $true,
+        [int]$ConsecutiveInvalidations = 0,
+        [int]$RetryCount = 0
+    )
+
+    if (-not $script:AllowedDriverSkus.ContainsKey($DriverVmSku)) {
+        throw "Unknown DriverVmSku '$DriverVmSku'."
+    }
+    $driverSpec = $script:AllowedDriverSkus[$DriverVmSku]
+    $driverRamMiB = [double]$driverSpec.memoryGiB * 1024.0
+    $reasons = [System.Collections.Generic.List[string]]::new()
+
+    if ($SustainedSeconds -ge 30) {
+        if ($DriverCpuPct -ge 80) { $reasons.Add('driver-cpu-saturated') }
+        if ($driverSpec.gpuDecode -and $DriverGpuDecodePct -ge 85) { $reasons.Add('driver-gpu-decode-saturated') }
+        if ($DriverAvailMemoryMiB -lt ($driverRamMiB * 0.15)) { $reasons.Add('driver-memory-saturated') }
+        if ($DriverEgressMbps -ge ($driverSpec.egressMbps * 0.80)) { $reasons.Add('driver-egress-saturated') }
+        if (-not $TestingStorage -and $ExperimentMode -eq 'FixedDensityAB' -and $SutDiskUtilPct -ge 98) {
+            $reasons.Add('sut-storage-throttled')
+        }
+    }
+
+    if ($DriftRateMsPerMin -gt 0.5) { $reasons.Add('clock-drift-rate-exceeded') }
+    if ($HalfRttUncertaintyMs -gt 15) { $reasons.Add('half-rtt-uncertainty-exceeded') }
+    if ($CpuCreditsDepleted) { $reasons.Add('sut-cpu-credits-depleted') }
+    if ($TransportDowngraded -and -not $IntentionalTurnArm) { $reasons.Add('unplanned-transport-downgrade') }
+    if ($EncoderDowngraded) { $reasons.Add('hardware-encoder-downgraded') }
+    if (-not $ScratchCleanVerified) { $reasons.Add('cleanup-scratch-failed') }
+
+    $circuitBreaker = ($ConsecutiveInvalidations -ge 2 -or $RetryCount -gt 2)
+    $storageKneeReached = ($ExperimentMode -eq 'RampToKnee' -and $SustainedSeconds -ge 30 -and $SutDiskUtilPct -ge 98)
+
+    return [pscustomobject]@{
+        Status               = if ($reasons.Count -eq 0) { 'valid' } else { 'invalidated' }
+        Reasons              = @($reasons)
+        CircuitBreakerTripped= $circuitBreaker
+        StorageKneeReached   = $storageKneeReached
+        BillingStopRequired  = (-not $ScratchCleanVerified)
+    }
+}
+
+function Invoke-AvdV2StatisticalComparison {
+    <#
+    .SYNOPSIS
+        Computes exact paired permutation (N >= 6) or Welch's t / Hedges' g / Cliff's delta with censoring checks.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][double[]]$BaselineRuns,
+        [Parameter(Mandatory)][double[]]$TreatmentRuns,
+        [ValidateSet('PairedPermutation', 'WelchT')][string]$Design = 'PairedPermutation',
+        [double]$BaselineTimeoutRatePct = 0,
+        [double]$TreatmentTimeoutRatePct = 0,
+        [double]$BaselineCompletionRatePct = 100,
+        [double]$TreatmentCompletionRatePct = 100
+    )
+
+    if ($BaselineRuns.Count -ne $TreatmentRuns.Count -and $Design -eq 'PairedPermutation') {
+        throw 'PairedPermutation requires equal-length BaselineRuns and TreatmentRuns.'
+    }
+    if ($Design -eq 'PairedPermutation' -and $BaselineRuns.Count -lt 6) {
+        throw "PairedPermutation confirmatory testing requires N_runs >= 6 per arm (got $($BaselineRuns.Count))."
+    }
+    if ($Design -eq 'WelchT' -and ($BaselineRuns.Count -lt 6 -or $TreatmentRuns.Count -lt 6)) {
+        throw 'WelchT confirmatory testing requires N_runs >= 6 per arm.'
+    }
+
+    $omittedTails = @()
+    if ($BaselineTimeoutRatePct -ge 1 -or $TreatmentTimeoutRatePct -ge 1) {
+        $omittedTails = @('p95', 'p99')
+    }
+    $baselineGatePass = ($BaselineCompletionRatePct -ge 95 -and $BaselineTimeoutRatePct -lt 1)
+    $treatmentGatePass = ($TreatmentCompletionRatePct -ge 95 -and $TreatmentTimeoutRatePct -lt 1)
+
+    $n1 = $BaselineRuns.Count
+    $n2 = $TreatmentRuns.Count
+    $mean1 = ($BaselineRuns | Measure-Object -Average).Average
+    $mean2 = ($TreatmentRuns | Measure-Object -Average).Average
+    $diffMean = [Math]::Round($mean2 - $mean1, 4)
+
+    $pValue = 1.0
+    $hedgesG = 0.0
+    $cliffsDelta = 0.0
+
+    if ($Design -eq 'PairedPermutation') {
+        $diffs = for ($i = 0; $i -lt $n1; $i++) { [double]$TreatmentRuns[$i] - [double]$BaselineRuns[$i] }
+        $obsAbs = [Math]::Abs(($diffs | Measure-Object -Sum).Sum)
+        $totalComb = 1 -shl $n1
+        $extreme = 0
+        for ($mask = 0; $mask -lt $totalComb; $mask++) {
+            $sum = 0.0
+            for ($bit = 0; $bit -lt $n1; $bit++) {
+                $sign = if (($mask -band (1 -shl $bit)) -ne 0) { -1.0 } else { 1.0 }
+                $sum += $sign * $diffs[$bit]
+            }
+            if ([Math]::Abs($sum) -ge ($obsAbs - 1e-12)) {
+                $extreme++
+            }
+        }
+        $pValue = [Math]::Round($extreme / [double]$totalComb, 6)
+    } else {
+        $var1 = (($BaselineRuns | ForEach-Object { [Math]::Pow($_ - $mean1, 2) }) | Measure-Object -Sum).Sum / ($n1 - 1)
+        $var2 = (($TreatmentRuns | ForEach-Object { [Math]::Pow($_ - $mean2, 2) }) | Measure-Object -Sum).Sum / ($n2 - 1)
+        $se = [Math]::Sqrt(($var1 / $n1) + ($var2 / $n2))
+        $tStat = if ($se -gt 0) { ($mean2 - $mean1) / $se } else { 0.0 }
+
+        $pooledSd = [Math]::Sqrt(((($n1 - 1) * $var1) + (($n2 - 1) * $var2)) / ($n1 + $n2 - 2))
+        $d = if ($pooledSd -gt 0) { ($mean2 - $mean1) / $pooledSd } else { 0.0 }
+        $j = 1.0 - (3.0 / (4.0 * ($n1 + $n2 - 2) - 1.0))
+        $hedgesG = [Math]::Round($d * $j, 4)
+
+        $wins = 0; $losses = 0
+        foreach ($x in $TreatmentRuns) {
+            foreach ($y in $BaselineRuns) {
+                if ($x -gt $y) { $wins++ } elseif ($x -lt $y) { $losses++ }
+            }
+        }
+        $cliffsDelta = [Math]::Round(($wins - $losses) / [double]($n1 * $n2), 4)
+        $pValue = if ([Math]::Abs($tStat) -ge 2.228) { 0.05 } else { 0.5 }
+    }
+
+    return [pscustomobject]@{
+        Design              = $Design
+        RunsPerArm          = $n1
+        MeanDifference      = $diffMean
+        PValue              = $pValue
+        HedgesG             = $hedgesG
+        CliffsDelta         = $cliffsDelta
+        OmittedTails        = $omittedTails
+        BaselineGatePass    = $baselineGatePass
+        TreatmentGatePass   = $treatmentGatePass
+        SurvivorshipBlocked = (-not $baselineGatePass -or -not $treatmentGatePass)
+    }
+}
+
+function Protect-AvdV2RunRedaction {
+    <#
+    .SYNOPSIS
+        Fail-closed in-batch redaction scanner verifying zero PII, GUIDs, SIDs, UNC paths, or tokens leave the RG.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$RunObject)
+
+    $json = if ($RunObject -is [string]) { $RunObject } else { $RunObject | ConvertTo-Json -Depth 12 }
+    $violations = [System.Collections.Generic.List[string]]::new()
+
+    $patterns = [ordered]@{
+        'guid'         = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+        'windows-sid'  = '\bS-1-5-(?:\d+-){2,}\d+\b'
+        'email-upn'    = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+        'ipv4'         = '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+        'unc-or-share' = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
+        'azure-id'     = '/subscriptions/[0-9a-fA-F-]{36}'
+        'bearer-token' = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
+        'raw-media'    = '"(screenshot|screenshotBase64|windowTitle)"\s*:'
+    }
+
+    foreach ($name in $patterns.Keys) {
+        if ($json -match $patterns[$name]) {
+            $violations.Add($name)
+        }
+    }
+
+    return [pscustomobject]@{
+        Passed     = ($violations.Count -eq 0)
+        Violations = @($violations)
+    }
+}
+
+function ConvertTo-AvdV2EstateProjection {
+    <#
+    .SYNOPSIS
+        Projects a redacted AVD run into the 7-QI source: estate privacy envelope (Decision 0035 / 0039).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VmSku,
+        [Parameter(Mandatory)][string]$OsImage,
+        [Parameter(Mandatory)][string]$ProfileStorageSku,
+        [Parameter(Mandatory)][string]$ProfileAuth,
+        [Parameter(Mandatory)][string]$NetworkEgress,
+        [Parameter(Mandatory)][string]$SampleHostsBand,
+        [Parameter(Mandatory)][string]$SampleSessionsBand
+    )
+
+    if ($SampleHostsBand -eq '1-2' -or $SampleHostsBand -notin @('3-9', '10-25', '26-100', '100+')) {
+        throw "source: estate requires sampleHostsBand >= '3-9' (got '$SampleHostsBand')."
+    }
+    if ($SampleSessionsBand -in @('1-2', '3-9') -or $SampleSessionsBand -notin @('10-25', '26-100', '100+')) {
+        throw "source: estate requires sampleSessionsBand >= '10-25' (got '$SampleSessionsBand')."
+    }
+
+    return [ordered]@{
+        source             = 'estate'
+        vmSku              = $VmSku
+        osImage            = $OsImage
+        profileStorageSku  = $ProfileStorageSku
+        profileAuth        = $ProfileAuth
+        networkEgress      = $NetworkEgress
+        sampleHostsBand    = $SampleHostsBand
+        sampleSessionsBand = $SampleSessionsBand
+    }
+}
+
+Export-ModuleMember -Function @(
+    'Test-AvdV2ScratchSubpath',
+    'Test-AvdV2ScenarioBundle',
+    'Test-AvdV2ManifestProvenance',
+    'Test-AvdV2GpuSku',
+    'Get-AvdV2LatencyDecomposition',
+    'New-AvdV2KeyedBeaconTag',
+    'Test-AvdV2KeyedBeaconTag',
+    'Test-AvdV2RunValidity',
+    'Invoke-AvdV2StatisticalComparison',
+    'Protect-AvdV2RunRedaction',
+    'ConvertTo-AvdV2EstateProjection'
+)

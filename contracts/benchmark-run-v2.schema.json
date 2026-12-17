@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-benchmark-run/v2.json",
+  "title": "avd-benchmark-run/v2: platform-agnostic, correlated dual-ended benchmark run bundle",
+  "description": "Neutral Phase 2 run bundle emitted by avd-benchmark v2 after in-batch fail-closed redaction. AVD runs can be projected to Contract C25 (avd-benchmark-result/v1); non-AVD runs stay in avd-benchmark-run/v2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "runId",
+    "date",
+    "mode",
+    "source",
+    "platform",
+    "remotingProtocol",
+    "scenario",
+    "hardwareDescriptor",
+    "middleware",
+    "driverTopology",
+    "correlation",
+    "evaluator",
+    "validity",
+    "redaction"
+  ],
+  "$defs": {
+    "distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "p50": { "type": "number" },
+        "p90": { "type": "number" },
+        "p95": { "type": "number" },
+        "p99": { "type": "number" },
+        "min": { "type": "number" },
+        "max": { "type": "number" }
+      }
+    }
+  },
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": "avd-benchmark-run/v2" },
+    "runId": { "type": "string", "pattern": "^bmv2-[0-9]{8}-[a-z0-9-]{3,64}$" },
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "mode": { "enum": ["OfflineFixture", "SandboxBatch", "ExternalAttach"] },
+    "source": { "enum": ["sandbox", "lab", "estate", "fixture"] },
+    "platform": { "enum": ["avd", "windows365", "vdi-external", "local"] },
+    "remotingProtocol": { "enum": ["rdp-shortpath", "rdp-turn", "rdp-tcp", "hdx", "blast", "local-console"] },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarioId", "version", "workloadClass", "experimentMode", "manifestSha256"],
+      "properties": {
+        "scenarioId": {
+          "enum": [
+            "gpu-remoting-ux",
+            "knowledge-worker-multiapp",
+            "logon-storm-fslogix",
+            "storage-micro-io",
+            "control-plane-autoscale",
+            "bcdr-profile-recovery"
+          ]
+        },
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "workloadClass": { "enum": ["light", "medium", "heavy", "power"] },
+        "experimentMode": { "enum": ["FixedDensityAB", "RampToKnee", "PreFlight"] },
+        "arm": { "enum": ["baseline", "treatment", "single"] },
+        "manifestSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "hardwareDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vmSku", "vcpu", "memoryGiB", "osDiskType", "gpuSku", "gpuVendor", "gpuDriverMode", "graphicsEncodingPolicy"],
+      "properties": {
+        "vmSku": { "type": "string", "pattern": "^[A-Za-z0-9_-]{3,48}$" },
+        "vcpu": { "type": "integer", "minimum": 1 },
+        "memoryGiB": { "type": "number", "minimum": 1 },
+        "osDiskType": { "enum": ["Premium_LRS", "Premium_ZRS", "PremiumV2_LRS", "StandardSSD_LRS", "Standard_LRS", "Ephemeral"] },
+        "gpuSku": {
+          "enum": [
+            "none",
+            "Standard_NV6ads_A10_v5",
+            "Standard_NV8ads_A10_v5",
+            "Standard_NV12ads_A10_v5",
+            "Standard_NV18ads_A10_v5",
+            "Standard_NV36ads_A10_v5",
+            "Standard_NV4ads_V710_v5",
+            "Standard_NV8ads_V710_v5",
+            "Standard_NV12ads_V710_v5"
+          ]
+        },
+        "gpuVendor": { "enum": ["none", "nvidia", "amd"] },
+        "gpuDriverMode": { "enum": ["none", "extension", "image"] },
+        "graphicsEncodingPolicy": { "enum": ["cpu-default", "avc444-hw", "avc420-hw"] }
+      }
+    },
+    "middleware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profileManager", "appDelivery", "osOptimizer", "securityStack", "exclusionScope"],
+      "properties": {
+        "profileManager": { "enum": ["fslogix", "profileunity", "upm-external", "local"] },
+        "appDelivery": { "enum": ["native-image", "app-layering", "none"] },
+        "osOptimizer": { "enum": ["avd-ops-reviewed-v1", "wdot-default", "none"] },
+        "securityStack": { "enum": ["defender", "third-party-edr", "none"] },
+        "exclusionScope": { "enum": ["full", "partial", "none"] }
+      }
+    },
+    "driverTopology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driverVmSku", "driverCount", "sessionsPerDriverVm", "singleAz", "mockSidecarVmSku"],
+      "properties": {
+        "driverVmSku": {
+          "enum": ["Standard_D4s_v5", "Standard_D8s_v5", "Standard_NV4ads_V710_v5", "Standard_NV6ads_A10_v5"]
+        },
+        "driverCount": { "type": "integer", "minimum": 1 },
+        "sessionsPerDriverVm": { "const": 1 },
+        "singleAz": { "type": "boolean" },
+        "mockSidecarVmSku": { "enum": ["Standard_B2s", "Standard_B2ats_v2", "Standard_D2s_v5", "none"] }
+      }
+    },
+    "correlation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driftRateMsPerMin", "halfRttUncertaintyMs", "wireAttributionValid"],
+      "properties": {
+        "driftRateMsPerMin": { "type": "number", "minimum": 0 },
+        "halfRttUncertaintyMs": { "type": "number", "minimum": 0 },
+        "wireAttributionValid": { "type": "boolean" },
+        "lGlassMs": { "$ref": "#/$defs/distribution" },
+        "lGuestMs": { "$ref": "#/$defs/distribution" },
+        "lWireMs": { "$ref": "#/$defs/distribution" },
+        "inputDelayMs": { "$ref": "#/$defs/distribution" },
+        "clientDecodedFps": { "$ref": "#/$defs/distribution" }
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attemptedSteps", "completedSteps", "timedOutSteps", "taskCompletionRatePct", "stepTimeoutRatePct", "partialScore", "censoringApplied"],
+      "properties": {
+        "attemptedSteps": { "type": "integer", "minimum": 0 },
+        "completedSteps": { "type": "integer", "minimum": 0 },
+        "timedOutSteps": { "type": "integer", "minimum": 0 },
+        "taskCompletionRatePct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "stepTimeoutRatePct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "partialScore": { "type": "number", "minimum": 0, "maximum": 1 },
+        "censoringApplied": { "type": "boolean" },
+        "omittedTails": {
+          "type": "array",
+          "items": { "enum": ["p95", "p99"] }
+        }
+      }
+    },
+    "validity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reasons", "retryCount"],
+      "properties": {
+        "status": { "enum": ["valid", "invalidated"] },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9-]{2,64}$" }
+        },
+        "retryCount": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "circuitBreakerTripped": { "type": "boolean" }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inBatchScannerRan", "rawArtifactSha256"],
+      "properties": {
+        "inBatchScannerRan": { "const": true },
+        "rawArtifactSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}
