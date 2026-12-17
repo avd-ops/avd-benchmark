@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-benchmark-scenario/v1.json",
+  "title": "avd-benchmark-scenario/v1: declarative deterministic scenario bundle",
+  "description": "SHA-256-verified declarative scenario manifest with single primary confirmatory endpoint, hard resource caps, and %SystemDrive%\\AvdBmTmp path confinement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scenarioId",
+    "version",
+    "workloadClass",
+    "gpuMode",
+    "primaryEndpoint",
+    "marginType",
+    "marginValue",
+    "resourceCaps",
+    "actionGraph",
+    "stateEvaluator",
+    "sloGates"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": "avd-benchmark-scenario/v1" },
+    "scenarioId": {
+      "enum": [
+        "gpu-remoting-ux",
+        "knowledge-worker-multiapp",
+        "logon-storm-fslogix",
+        "storage-micro-io",
+        "control-plane-autoscale",
+        "bcdr-profile-recovery"
+      ]
+    },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "workloadClass": { "enum": ["light", "medium", "heavy", "power"] },
+    "gpuMode": { "enum": ["required", "optional", "none"] },
+    "primaryEndpoint": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.]{3,64}$",
+      "description": "Single primary confirmatory endpoint (never 'or'/'/' alternatives)."
+    },
+    "marginType": { "enum": ["superiority", "non-inferiority", "tost", "threshold"] },
+    "marginValue": { "type": "number" },
+    "resourceCaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxSessions", "maxDriverVms", "sessionsPerDriverVm", "maxRampSteps", "maxWallClockMinutes", "maxRetries"],
+      "properties": {
+        "maxSessions": { "type": "integer", "minimum": 1, "maximum": 500 },
+        "maxDriverVms": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "sessionsPerDriverVm": { "const": 1 },
+        "maxRampSteps": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "maxWallClockMinutes": { "type": "integer", "minimum": 5, "maximum": 240 },
+        "maxRetries": { "type": "integer", "minimum": 0, "maximum": 2 }
+      }
+    },
+    "actionGraph": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stepId", "kind", "triggerType", "timeoutMs"],
+        "properties": {
+          "stepId": { "type": "string", "pattern": "^[a-z0-9-]{2,48}$" },
+          "kind": { "enum": ["uia-click", "uia-text", "d3d-viewport-pan", "file-save", "sidecar-roundtrip", "beacon-sync"] },
+          "triggerType": { "enum": ["client-triggered", "internal-guest"] },
+          "automationId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+          "scratchSubpath": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,64}$" },
+          "thinkTimeMs": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000 }
+        }
+      }
+    },
+    "stateEvaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assertions"],
+      "properties": {
+        "assertions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assertionId", "kind", "weight"],
+            "properties": {
+              "assertionId": { "type": "string", "pattern": "^[a-z0-9-]{2,48}$" },
+              "kind": { "enum": ["scratch-file-nonempty", "frame-sequence-hash", "sidecar-state-match", "uia-status-text"] },
+              "scratchSubpath": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,64}$" },
+              "expectedText": { "type": "string", "maxLength": 64 },
+              "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "sloGates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interactive"],
+      "properties": {
+        "interactive": { "type": "boolean" },
+        "maxInputDelayMsP95": { "type": "number", "minimum": 1 },
+        "minTaskCompletionRatePct": { "type": "number", "minimum": 50, "maximum": 100 },
+        "minClientDecodedFpsP50": { "type": "number", "minimum": 1 }
+      }
+    }
+  }
+}

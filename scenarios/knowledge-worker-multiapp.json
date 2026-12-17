@@ -1,0 +1,74 @@
+{
+  "$schema": "../contracts/scenario.schema.json",
+  "schema": "avd-benchmark-scenario/v1",
+  "scenarioId": "knowledge-worker-multiapp",
+  "version": "1.0.0",
+  "workloadClass": "medium",
+  "gpuMode": "none",
+  "primaryEndpoint": "lGuestMs.p95",
+  "marginType": "tost",
+  "marginValue": 15,
+  "resourceCaps": {
+    "maxSessions": 32,
+    "maxDriverVms": 32,
+    "sessionsPerDriverVm": 1,
+    "maxRampSteps": 8,
+    "maxWallClockMinutes": 60,
+    "maxRetries": 2
+  },
+  "actionGraph": [
+    {
+      "stepId": "sync-start-beacon",
+      "kind": "beacon-sync",
+      "triggerType": "client-triggered",
+      "thinkTimeMs": 0,
+      "timeoutMs": 10000
+    },
+    {
+      "stepId": "fetch-sidecar-doc",
+      "kind": "sidecar-roundtrip",
+      "triggerType": "internal-guest",
+      "scratchSubpath": "work-input.txt",
+      "thinkTimeMs": 0,
+      "timeoutMs": 15000
+    },
+    {
+      "stepId": "edit-fixture-text",
+      "kind": "uia-text",
+      "triggerType": "client-triggered",
+      "automationId": "FixtureEditor",
+      "thinkTimeMs": 500,
+      "timeoutMs": 15000
+    },
+    {
+      "stepId": "save-fixture-doc",
+      "kind": "file-save",
+      "triggerType": "client-triggered",
+      "automationId": "SaveFixtureButton",
+      "scratchSubpath": "fixture-doc.txt",
+      "thinkTimeMs": 0,
+      "timeoutMs": 10000
+    }
+  ],
+  "stateEvaluator": {
+    "assertions": [
+      {
+        "assertionId": "doc-saved-nonempty",
+        "kind": "scratch-file-nonempty",
+        "scratchSubpath": "fixture-doc.txt",
+        "weight": 0.5
+      },
+      {
+        "assertionId": "sidecar-ack-ok",
+        "kind": "sidecar-state-match",
+        "expectedText": "Saved",
+        "weight": 0.5
+      }
+    ]
+  },
+  "sloGates": {
+    "interactive": true,
+    "maxInputDelayMsP95": 100,
+    "minTaskCompletionRatePct": 95
+  }
+}
