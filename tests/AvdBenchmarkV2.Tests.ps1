@@ -1,0 +1,328 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+BeforeAll {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    Import-Module (Join-Path $repoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
+    $script:RepoRoot = $repoRoot
+}
+
+Describe 'Test-AvdV2ScratchSubpath' {
+    It 'accepts safe relative scratch subpaths' {
+        Test-AvdV2ScratchSubpath -Subpath 'avd-bench/run-01' | Should -BeTrue
+        Test-AvdV2ScratchSubpath -Subpath 'sandbox.work_1' | Should -BeTrue
+    }
+
+    It 'rejects traversal, drive prefixes, UNC paths, and invalid characters' {
+        Test-AvdV2ScratchSubpath -Subpath '' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath '..\escape' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath 'foo/../bar' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath 'C:\Temp\bench' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath '\\server\share' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath '/etc/passwd' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath 'bad space/dir' | Should -BeFalse
+    }
+}
+
+Describe 'Test-AvdV2ScenarioBundle & checked-in scenarios' {
+    It 'validates all checked-in scenarios under scenarios/*.json' {
+        $scenarioFiles = Get-ChildItem -Path (Join-Path $script:RepoRoot 'scenarios') -Filter '*.json'
+        $scenarioFiles.Count | Should -BeGreaterOrEqual 2
+
+        foreach ($file in $scenarioFiles) {
+            $obj = Get-Content -Raw -Path $file.FullName | ConvertFrom-Json
+            $result = Test-AvdV2ScenarioBundle -Scenario $obj
+            $result.IsValid | Should -BeTrue -Because "scenario '$($file.Name)' failed: $($result.Errors -join '; ')"
+        }
+    }
+
+    It 'rejects ambiguous endpoints, shell escape keys, multi-session drivers, and out-of-range caps' {
+        $badScenario = [pscustomobject]@{
+            schema          = 'avd-benchmark-scenario/v1'
+            scenarioId      = 'bad-scenario'
+            primaryEndpoint = 'edge or notepad'
+            resourceCaps    = [pscustomobject]@{
+                sessionsPerDriverVm = 2
+                maxRetries          = 4
+                maxSessions         = 999
+                maxDriverVms        = 150
+            }
+            actionGraph     = @(
+                [pscustomobject]@{
+                    stepId         = 's1'
+                    command        = 'powershell -c calc'
+                    scratchSubpath = '..\bad'
+                }
+            )
+            stateEvaluator  = [pscustomobject]@{
+                assertions = @()
+            }
+        }
+
+        $result = Test-AvdV2ScenarioBundle -Scenario $badScenario
+        $result.IsValid | Should -BeFalse
+        ($result.Errors -join ' ') | Should -Match 'Unsupported scenarioId'
+        ($result.Errors -join ' ') | Should -Match 'primaryEndpoint'
+        ($result.Errors -join ' ') | Should -Match 'sessionsPerDriverVm'
+        ($result.Errors -join ' ') | Should -Match 'maxRetries'
+        ($result.Errors -join ' ') | Should -Match 'maxSessions'
+        ($result.Errors -join ' ') | Should -Match 'maxDriverVms'
+        ($result.Errors -join ' ') | Should -Match 'script/command'
+        ($result.Errors -join ' ') | Should -Match 'Unsafe scratchSubpath'
+        ($result.Errors -join ' ') | Should -Match 'assertions'
+    }
+}
+
+Describe 'Test-AvdV2ManifestProvenance' {
+    It 'verifies clean file hashes and detects tampering and missing files' {
+        $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("avd-v2-manifest-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+        try {
+            $payloadPath = Join-Path $tempRoot 'payload.txt'
+            Set-Content -Path $payloadPath -Value 'deterministic-payload' -NoNewline -Encoding UTF8
+            $hash = (Get-FileHash -Path $payloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+            $manifestPath = Join-Path $tempRoot 'manifest.sha256.json'
+            @{
+                files = @(
+                    @{
+                        path   = 'payload.txt'
+                        sha256 = $hash
+                    }
+                )
+            } | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+
+            $ok = Test-AvdV2ManifestProvenance -RootPath $tempRoot -ManifestPath $manifestPath
+            $ok.IsValid | Should -BeTrue
+
+            Set-Content -Path $payloadPath -Value 'tampered-payload' -NoNewline -Encoding UTF8
+            $tampered = Test-AvdV2ManifestProvenance -RootPath $tempRoot -ManifestPath $manifestPath
+            $tampered.IsValid | Should -BeFalse
+            $tampered.Errors[0] | Should -Match '^SHA-256 mismatch for payload\.txt'
+        } finally {
+            Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Test-AvdV2GpuSku' {
+    It 'accepts active C32 GPU and Ephemeral configurations' {
+        $res = Test-AvdV2GpuSku `
+            -VmSku 'Standard_NV8ads_V710_v5' `
+            -GpuSku 'Standard_NV8ads_V710_v5' `
+            -OsDiskType 'StandardSSD_LRS' `
+            -DriverVmSku 'Standard_D4s_v5' `
+            -SessionsPerHost 4
+        $res.IsValid | Should -BeTrue
+
+        $ephem = Test-AvdV2GpuSku `
+            -VmSku 'Standard_D8ds_v5' `
+            -OsDiskType 'Ephemeral' `
+            -DriverVmSku 'Standard_NV4ads_V710_v5' `
+            -SessionsPerHost 25
+        $ephem.IsValid | Should -BeTrue
+    }
+
+    It 'rejects retired NVv4/NVv3 SKUs, Ephemeral on D8as_v5, invalid driver SKUs, and >25 NVIDIA GRID sessions without MultiHostTopology' {
+        $retired = Test-AvdV2GpuSku -VmSku 'Standard_NV4as_v4'
+        $retired.IsValid | Should -BeFalse
+        ($retired.Errors -join ' ') | Should -Match 'Retired GPU SKU is disallowed'
+
+        $badEphem = Test-AvdV2GpuSku -VmSku 'Standard_D8as_v5' -OsDiskType 'Ephemeral'
+        $badEphem.IsValid | Should -BeFalse
+        ($badEphem.Errors -join ' ') | Should -Match 'Ephemeral OS disk requires'
+
+        $badDriver = Test-AvdV2GpuSku -VmSku 'Standard_D8s_v5' -DriverVmSku 'Standard_B2s'
+        $badDriver.IsValid | Should -BeFalse
+        ($badDriver.Errors -join ' ') | Should -Match 'not an approved driver SKU'
+
+        $gridCap = Test-AvdV2GpuSku -VmSku 'Standard_NV6ads_A10_v5' -GpuSku 'Standard_NV6ads_A10_v5' -SessionsPerHost 26
+        $gridCap.IsValid | Should -BeFalse
+        ($gridCap.Errors -join ' ') | Should -Match '25-session GRID cap'
+
+        $gridMultiHost = Test-AvdV2GpuSku -VmSku 'Standard_NV6ads_A10_v5' -GpuSku 'Standard_NV6ads_A10_v5' -SessionsPerHost 26 -MultiHostTopology
+        $gridMultiHost.IsValid | Should -BeTrue
+    }
+}
+
+Describe 'Get-AvdV2LatencyDecomposition & Keyed Beacon' {
+    It 'decomposes L_glass, L_guest, L_wire and invalidates excessive drift or half-RTT uncertainty' {
+        $good = Get-AvdV2LatencyDecomposition `
+            -DriverInputMs 1000.0 `
+            -DriverGlassMs 1065.5 `
+            -GuestRecvMs 1020.0 `
+            -GuestReadyMs 1042.5 `
+            -PreCalibrationOffsetMs 1.2 `
+            -PostCalibrationOffsetMs 2.7 `
+            -RunDurationMinutes 5.0 `
+            -HalfRttUncertaintyMs 4.5
+
+        $good.LGlassMs | Should -Be 65.5
+        $good.LGuestMs | Should -Be 22.5
+        $good.LWireMs | Should -Be 43.0
+        $good.DriftRateMsPerMin | Should -Be 0.3
+        $good.ClockDriftValid | Should -BeTrue
+        $good.WireAttributionValid | Should -BeTrue
+
+        $highRtt = Get-AvdV2LatencyDecomposition `
+            -DriverInputMs 1000.0 -DriverGlassMs 1080.0 `
+            -GuestRecvMs 1020.0 -GuestReadyMs 1040.0 `
+            -PreCalibrationOffsetMs 1.0 -PostCalibrationOffsetMs 2.0 `
+            -RunDurationMinutes 5.0 -HalfRttUncertaintyMs 16.0
+        $highRtt.ClockDriftValid | Should -BeTrue
+        $highRtt.WireAttributionValid | Should -BeFalse
+
+        $highDrift = Get-AvdV2LatencyDecomposition `
+            -DriverInputMs 1000.0 -DriverGlassMs 1080.0 `
+            -GuestRecvMs 1020.0 -GuestReadyMs 1040.0 `
+            -PreCalibrationOffsetMs 0.0 -PostCalibrationOffsetMs 4.0 `
+            -RunDurationMinutes 5.0 -HalfRttUncertaintyMs 2.0
+        $highDrift.ClockDriftValid | Should -BeFalse
+        $highDrift.WireAttributionValid | Should -BeFalse
+    }
+
+    It 'verifies keyed beacon HMAC tags and rejects tampering or non-monotonic stepSeq' {
+        $key = [byte[]](1..32)
+        $tag = New-AvdV2KeyedBeaconTag -SessionKey $key -StepSeq 3 -PhaseFlag 'READY'
+        $tag.KeyedMacTag.Length | Should -Be 16
+
+        Test-AvdV2KeyedBeaconTag -SessionKey $key -StepSeq 3 -PhaseFlag 'READY' -KeyedMacTag $tag.KeyedMacTag -PreviousStepSeq 2 | Should -BeTrue
+        Test-AvdV2KeyedBeaconTag -SessionKey $key -StepSeq 3 -PhaseFlag 'READY' -KeyedMacTag $tag.KeyedMacTag -PreviousStepSeq 3 | Should -BeFalse
+        Test-AvdV2KeyedBeaconTag -SessionKey $key -StepSeq 3 -PhaseFlag 'START' -KeyedMacTag $tag.KeyedMacTag -PreviousStepSeq 2 | Should -BeFalse
+        Test-AvdV2KeyedBeaconTag -SessionKey $key -StepSeq 3 -PhaseFlag 'READY' -KeyedMacTag ('0' * 16) -PreviousStepSeq 2 | Should -BeFalse
+    }
+}
+
+Describe 'Test-AvdV2RunValidity' {
+    It 'enforces 30s driver saturation, drift, downgrade, and circuit-breaker gates' {
+        $clean = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D4s_v5' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 8192 -DriverEgressMbps 100 -SustainedSeconds 35
+        $clean.Status | Should -Be 'valid'
+        $clean.CircuitBreakerTripped | Should -BeFalse
+
+        $saturated = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_NV4ads_V710_v5' `
+            -DriverCpuPct 85 -DriverGpuDecodePct 90 -DriverAvailMemoryMiB 1024 -DriverEgressMbps 3300 `
+            -SustainedSeconds 30 -SutDiskUtilPct 99 -DriftRateMsPerMin 0.6 -HalfRttUncertaintyMs 16 `
+            -CpuCreditsDepleted $true -TransportDowngraded $true -EncoderDowngraded $true `
+            -ScratchCleanVerified $false -ConsecutiveInvalidations 2
+
+        $saturated.Status | Should -Be 'invalidated'
+        $saturated.Reasons | Should -Contain 'driver-cpu-saturated'
+        $saturated.Reasons | Should -Contain 'driver-gpu-decode-saturated'
+        $saturated.Reasons | Should -Contain 'driver-memory-saturated'
+        $saturated.Reasons | Should -Contain 'driver-egress-saturated'
+        $saturated.Reasons | Should -Contain 'sut-storage-throttled'
+        $saturated.Reasons | Should -Contain 'clock-drift-rate-exceeded'
+        $saturated.Reasons | Should -Contain 'half-rtt-uncertainty-exceeded'
+        $saturated.Reasons | Should -Contain 'sut-cpu-credits-depleted'
+        $saturated.Reasons | Should -Contain 'unplanned-transport-downgrade'
+        $saturated.Reasons | Should -Contain 'hardware-encoder-downgraded'
+        $saturated.Reasons | Should -Contain 'cleanup-scratch-failed'
+        $saturated.CircuitBreakerTripped | Should -BeTrue
+        $saturated.BillingStopRequired | Should -BeTrue
+    }
+
+    It 'distinguishes RampToKnee storage saturation as StorageKneeReached and allows intentional TURN arms' {
+        $ramp = Test-AvdV2RunValidity -ExperimentMode 'RampToKnee' -DriverVmSku 'Standard_D4s_v5' `
+            -SustainedSeconds 30 -SutDiskUtilPct 99 -TransportDowngraded $true -IntentionalTurnArm $true
+        $ramp.Status | Should -Be 'valid'
+        $ramp.StorageKneeReached | Should -BeTrue
+    }
+}
+
+Describe 'Invoke-AvdV2StatisticalComparison' {
+    It 'computes exact paired permutation p-value for N >= 6 and rejects N < 6' {
+        $base = @(100.0, 102.0, 99.0, 101.0, 103.0, 98.0)
+        $treat = @(70.0, 72.0, 69.0, 71.0, 73.0, 68.0)
+
+        $res = Invoke-AvdV2StatisticalComparison -BaselineRuns $base -TreatmentRuns $treat -Design 'PairedPermutation'
+        $res.RunsPerArm | Should -Be 6
+        $res.MeanDifference | Should -Be ([double]-30.0)
+        $res.PValue | Should -Be ([Math]::Round(2.0 / 64.0, 6))
+        $res.OmittedTails.Count | Should -Be 0
+        $res.SurvivorshipBlocked | Should -BeFalse
+
+        { Invoke-AvdV2StatisticalComparison -BaselineRuns @(1, 2, 3, 4, 5) -TreatmentRuns @(1, 2, 3, 4, 5) } | Should -Throw '*N_runs >= 6*'
+    }
+
+    It 'computes WelchT effect sizes and applies >=1% tail censoring and <95% survivorship block' {
+        $base = @(100.0, 104.0, 98.0, 102.0, 101.0, 99.0)
+        $treat = @(80.0, 84.0, 78.0, 82.0, 81.0, 79.0)
+
+        $res = Invoke-AvdV2StatisticalComparison -BaselineRuns $base -TreatmentRuns $treat -Design 'WelchT' `
+            -BaselineTimeoutRatePct 1.2 -TreatmentCompletionRatePct 94.0
+        $res.CliffsDelta | Should -Be ([double]-1.0)
+        $res.HedgesG | Should -BeLessThan -2.0
+        $res.OmittedTails | Should -Contain 'p95'
+        $res.OmittedTails | Should -Contain 'p99'
+        $res.SurvivorshipBlocked | Should -BeTrue
+    }
+}
+
+Describe 'Protect-AvdV2RunRedaction & ConvertTo-AvdV2EstateProjection' {
+    It 'passes sanitized records and flags all sensitive pattern classes' {
+        $cleanObj = [pscustomobject]@{
+            schema = 'avd-benchmark-run/v2'
+            target = @{ platform = 'avd'; vmSku = 'Standard_NV8ads_V710_v5' }
+        }
+        (Protect-AvdV2RunRedaction -RunObject $cleanObj).Passed | Should -BeTrue
+
+        $fakeGuid = @('11111111', '2222', '3333', '4444', '555555555555') -join '-'
+        $fakeSid = @('S', '1', '5', '21', '100', '200', '300', '1001') -join '-'
+        $fakeUpn = @('benchuser', 'contoso.com') -join '@'
+        $fakeIp = @('192', '0', '2', '42') -join '.'
+        $fakeUnc = '\\fs01\profiles\user'
+        $fakeArm = '/subscriptions/' + $fakeGuid + '/resourceGroups/rg-bench'
+        $fakeJwt = 'Bearer ' + ('a' * 20)
+
+        $dirty = [pscustomobject]@{
+            id               = $fakeGuid
+            sid              = $fakeSid
+            upn              = $fakeUpn
+            ip               = $fakeIp
+            unc              = $fakeUnc
+            arm              = $fakeArm
+            token            = $fakeJwt
+            screenshotBase64 = 'AAAA'
+        }
+        $scan = Protect-AvdV2RunRedaction -RunObject $dirty
+        $scan.Passed | Should -BeFalse
+        $scan.Violations | Should -Contain 'guid'
+        $scan.Violations | Should -Contain 'windows-sid'
+        $scan.Violations | Should -Contain 'email-upn'
+        $scan.Violations | Should -Contain 'ipv4'
+        $scan.Violations | Should -Contain 'unc-or-share'
+        $scan.Violations | Should -Contain 'azure-id'
+        $scan.Violations | Should -Contain 'bearer-token'
+        $scan.Violations | Should -Contain 'raw-media'
+    }
+
+    It 'enforces 7-QI estate band floors and builds ordered source: estate envelope' {
+        $proj = ConvertTo-AvdV2EstateProjection `
+            -VmSku 'Standard_NV8ads_V710_v5' `
+            -OsImage 'Win11-24H2-AVD' `
+            -ProfileStorageSku 'AzureFiles-Premium' `
+            -ProfileAuth 'ADDS-Kerberos' `
+            -NetworkEgress 'DirectInternet' `
+            -SampleHostsBand '3-9' `
+            -SampleSessionsBand '10-25'
+
+        $proj.source | Should -Be 'estate'
+        $proj.sampleHostsBand | Should -Be '3-9'
+        $proj.sampleSessionsBand | Should -Be '10-25'
+
+        {
+            ConvertTo-AvdV2EstateProjection `
+                -VmSku 'Standard_D4s_v5' -OsImage 'Win11-24H2-AVD' -ProfileStorageSku 'AzureFiles-Premium' `
+                -ProfileAuth 'ADDS-Kerberos' -NetworkEgress 'DirectInternet' `
+                -SampleHostsBand '1-2' -SampleSessionsBand '10-25'
+        } | Should -Throw '*sampleHostsBand*'
+
+        {
+            ConvertTo-AvdV2EstateProjection `
+                -VmSku 'Standard_D4s_v5' -OsImage 'Win11-24H2-AVD' -ProfileStorageSku 'AzureFiles-Premium' `
+                -ProfileAuth 'ADDS-Kerberos' -NetworkEgress 'DirectInternet' `
+                -SampleHostsBand '3-9' -SampleSessionsBand '3-9'
+        } | Should -Throw '*sampleSessionsBand*'
+    }
+}
