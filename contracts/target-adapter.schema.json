@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-target-adapter/v1.json",
+  "title": "avd-target-adapter/v1: target adapter contract",
+  "description": "Defines the four lifecycle operations and teardown boundaries for avd-benchmark v2 target adapters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "platform",
+    "mode",
+    "batchPrefix",
+    "operations",
+    "teardown"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": "avd-target-adapter/v1" },
+    "platform": { "enum": ["avd", "windows365", "vdi-external", "local"] },
+    "mode": { "enum": ["SandboxBatch", "ExternalAttach"] },
+    "batchPrefix": { "const": "avd-bm-batch-" },
+    "degradedNonSystemSupported": { "type": "boolean" },
+    "operations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prepareOrAttach", "stageAndVerifyGuest", "collectControlPlane", "cleanupAndVerify"],
+      "properties": {
+        "prepareOrAttach": { "type": "boolean" },
+        "stageAndVerifyGuest": { "type": "boolean" },
+        "collectControlPlane": { "type": "boolean" },
+        "cleanupAndVerify": { "type": "boolean" }
+      }
+    },
+    "teardown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entraAdministrativeUnitScoped", "testAccountPrefix", "crashTtlSweeper", "keepCopyBeforeDelete"],
+      "properties": {
+        "entraAdministrativeUnitScoped": { "type": "boolean" },
+        "testAccountPrefix": { "const": "avd-bm-test-" },
+        "crashTtlSweeper": { "type": "boolean" },
+        "keepCopyBeforeDelete": { "type": "boolean" }
+      }
+    }
+  }
+}
