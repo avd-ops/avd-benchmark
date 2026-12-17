@@ -1,0 +1,67 @@
+{
+  "$schema": "../contracts/scenario.schema.json",
+  "schema": "avd-benchmark-scenario/v1",
+  "scenarioId": "gpu-remoting-ux",
+  "version": "1.0.0",
+  "workloadClass": "medium",
+  "gpuMode": "optional",
+  "primaryEndpoint": "clientDecodedFps.p50",
+  "marginType": "superiority",
+  "marginValue": 5,
+  "resourceCaps": {
+    "maxSessions": 25,
+    "maxDriverVms": 25,
+    "sessionsPerDriverVm": 1,
+    "maxRampSteps": 6,
+    "maxWallClockMinutes": 45,
+    "maxRetries": 2
+  },
+  "actionGraph": [
+    {
+      "stepId": "sync-start-beacon",
+      "kind": "beacon-sync",
+      "triggerType": "client-triggered",
+      "thinkTimeMs": 0,
+      "timeoutMs": 10000
+    },
+    {
+      "stepId": "viewport-pan-zoom",
+      "kind": "d3d-viewport-pan",
+      "triggerType": "client-triggered",
+      "automationId": "FixtureViewportCanvas",
+      "thinkTimeMs": 250,
+      "timeoutMs": 15000
+    },
+    {
+      "stepId": "save-frame-digest",
+      "kind": "file-save",
+      "triggerType": "client-triggered",
+      "automationId": "SaveFixtureButton",
+      "scratchSubpath": "gpu-frame-digest.json",
+      "thinkTimeMs": 0,
+      "timeoutMs": 10000
+    }
+  ],
+  "stateEvaluator": {
+    "assertions": [
+      {
+        "assertionId": "frame-sequence-rendered",
+        "kind": "frame-sequence-hash",
+        "scratchSubpath": "gpu-frame-digest.json",
+        "weight": 0.6
+      },
+      {
+        "assertionId": "digest-written",
+        "kind": "scratch-file-nonempty",
+        "scratchSubpath": "gpu-frame-digest.json",
+        "weight": 0.4
+      }
+    ]
+  },
+  "sloGates": {
+    "interactive": true,
+    "maxInputDelayMsP95": 100,
+    "minTaskCompletionRatePct": 95,
+    "minClientDecodedFpsP50": 24
+  }
+}
