@@ -1,4 +1,5 @@
 #requires -Version 7.2
+
 <#
 .SYNOPSIS
     Runs an AVD Tier 1 benchmark profile and writes a redacted, validated C25 (avd-benchmark-result/v1) JSON file.
@@ -11,6 +12,38 @@
       - bcdr-profile-recovery
     Enforces the family spend rule: any mode that provisions or starts cloud resources requires
     -SandboxBatchApproval "go batch <id> $<total>".
+.PARAMETER ProfileId
+    Benchmark profile identifier to run.
+.PARAMETER WorkloadClass
+    Workload class (light, medium, heavy, power, or n/a).
+.PARAMETER VmSku
+    Session host VM SKU.
+.PARAMETER OsDiskType
+    Session host OS disk type.
+.PARAMETER EncryptionAtHost
+    Whether encryption at host is enabled.
+.PARAMETER WdotProfile
+    Host optimization profile.
+.PARAMETER DefenderCachePresealed
+    Whether Defender cache is pre-sealed.
+.PARAMETER FslogixExclusions
+    FSLogix exclusion level (full, partial, or none).
+.PARAMETER ProfileStorageSku
+    Storage SKU for FSLogix profiles.
+.PARAMETER RecoveryTier
+    Recovery tier (R0, R1, or R2).
+.PARAMETER Mode
+    Run mode (OfflineFixture, ExistingHostPool, or SandboxBatch).
+.PARAMETER StartStoppedHosts
+    Allow starting stopped hosts (requires -SandboxBatchApproval).
+.PARAMETER SandboxBatchApproval
+    Owner approval string for costed modes ("go batch <id> $<total>").
+.PARAMETER DiskSpdPath
+    Optional path to diskspd executable.
+.PARAMETER OutputPath
+    Directory for the JSON result file.
+.PARAMETER PassThru
+    Return the benchmark result object to the pipeline.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
