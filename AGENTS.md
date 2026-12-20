@@ -46,6 +46,11 @@ These hold in every AVD repo. The repo's own rules below and in CLAUDE.md add to
   Liquidware is the only partner named; other vendors appear only as prior art or categories.
 - **Real runs are the source of truth.** When a run shows something the tests missed, fix it, add
   a guard (a test or a check), and record the lesson.
+- **Centralize first (`avd-ops` decision 0046).** Before adding a repo-local guard test, encoding
+  or help check, report standard, or shared CI check, check `avd-ops` reusable workflows
+  (`reusable-hygiene.yml`, `reusable-security.yml`, `reusable-release.yml`) and
+  `docs/script-and-report-standards.md`. Any standard applying to two or more repos in `repos.json`
+  lives once in `avd-ops` and is called via a SHA-pinned reusable workflow.
 - **Write down what you learn** in the knowledge base this repo uses, in the same PR, or say why
   not (`no-kb` label and a `No KB entry: <reason>` line where the repo asks for it).
 - **Hooks are Claude Code's; the steps are everyone's.** If `.claude/settings.json` wires hooks
