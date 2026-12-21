@@ -60,6 +60,15 @@ bash ./scripts/run-benchmark.sh --profile multisession-density --workload-class 
 - **License boundary:** Under EUC Score's published terms, the free non-commercial Community Subscription applies to producing EUC benchmarking content and sharing it publicly at no cost; organizations with either more than 50 PCs or users, OR more than $1 million USD in annual revenues conducting tests for commercial or End-User Computing product-related purposes require a paid Enterprise Subscription. Keep EUC Score out of production hosts, golden images, and `avd-landing-zone` templates.
 - **Evidence format:** Only redacted `C25` (`avd-benchmark-result/v1`) outputs produced by `Invoke-AvdBenchmark.ps1` and validated by `Test-AvdBenchmarkResult` are submitted to `avd-assess`.
 
+## Four-Cloud & `Azure/FederalAVD` Alignment (`avd-ops` Decision 0052)
+
+`avd-benchmark` v2 is an active priority track aligned via contracts (zero external-repo runtime coupling) with [`Azure/FederalAVD`](https://github.com/Azure/FederalAVD) lab deployments:
+
+- **All four clouds (`contracts/cloud-profiles.json`):** `commercial` (`AzureCloud`), `usgov` (`AzureUSGovernment`), `ussec` (Secret, air-gapped), and `usnat` (Top Secret, air-gapped). Automated host pools are restricted to `commercial`.
+- **Contract-chained `ExternalAttach` (`contracts/federalavd-handoff.schema.json`):** Consumes sanitized FederalAVD deployment metadata (5 identity solutions, Standard vs. Automated host pools, Azure Files Provisioned v2 / ANF, FSLogix container modes, multi-subscription topologies, `TrustedLaunch`/`ConfidentialVM`, CMK-HSM, STIG baselines, Private Link, and AMPLS) via `-FederalAvdHandoffPath` and `ConvertFrom-FederalAvdHandoff`.
+- **Air-gapped offline artifact & VM-App bundle (`packaging/federalavd/`):** Build a SHA-256-verified staging bundle with `New-AvdBenchmarkOfflineBundle.ps1` and install/verify/uninstall cleanly on lab hosts with `Install-AvdBenchmarkGuest.ps1` (Windows PowerShell 5.1+, strictly ASCII).
+- **Hardened driver VM (`infra/driver-vm/main.bicep`):** `TrustedLaunch`/`ConfidentialVM`, `encryptionAtHost`, accelerated networking, optional `diskEncryptionSetResourceId`, `availabilityZone`, and `galleryImageVersionResourceId` for air-gapped images.
+
 ## Contract C25 (`avd-benchmark-result/v1`) and Redaction Guard
 
 Every result written by `Invoke-AvdBenchmark.ps1` is validated by `scripts/AvdBenchmark.psm1` (`Test-AvdBenchmarkResult`) before it touches disk:

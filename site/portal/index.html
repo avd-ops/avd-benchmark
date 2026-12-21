@@ -126,6 +126,9 @@
           <option value="Standard_D8s_v5">Standard_D8s_v5</option>
           <option value="Standard_D4s_v5">Standard_D4s_v5</option>
           <option value="Standard_E8s_v5">Standard_E8s_v5</option>
+          <option value="Standard_D8ads_v5">Standard_D8ads_v5</option>
+          <option value="Standard_NV8ads_A10_v5">Standard_NV8ads_A10_v5 (GPU)</option>
+          <option value="Standard_NV8ads_V710_v5">Standard_NV8ads_V710_v5 (GPU)</option>
         </select>
       </label>
     </div>
@@ -149,6 +152,42 @@
         <select id="run-exclusions">
           <option value="full" selected>full</option>
           <option value="partial">partial</option>
+          <option value="none">none</option>
+        </select>
+      </label>
+    </div>
+    <div class="row gap">
+      <label class="field" for="run-cloud"><span>Azure cloud</span>
+        <select id="run-cloud">
+          <option value="commercial" selected>commercial (AzureCloud)</option>
+          <option value="usgov">usgov (AzureUSGovernment)</option>
+          <option value="ussec">ussec (Secret, air-gapped)</option>
+          <option value="usnat">usnat (Top Secret, air-gapped)</option>
+        </select>
+      </label>
+      <label class="field" for="run-join-type"><span>Identity join type</span>
+        <select id="run-join-type">
+          <option value="entra-joined" selected>entra-joined</option>
+          <option value="hybrid-entra-joined">hybrid-entra-joined</option>
+          <option value="ad-domain-joined">ad-domain-joined</option>
+        </select>
+      </label>
+      <label class="field" for="run-profile-auth"><span>Profile auth</span>
+        <select id="run-profile-auth">
+          <option value="entra-kerberos" selected>entra-kerberos</option>
+          <option value="ad-ds">ad-ds</option>
+          <option value="entra-ds">entra-ds</option>
+          <option value="none">none</option>
+        </select>
+      </label>
+      <label class="field" for="run-profile-storage"><span>Profile storage SKU</span>
+        <select id="run-profile-storage">
+          <option value="Premium_ZRS" selected>Premium_ZRS</option>
+          <option value="Premium_LRS">Premium_LRS</option>
+          <option value="Standard_ZRS">Standard_ZRS</option>
+          <option value="ANF_Standard">ANF_Standard</option>
+          <option value="ANF_Premium">ANF_Premium</option>
+          <option value="ANF_Ultra">ANF_Ultra</option>
           <option value="none">none</option>
         </select>
       </label>

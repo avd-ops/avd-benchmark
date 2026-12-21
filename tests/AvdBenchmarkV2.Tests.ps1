@@ -326,3 +326,152 @@ Describe 'Protect-AvdV2RunRedaction & ConvertTo-AvdV2EstateProjection' {
         } | Should -Throw '*sampleSessionsBand*'
     }
 }
+
+Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
+    It 'loads all four FederalAVD cloud profiles with accurate air-gap and Automated pool flags' {
+        $comm = Get-AvdV2CloudProfile -Cloud 'commercial' -HostPoolManagement 'automated'
+        $comm.azCloudName | Should -Be 'AzureCloud'
+        $comm.airGapped | Should -BeFalse
+        $comm.automatedHostPoolsSupported | Should -BeTrue
+
+        $gov = Get-AvdV2CloudProfile -Cloud 'usgov'
+        $gov.azCloudName | Should -Be 'AzureUSGovernment'
+        $gov.airGapped | Should -BeFalse
+        $gov.automatedHostPoolsSupported | Should -BeFalse
+
+        $sec = Get-AvdV2CloudProfile -Cloud 'ussec'
+        $sec.azCloudName | Should -Be 'USSEC'
+        $sec.airGapped | Should -BeTrue
+
+        $nat = Get-AvdV2CloudProfile -Cloud 'usnat'
+        $nat.azCloudName | Should -Be 'USNat'
+        $nat.airGapped | Should -BeTrue
+
+        { Get-AvdV2CloudProfile -Cloud 'unknown-cloud' } | Should -Throw '*Unsupported cloud*'
+        { Get-AvdV2CloudProfile -Cloud 'usgov' -HostPoolManagement 'automated' } | Should -Throw '*Commercial*'
+        { Get-AvdV2CloudProfile -Cloud 'ussec' -HostPoolManagement 'automated' } | Should -Throw '*Commercial*'
+    }
+
+    It 'converts FederalAVD Standard and Automated handoffs across identities, Provisioned v2, and ANF' {
+        $govHandoff = @{
+            schema                         = 'avd-federalavd-handoff/v1'
+            cloud                          = 'usgov'
+            hostPoolManagement             = 'standard'
+            poolType                       = 'pooled'
+            identitySolution               = 'ActiveDirectoryDomainServices'
+            fslogixContainerType           = 'ProfileOfficeContainer'
+            fslogixStorageService          = 'AzureFiles'
+            fslogixProfileStorageTier      = 'Premium'
+            fslogixProfileBillingModel     = 'ProvisionedV2'
+            fslogixProfileStorageRedundancy = 'ZRS'
+            securityType                   = 'ConfidentialVM'
+            diskEncryption                 = 'cvm-cmk'
+            avdPublicNetworkAccess         = 'Disabled'
+            monitoringTopology             = 'multi-subscription'
+            amplsPrivateMonitoring         = $true
+            stigBaseline                   = 'dod-stig'
+            osOptimizer                    = 'federalavd-optimize'
+            vmSku                          = 'Standard_D8ads_v5'
+            osDiskType                     = 'Premium_LRS'
+            airGapped                      = $false
+        }
+        $res = ConvertFrom-FederalAvdHandoff -Handoff $govHandoff
+        $res.JoinType | Should -Be 'ad-domain-joined'
+        $res.ProfileAuth | Should -Be 'ad-ds'
+        $res.ProfileStorageSku | Should -Be 'PremiumV2_ZRS'
+        $res.NetworkEgress | Should -Be 'private-link'
+        $res.AllowOutOfBandVmLifecycle | Should -BeTrue
+        $res.TargetAdapter.mode | Should -Be 'ExternalAttach'
+        $res.TargetAdapter.multiSubscription.monitoringSeparate | Should -BeTrue
+        $res.SecurityPosture.securityType | Should -Be 'ConfidentialVM'
+        $res.SecurityPosture.stigBaseline | Should -Be 'dod-stig'
+        $res.Middleware.fslogixContainerMode | Should -Be 'ProfileOfficeContainer'
+
+        $autoHandoff = @{
+            schema                         = 'avd-federalavd-handoff/v1'
+            cloud                          = 'commercial'
+            hostPoolManagement             = 'automated'
+            poolType                       = 'pooled'
+            identitySolution               = 'EntraKerberos-CloudOnly'
+            fslogixContainerType           = 'CloudCacheProfileContainer'
+            fslogixStorageService          = 'AzureNetAppFiles'
+            fslogixNetAppServiceLevel      = 'Premium'
+            securityType                   = 'TrustedLaunch'
+            diskEncryption                 = 'pmk-and-cmk'
+            avdPublicNetworkAccess         = 'EnabledForClientsOnly'
+            monitoringTopology             = 'single-subscription'
+            amplsPrivateMonitoring         = $false
+            stigBaseline                   = 'none'
+            osOptimizer                    = 'avd-ops-reviewed-v1'
+            vmSku                          = 'Standard_E4s_v5'
+            osDiskType                     = 'Premium_LRS'
+            airGapped                      = $false
+        }
+        $autoRes = ConvertFrom-FederalAvdHandoff -Handoff $autoHandoff
+        $autoRes.ProfileStorageSku | Should -Be 'ANF_Premium'
+        $autoRes.AutomatedPoolPolicySafe | Should -BeTrue
+        $autoRes.AllowOutOfBandVmLifecycle | Should -BeFalse
+        $autoRes.AllowDirectRunCommand | Should -BeFalse
+        $autoRes.Middleware.appDelivery | Should -Be 'vm-applications'
+        $autoRes.TargetAdapter.degradedNonSystemSupported | Should -BeTrue
+
+        $hybridHandoff = $autoHandoff.Clone()
+        $hybridHandoff.hostPoolManagement = 'standard'
+        $hybridHandoff.identitySolution = 'EntraKerberos-Hybrid'
+        (ConvertFrom-FederalAvdHandoff -Handoff $hybridHandoff).JoinType | Should -Be 'hybrid-entra-joined'
+
+        $edsHandoff = $hybridHandoff.Clone()
+        $edsHandoff.identitySolution = 'EntraDomainServices'
+        (ConvertFrom-FederalAvdHandoff -Handoff $edsHandoff).ProfileAuth | Should -Be 'entra-ds'
+
+        $keyHandoff = $hybridHandoff.Clone()
+        $keyHandoff.identitySolution = 'EntraId'
+        (ConvertFrom-FederalAvdHandoff -Handoff $keyHandoff).ProfileAuthDetail | Should -Be 'storage-key'
+    }
+
+    It 'builds a redacted v2 offline run bundle and catches sovereign endpoints in redaction scan' {
+        $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
+        $bundle.schema | Should -Be 'avd-benchmark-run/v2'
+        $bundle.cloud | Should -Be 'ussec'
+        $bundle.airGapped | Should -BeTrue
+        $bundle.source | Should -Be 'fixture'
+        (Protect-AvdV2RunRedaction -RunObject $bundle).Passed | Should -BeTrue
+
+        foreach ($suffix in @(
+            'acct.file.core.usgovcloudapi.net',
+            'acct.blob.core.microsoft.scloud',
+            'acct.file.core.eaglex.ic.gov',
+            'myvault.vault.usgovcloudapi.net'
+        )) {
+            $scan = Protect-AvdV2RunRedaction -RunObject ([pscustomobject]@{ note = $suffix })
+            $scan.Passed | Should -BeFalse -Because "Expected sovereign endpoint '$suffix' to be flagged"
+            $scan.Violations | Should -Contain 'sovereign-endpoint'
+        }
+    }
+
+    It 'builds an offline FederalAVD bundle passing Test-AvdV2ManifestProvenance' {
+        $bundleDir = Join-Path $TestDrive 'fedavd-bundle'
+        $scriptPath = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'New-AvdBenchmarkOfflineBundle.ps1'
+        $out = & $scriptPath -OutputPath $bundleDir
+        $out.FileCount | Should -BeGreaterOrEqual 4
+        $check = Test-AvdV2ManifestProvenance -RootPath $bundleDir -ManifestPath $out.ManifestPath
+        $check.IsValid | Should -BeTrue -Because ($check.Errors -join '; ')
+    }
+
+    It 'hardens infra/driver-vm/main.bicep for Zero Trust, CMK, AZ pinning, and air-gapped gallery images' {
+        $bicep = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'infra' 'driver-vm' 'main.bicep') -Raw
+        foreach ($token in @('securityType', 'TrustedLaunch', 'ConfidentialVM', 'encryptionAtHost', 'acceleratedNetworking', 'diskEncryptionSetResourceId', 'availabilityZone', 'galleryImageVersionResourceId', 'secureBootEnabled', 'vTpmEnabled')) {
+            $bicep | Should -Match $token
+        }
+        $bicep | Should -Not -Match 'core\.windows\.net|vault\.azure\.net|management\.azure\.com'
+    }
+
+    It 'keeps all .ps1 and .psm1 files strictly ASCII (U+0000-U+007F)' {
+        $scripts = Get-ChildItem -Path $script:RepoRoot -Recurse -File -Include '*.ps1', '*.psm1' |
+            Where-Object { $_.FullName -notmatch '\\\.worktrees\\' }
+        foreach ($s in $scripts) {
+            $content = Get-Content -LiteralPath $s.FullName -Raw
+            ($content -match '[^\x00-\x7F]') | Should -BeFalse -Because "Non-ASCII character detected in $($s.FullName)"
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "$comment": "Sample Azure/FederalAVD vmApplications.json entry for policy-compliant Automated Host Pool lab benchmarking (non-production only).",
+  "name": "AvdBenchmarkGuest",
+  "version": "1.0.0",
+  "description": "Transient, SHA-256-verified avd-benchmark lab guest bundle (uninstall after benchmark run).",
+  "packageFileName": "AvdBenchmarkGuest.zip",
+  "installCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Install",
+  "removeCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Uninstall",
+  "updateCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Install",
+  "supportedOperatingSystem": "Windows",
+  "configurationReferenceRequired": false
+}

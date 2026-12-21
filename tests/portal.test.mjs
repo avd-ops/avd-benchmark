@@ -188,3 +188,38 @@ test('benchmark-core.js enforces SandboxBatch approval gate and validates all se
   assert.match(read('site/portal/index.html'), /id="filter-generator"/);
   assert.match(read('site/portal/portal.js'), /eucscore\.com\/freeware\//);
 });
+
+test('portal supports four clouds, FederalAVD identity/storage options, and active C32 GPU SKUs', () => {
+  assert.ok(core.ALLOWED_CLOUDS.includes('commercial'));
+  assert.ok(core.ALLOWED_CLOUDS.includes('usgov'));
+  assert.ok(core.ALLOWED_CLOUDS.includes('ussec'));
+  assert.ok(core.ALLOWED_CLOUDS.includes('usnat'));
+  assert.ok(core.ALLOWED_VM_SKUS.includes('Standard_NV8ads_A10_v5'));
+  assert.ok(core.ALLOWED_VM_SKUS.includes('Standard_NV8ads_V710_v5'));
+  assert.ok(!core.ALLOWED_VM_SKUS.includes('Standard_NV8as_v4'));
+
+  const govPwsh = core.buildCommandBlock({
+    shell: 'pwsh',
+    profileId: 'multisession-density',
+    vmSku: 'Standard_NV8ads_A10_v5',
+    cloud: 'usgov',
+    joinType: 'ad-domain-joined',
+    profileAuth: 'ad-ds',
+    profileStorageSku: 'ANF_Premium',
+    mode: 'OfflineFixture'
+  });
+  assert.match(govPwsh.command, /-Cloud usgov/);
+  assert.match(govPwsh.command, /-JoinType ad-domain-joined/);
+  assert.match(govPwsh.command, /-ProfileAuth ad-ds/);
+  assert.match(govPwsh.command, /-ProfileStorageSku ANF_Premium/);
+
+  const secBash = core.buildCommandBlock({
+    shell: 'bash',
+    profileId: 'storage-fslogix-io',
+    cloud: 'ussec',
+    profileStorageSku: 'ANF_Standard',
+    mode: 'OfflineFixture'
+  });
+  assert.match(secBash.command, /--cloud ussec/);
+  assert.match(secBash.command, /--profile-storage-sku ANF_Standard/);
+});

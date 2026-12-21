@@ -493,8 +493,9 @@ function Protect-AvdV2RunRedaction {
         'windows-sid'  = '\bS-1-5-(?:\d+-){2,}\d+\b'
         'email-upn'    = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
         'ipv4'         = '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
-        'unc-or-share' = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
-        'azure-id'     = '/subscriptions/[0-9a-fA-F-]{36}'
+        'unc-or-share'       = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
+        'sovereign-endpoint' = '\.(core\.usgovcloudapi\.net|core\.microsoft\.scloud|core\.eaglex\.ic\.gov|vault\.usgovcloudapi\.net|vault\.microsoft\.scloud|vault\.eaglex\.ic\.gov)\b'
+        'azure-id'           = '/subscriptions/[0-9a-fA-F-]{36}'
         'bearer-token' = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
         'raw-media'    = '"(screenshot|screenshotBase64|windowTitle)"\s*:'
     }
@@ -546,6 +547,350 @@ function ConvertTo-AvdV2EstateProjection {
     }
 }
 
+function Get-AvdV2CloudProfile {
+    <#
+    .SYNOPSIS
+        Loads one of the four FederalAVD cloud profiles (commercial, usgov, ussec, usnat) from contracts/cloud-profiles.json.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Cloud,
+
+        [Parameter()]
+        [ValidateSet('standard', 'automated', 'external')]
+        [string]$HostPoolManagement = 'standard'
+    )
+
+    $profilesPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'contracts' 'cloud-profiles.json'
+    if (-not (Test-Path -LiteralPath $profilesPath -PathType Leaf)) {
+        throw "Cloud profiles file not found: $profilesPath"
+    }
+    $catalog = Get-Content -LiteralPath $profilesPath -Raw | ConvertFrom-Json -AsHashtable
+    $cloudKey = $Cloud.ToLowerInvariant()
+    if (-not $catalog.clouds.ContainsKey($cloudKey)) {
+        throw "Unsupported cloud '$Cloud'. Expected one of: commercial, usgov, ussec, usnat."
+    }
+    $profile = $catalog.clouds[$cloudKey]
+    if ($HostPoolManagement -eq 'automated' -and -not [bool]$profile.automatedHostPoolsSupported) {
+        throw "Automated host pools are supported only in Azure Commercial (not '$cloudKey')."
+    }
+    return [pscustomobject]$profile
+}
+
+function ConvertFrom-FederalAvdHandoff {
+    <#
+    .SYNOPSIS
+        Converts a sanitized avd-federalavd-handoff/v1 payload into an aligned TargetAdapter and RunDescriptor.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Handoff
+    )
+
+    $doc = if ($Handoff -is [string]) {
+        $Handoff | ConvertFrom-Json -AsHashtable
+    } elseif ($Handoff -is [System.Collections.IDictionary]) {
+        $Handoff
+    } else {
+        $Handoff | ConvertTo-Json -Depth 12 | ConvertFrom-Json -AsHashtable
+    }
+
+    if ($doc['schema'] -ne 'avd-federalavd-handoff/v1') {
+        throw "Unsupported handoff schema: '$($doc['schema'])'. Expected 'avd-federalavd-handoff/v1'."
+    }
+    $requiredKeys = @(
+        'cloud', 'hostPoolManagement', 'poolType', 'identitySolution',
+        'fslogixContainerType', 'fslogixStorageService', 'securityType',
+        'diskEncryption', 'avdPublicNetworkAccess', 'monitoringTopology',
+        'amplsPrivateMonitoring', 'stigBaseline', 'osOptimizer', 'vmSku', 'osDiskType', 'airGapped'
+    )
+    foreach ($rk in $requiredKeys) {
+        if (-not $doc.ContainsKey($rk)) {
+            throw "Missing required FederalAVD handoff property '$rk'."
+        }
+    }
+
+    $cloudProfile = Get-AvdV2CloudProfile -Cloud ([string]$doc['cloud']) -HostPoolManagement ([string]$doc['hostPoolManagement'])
+    $idSolution = [string]$doc['identitySolution']
+    $joinMap = @{
+        'ActiveDirectoryDomainServices' = 'ad-domain-joined'
+        'EntraDomainServices'           = 'ad-domain-joined'
+        'EntraKerberos-Hybrid'          = 'hybrid-entra-joined'
+        'EntraKerberos-CloudOnly'       = 'entra-joined'
+        'EntraId'                       = 'entra-joined'
+    }
+    if (-not $joinMap.ContainsKey($idSolution)) {
+        throw "Unsupported identitySolution '$idSolution'."
+    }
+    $authMap = @{
+        'ActiveDirectoryDomainServices' = 'ad-ds'
+        'EntraDomainServices'           = 'entra-ds'
+        'EntraKerberos-Hybrid'          = 'entra-kerberos'
+        'EntraKerberos-CloudOnly'       = 'entra-kerberos'
+        'EntraId'                       = 'none'
+    }
+    $authDetailMap = @{
+        'ActiveDirectoryDomainServices' = 'ad-ds'
+        'EntraDomainServices'           = 'entra-ds'
+        'EntraKerberos-Hybrid'          = 'entra-kerberos-hybrid'
+        'EntraKerberos-CloudOnly'       = 'entra-kerberos-cloud-only'
+        'EntraId'                       = 'storage-key'
+    }
+
+    $storageSvc = [string]$doc['fslogixStorageService']
+    $profileStorageSku = 'none'
+    if ($storageSvc -eq 'AzureFiles') {
+        $tier = if ($doc.ContainsKey('fslogixProfileStorageTier') -and $doc['fslogixProfileStorageTier'] -ne 'none') { [string]$doc['fslogixProfileStorageTier'] } else { 'Premium' }
+        $billing = if ($doc.ContainsKey('fslogixProfileBillingModel') -and $doc['fslogixProfileBillingModel'] -ne 'none') { [string]$doc['fslogixProfileBillingModel'] } else { 'Legacy' }
+        $red = if ($doc.ContainsKey('fslogixProfileStorageRedundancy') -and $doc['fslogixProfileStorageRedundancy'] -ne 'none') { [string]$doc['fslogixProfileStorageRedundancy'] } else { 'ZRS' }
+        $prefix = if ($billing -eq 'ProvisionedV2') { "${tier}V2" } else { $tier }
+        $profileStorageSku = "${prefix}_${red}"
+    } elseif ($storageSvc -eq 'AzureNetAppFiles') {
+        $lvl = if ($doc.ContainsKey('fslogixNetAppServiceLevel') -and $doc['fslogixNetAppServiceLevel'] -ne 'none') { [string]$doc['fslogixNetAppServiceLevel'] } else { 'Standard' }
+        $profileStorageSku = "ANF_${lvl}"
+    } elseif ($storageSvc -ne 'none') {
+        throw "Unsupported fslogixStorageService '$storageSvc'."
+    }
+
+    $plMap = @{
+        'Enabled'               = 'none'
+        'EnabledForClientsOnly' = 'enabled-for-clients-only'
+        'Disabled'              = 'private-only'
+    }
+    $avdAccess = [string]$doc['avdPublicNetworkAccess']
+    if (-not $plMap.ContainsKey($avdAccess)) {
+        throw "Unsupported avdPublicNetworkAccess '$avdAccess'."
+    }
+    $networkEgress = if ($avdAccess -eq 'Disabled') { 'private-link' } else { 'nat-gateway' }
+
+    $mgmt = [string]$doc['hostPoolManagement']
+    $isAutomated = ($mgmt -eq 'automated')
+    $appDelivery = if ($doc.ContainsKey('appDelivery') -and $doc['appDelivery']) {
+        [string]$doc['appDelivery']
+    } elseif ($isAutomated) {
+        'vm-applications'
+    } else {
+        'native-image'
+    }
+
+    $airGapped = [bool]$doc['airGapped'] -or [bool]$cloudProfile.airGapped
+    $cpSeparate = if ($doc.ContainsKey('controlPlaneSeparateSubscription')) { [bool]$doc['controlPlaneSeparateSubscription'] } else { ([string]$doc['monitoringTopology'] -eq 'multi-subscription') }
+    $monSeparate = if ($doc.ContainsKey('monitoringSeparateSubscription')) { [bool]$doc['monitoringSeparateSubscription'] } else { ([string]$doc['monitoringTopology'] -eq 'multi-subscription') }
+
+    $targetAdapter = [ordered]@{
+        schema                   = 'avd-target-adapter/v1'
+        platform                 = 'avd'
+        mode                     = 'ExternalAttach'
+        cloud                    = [string]$doc['cloud']
+        airGapped                = $airGapped
+        targetSource             = 'federalavd-handoff'
+        hostPoolManagement       = $mgmt
+        automatedPoolPolicySafe  = $isAutomated
+        multiSubscription        = [ordered]@{
+            controlPlaneSeparate = $cpSeparate
+            monitoringSeparate   = $monSeparate
+        }
+        batchPrefix              = 'avd-bm-batch-'
+        degradedNonSystemSupported = $isAutomated
+        operations               = [ordered]@{
+            prepareOrAttach     = $true
+            stageAndVerifyGuest = (-not $isAutomated) -or ($appDelivery -eq 'vm-applications')
+            collectControlPlane = $true
+            cleanupAndVerify    = $true
+        }
+        teardown                 = [ordered]@{
+            entraAdministrativeUnitScoped = $true
+            testAccountPrefix             = 'avd-bm-test-'
+            crashTtlSweeper               = $true
+            keepCopyBeforeDelete          = $true
+        }
+    }
+
+    return [pscustomobject]@{
+        CloudProfile      = $cloudProfile
+        TargetAdapter     = $targetAdapter
+        JoinType          = $joinMap[$idSolution]
+        ProfileAuth       = $authMap[$idSolution]
+        ProfileAuthDetail = $authDetailMap[$idSolution]
+        ProfileStorageSku = $profileStorageSku
+        NetworkEgress     = $networkEgress
+        OsDiskType        = [string]$doc['osDiskType']
+        VmSku             = [string]$doc['vmSku']
+        IdentitySolution  = $idSolution
+        HostPoolManagement = $mgmt
+        AutomatedPoolPolicySafe = $isAutomated
+        AllowOutOfBandVmLifecycle = (-not $isAutomated)
+        AllowDirectRunCommand     = (-not $isAutomated)
+        TopologyMode      = [string]$doc['monitoringTopology']
+        AirGapped         = $airGapped
+        Middleware        = [ordered]@{
+            profileManager       = if ([string]$doc['fslogixContainerType'] -eq 'none') { 'local' } else { 'fslogix' }
+            fslogixContainerMode = [string]$doc['fslogixContainerType']
+            profileStorageSku    = $profileStorageSku
+            appDelivery          = $appDelivery
+            osOptimizer          = [string]$doc['osOptimizer']
+            securityStack        = 'defender'
+            exclusionScope       = 'full'
+        }
+        SecurityPosture   = [ordered]@{
+            securityType           = [string]$doc['securityType']
+            diskEncryption         = [string]$doc['diskEncryption']
+            stigBaseline           = [string]$doc['stigBaseline']
+            privateLinkTopology    = $plMap[$avdAccess]
+            amplsPrivateMonitoring = [bool]$doc['amplsPrivateMonitoring']
+        }
+    }
+}
+
+function New-AvdV2OfflineRunBundle {
+    <#
+    .SYNOPSIS
+        Builds a deterministic, redacted avd-benchmark-run/v2 fixture bundle aligned with cloud and FederalAVD posture.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateSet('gpu-remoting-ux', 'knowledge-worker-multiapp', 'logon-storm-fslogix', 'storage-micro-io', 'control-plane-autoscale', 'bcdr-profile-recovery')]
+        [string]$ScenarioId = 'knowledge-worker-multiapp',
+
+        [Parameter()]
+        [string]$Cloud = 'commercial',
+
+        [Parameter()]
+        [string]$VmSku = 'Standard_D8ads_v5',
+
+        [Parameter()]
+        [int]$Vcpu = 8,
+
+        [Parameter()]
+        [double]$MemoryGiB = 32,
+
+        [Parameter()]
+        [string]$OsDiskType = 'Premium_LRS',
+
+        [Parameter()]
+        [ValidateSet('OfflineFixture', 'SandboxBatch', 'ExternalAttach')]
+        [string]$Mode = 'OfflineFixture',
+
+        [Parameter()]
+        $FederalAvdHandoff = $null
+    )
+
+    $descriptor = if ($null -ne $FederalAvdHandoff) {
+        ConvertFrom-FederalAvdHandoff -Handoff $FederalAvdHandoff
+    } else {
+        $cp = Get-AvdV2CloudProfile -Cloud $Cloud
+        [pscustomobject]@{
+            CloudProfile       = $cp
+            VmSku              = $VmSku
+            OsDiskType         = $OsDiskType
+            IdentitySolution   = 'EntraKerberos-CloudOnly'
+            HostPoolManagement = 'standard'
+            TopologyMode       = 'single-subscription'
+            AirGapped          = [bool]$cp.airGapped
+            Middleware         = [ordered]@{
+                profileManager       = 'fslogix'
+                fslogixContainerMode = 'ProfileContainer'
+                profileStorageSku    = 'Premium_ZRS'
+                appDelivery          = 'native-image'
+                osOptimizer          = 'avd-ops-reviewed-v1'
+                securityStack        = 'defender'
+                exclusionScope       = 'full'
+            }
+            SecurityPosture    = [ordered]@{
+                securityType           = 'TrustedLaunch'
+                diskEncryption         = 'pmk'
+                stigBaseline           = 'none'
+                privateLinkTopology    = 'none'
+                amplsPrivateMonitoring = $false
+            }
+        }
+    }
+
+    $dateStr = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+    $dateCompact = $dateStr.Replace('-', '')
+    $cloudId = [string]$descriptor.CloudProfile.id
+    $manifestHash = ('0' * 64)
+    $rawHash = ('a' * 64)
+
+    $bundle = [ordered]@{
+        schema             = 'avd-benchmark-run/v2'
+        runId              = "bmv2-$dateCompact-$ScenarioId-$cloudId"
+        date               = $dateStr
+        mode               = $Mode
+        source             = 'fixture'
+        platform           = 'avd'
+        cloud              = $cloudId
+        airGapped          = [bool]$descriptor.AirGapped
+        hostPoolManagement = [string]$descriptor.HostPoolManagement
+        topologyMode       = [string]$descriptor.TopologyMode
+        identitySolution   = [string]$descriptor.IdentitySolution
+        securityPosture    = $descriptor.SecurityPosture
+        remotingProtocol   = 'rdp-shortpath'
+        scenario           = [ordered]@{
+            scenarioId     = $ScenarioId
+            version        = '1.0.0'
+            workloadClass  = 'medium'
+            experimentMode = 'FixedDensityAB'
+            arm            = 'single'
+            manifestSha256 = $manifestHash
+        }
+        hardwareDescriptor = [ordered]@{
+            vmSku                  = [string]$descriptor.VmSku
+            vcpu                   = $Vcpu
+            memoryGiB              = $MemoryGiB
+            osDiskType             = [string]$descriptor.OsDiskType
+            gpuSku                 = if ($ScenarioId -eq 'gpu-remoting-ux') { 'Standard_NV8ads_A10_v5' } else { 'none' }
+            gpuVendor              = if ($ScenarioId -eq 'gpu-remoting-ux') { 'nvidia' } else { 'none' }
+            gpuDriverMode          = if ($ScenarioId -eq 'gpu-remoting-ux') { 'extension' } else { 'none' }
+            graphicsEncodingPolicy = if ($ScenarioId -eq 'gpu-remoting-ux') { 'avc444-hw' } else { 'cpu-default' }
+        }
+        middleware         = $descriptor.Middleware
+        driverTopology     = [ordered]@{
+            driverVmSku         = 'Standard_D4s_v5'
+            driverCount         = 1
+            sessionsPerDriverVm = 1
+            singleAz            = $true
+            mockSidecarVmSku    = 'Standard_D2s_v5'
+        }
+        correlation        = [ordered]@{
+            driftRateMsPerMin    = 0.12
+            halfRttUncertaintyMs = 3.5
+            wireAttributionValid = $true
+            lGlassMs             = [ordered]@{ n = 60; p50 = 62; p90 = 84; p95 = 92; p99 = 110 }
+            lGuestMs             = [ordered]@{ n = 60; p50 = 28; p90 = 40; p95 = 46; p99 = 58 }
+            lWireMs              = [ordered]@{ n = 60; p50 = 34; p90 = 44; p95 = 46; p99 = 52 }
+            inputDelayMs         = [ordered]@{ n = 60; p50 = 22; p90 = 36; p95 = 44; p99 = 61 }
+        }
+        evaluator          = [ordered]@{
+            attemptedSteps        = 60
+            completedSteps        = 60
+            timedOutSteps         = 0
+            taskCompletionRatePct = 100.0
+            stepTimeoutRatePct    = 0.0
+            partialScore          = 1.0
+            censoringApplied      = $false
+        }
+        validity           = [ordered]@{
+            status                = 'valid'
+            reasons               = @()
+            retryCount            = 0
+            circuitBreakerTripped = $false
+        }
+        redaction          = [ordered]@{
+            inBatchScannerRan = $true
+            rawArtifactSha256 = $rawHash
+        }
+    }
+
+    $scan = Protect-AvdV2RunRedaction -RunObject $bundle
+    if (-not $scan.Passed) {
+        throw "v2 run bundle failed in-batch redaction scan: $($scan.Violations -join ', ')"
+    }
+    return $bundle
+}
+
 Export-ModuleMember -Function @(
     'Test-AvdV2ScratchSubpath',
     'Test-AvdV2ScenarioBundle',
@@ -557,5 +902,8 @@ Export-ModuleMember -Function @(
     'Test-AvdV2RunValidity',
     'Invoke-AvdV2StatisticalComparison',
     'Protect-AvdV2RunRedaction',
-    'ConvertTo-AvdV2EstateProjection'
+    'ConvertTo-AvdV2EstateProjection',
+    'Get-AvdV2CloudProfile',
+    'ConvertFrom-FederalAvdHandoff',
+    'New-AvdV2OfflineRunBundle'
 )

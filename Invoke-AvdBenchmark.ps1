@@ -32,6 +32,24 @@
     Storage SKU for FSLogix profiles.
 .PARAMETER RecoveryTier
     Recovery tier (R0, R1, or R2).
+.PARAMETER Cloud
+    Target Azure cloud profile (commercial, usgov, ussec, or usnat).
+.PARAMETER JoinType
+    Session host identity join type (entra-joined, hybrid-entra-joined, or ad-domain-joined).
+.PARAMETER ProfileAuth
+    FSLogix profile share authentication method (entra-kerberos, ad-ds, entra-ds, or none).
+.PARAMETER NetworkEgress
+    Session host outbound egress path (nat-gateway, azure-firewall, nva, default-outbound, public-ip, or private-link).
+.PARAMETER SmbChannelEncryption
+    SMB channel encryption posture for profile storage.
+.PARAMETER OsImage
+    Session host OS image identifier from the pinned C25 enum.
+.PARAMETER IntuneEnrolled
+    Whether session hosts are enrolled in Microsoft Intune.
+.PARAMETER FederalAvdHandoffPath
+    Optional path to a sanitized avd-federalavd-handoff/v1 JSON file used to populate environment fields.
+.PARAMETER EmitV2Bundle
+    Write a validated companion avd-benchmark-run/v2 JSON bundle alongside the C25 result.
 .PARAMETER Mode
     Run mode (OfflineFixture, ExistingHostPool, or SandboxBatch).
 .PARAMETER StartStoppedHosts
@@ -77,12 +95,45 @@ param(
     [string]$FslogixExclusions = 'full',
 
     [Parameter()]
-    [ValidateSet('Premium_ZRS', 'Premium_LRS', 'Standard_ZRS', 'Standard_LRS', 'AzureNetAppFiles_Standard', 'AzureNetAppFiles_Premium', 'none')]
+    [ValidateSet('Premium_ZRS', 'Premium_LRS', 'Standard_ZRS', 'Standard_LRS', 'Standard_GZRS', 'Standard_GRS', 'ANF_Standard', 'ANF_Premium', 'ANF_Ultra', 'none')]
     [string]$ProfileStorageSku = 'Premium_ZRS',
 
     [Parameter()]
     [ValidateSet('R0', 'R1', 'R2')]
     [string]$RecoveryTier = 'R1',
+
+    [Parameter()]
+    [ValidateSet('commercial', 'usgov', 'ussec', 'usnat')]
+    [string]$Cloud = 'commercial',
+
+    [Parameter()]
+    [ValidateSet('entra-joined', 'hybrid-entra-joined', 'ad-domain-joined')]
+    [string]$JoinType = 'entra-joined',
+
+    [Parameter()]
+    [ValidateSet('entra-kerberos', 'ad-ds', 'entra-ds', 'none')]
+    [string]$ProfileAuth = 'entra-kerberos',
+
+    [Parameter()]
+    [ValidateSet('nat-gateway', 'azure-firewall', 'nva', 'default-outbound', 'public-ip', 'private-link')]
+    [string]$NetworkEgress = 'nat-gateway',
+
+    [Parameter()]
+    [ValidateSet('AES-128-GCM+AES-256-GCM', 'AES-256-GCM-only', 'includes-CCM', 'default', 'none')]
+    [string]$SmbChannelEncryption = 'AES-128-GCM+AES-256-GCM',
+
+    [Parameter()]
+    [ValidateSet('win11-24h2-avd-m365', 'win11-24h2-avd', 'win11-23h2-avd-m365', 'win11-23h2-avd', 'win10-22h2-avd', 'ws2025-datacenter', 'ws2022-datacenter', 'custom-optimized', 'custom-unoptimized')]
+    [string]$OsImage = 'win11-24h2-avd-m365',
+
+    [Parameter()]
+    [bool]$IntuneEnrolled = $true,
+
+    [Parameter()]
+    [string]$FederalAvdHandoffPath,
+
+    [Parameter()]
+    [switch]$EmitV2Bundle,
 
     [Parameter()]
     [ValidateSet('OfflineFixture', 'ExistingHostPool', 'SandboxBatch')]
@@ -135,6 +186,14 @@ $result = Invoke-AvdBenchmarkProfile `
     -FslogixExclusions $FslogixExclusions `
     -ProfileStorageSku $ProfileStorageSku `
     -RecoveryTier $RecoveryTier `
+    -Cloud $Cloud `
+    -JoinType $JoinType `
+    -ProfileAuth $ProfileAuth `
+    -NetworkEgress $NetworkEgress `
+    -SmbChannelEncryption $SmbChannelEncryption `
+    -OsImage $OsImage `
+    -IntuneEnrolled $IntuneEnrolled `
+    -FederalAvdHandoffPath $FederalAvdHandoffPath `
     -Mode $Mode `
     -StartStoppedHosts:$StartStoppedHosts `
     -SandboxBatchApproval $SandboxBatchApproval `
@@ -147,6 +206,14 @@ if ($PSCmdlet.ShouldProcess($OutputPath, "Write C25 benchmark result $($result.i
     $outFile = Join-Path $OutputPath "$($result.id).json"
     $json = $result | ConvertTo-Json -Depth 12
     Set-Content -LiteralPath $outFile -Value $json -Encoding utf8NoBOM
+    if ($EmitV2Bundle) {
+        $v2ModulePath = Join-Path $PSScriptRoot 'scripts' 'AvdBenchmarkV2.psm1'
+        Import-Module $v2ModulePath -Force
+        $handoffObj = if (-not [string]::IsNullOrWhiteSpace($FederalAvdHandoffPath)) { Get-Content -LiteralPath $FederalAvdHandoffPath -Raw } else { $null }
+        $v2Bundle = New-AvdV2OfflineRunBundle -Cloud $Cloud -VmSku $result.environment.vmSku -Vcpu $result.environment.vcpu -MemoryGiB $result.environment.memoryGiB -OsDiskType $result.environment.osDiskType -Mode $(if ($Mode -eq 'ExistingHostPool') { 'ExternalAttach' } else { $Mode }) -FederalAvdHandoff $handoffObj
+        $v2File = Join-Path $OutputPath "$($v2Bundle.runId).v2.json"
+        Set-Content -LiteralPath $v2File -Value ($v2Bundle | ConvertTo-Json -Depth 12) -Encoding utf8NoBOM
+    }
     $statePayload = [ordered]@{
         v       = 1
         stage   = 'benchmark'
