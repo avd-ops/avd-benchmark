@@ -30,6 +30,10 @@ PROFILE_AUTH="entra-kerberos"
 NETWORK_EGRESS="nat-gateway"
 FEDERALAVD_HANDOFF=""
 EMIT_V2_BUNDLE="false"
+MEASURED_DATA_PATH=""
+WORKSPACE_ID=""
+HOST_POOL_NAME=""
+WINDOW_HOURS=""
 MODE="OfflineFixture"
 APPROVAL=""
 OUTPUT_PATH=""
@@ -88,6 +92,22 @@ while [ "$#" -gt 0 ]; do
       EMIT_V2_BUNDLE="true"
       shift 1
       ;;
+    --measured-data-path)
+      MEASURED_DATA_PATH="$2"
+      shift 2
+      ;;
+    --workspace-id)
+      WORKSPACE_ID="$2"
+      shift 2
+      ;;
+    --host-pool-name)
+      HOST_POOL_NAME="$2"
+      shift 2
+      ;;
+    --window-hours)
+      WINDOW_HOURS="$2"
+      shift 2
+      ;;
     --mode)
       MODE="$2"
       shift 2
@@ -101,7 +121,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: ./scripts/run-benchmark.sh [--profile <id>] [--workload-class <class>] [--vm-sku <sku>] [--os-disk-type <type>] [--cloud <commercial|usgov|ussec|usnat>] [--join-type <type>] [--profile-auth <auth>] [--profile-storage-sku <sku>] [--network-egress <egress>] [--federalavd-handoff <path>] [--emit-v2-bundle] [--mode <OfflineFixture|ExistingHostPool|SandboxBatch>] [--sandbox-batch-approval 'go batch <id> \$<total>'] [--output-path <dir>]"
+      echo "Usage: ./scripts/run-benchmark.sh [--profile <id>] [--workload-class <class>] [--vm-sku <sku>] [--os-disk-type <type>] [--cloud <commercial|usgov|ussec|usnat>] [--join-type <type>] [--profile-auth <auth>] [--profile-storage-sku <sku>] [--network-egress <egress>] [--federalavd-handoff <path>] [--measured-data-path <path>] [--workspace-id <id>] [--host-pool-name <name>] [--window-hours <1-168>] [--emit-v2-bundle] [--mode <OfflineFixture|ExistingHostPool|SandboxBatch>] [--sandbox-batch-approval 'go batch <id> \$<total>'] [--output-path <dir>]"
       exit 0
       ;;
     *)
@@ -135,6 +155,22 @@ fi
 
 if [ "$EMIT_V2_BUNDLE" = "true" ]; then
   ARGS+=(-EmitV2Bundle)
+fi
+
+if [ -n "$MEASURED_DATA_PATH" ]; then
+  ARGS+=(-MeasuredDataPath "$MEASURED_DATA_PATH")
+fi
+
+if [ -n "$WORKSPACE_ID" ]; then
+  ARGS+=(-WorkspaceId "$WORKSPACE_ID")
+fi
+
+if [ -n "$HOST_POOL_NAME" ]; then
+  ARGS+=(-HostPoolName "$HOST_POOL_NAME")
+fi
+
+if [ -n "$WINDOW_HOURS" ]; then
+  ARGS+=(-WindowHours "$WINDOW_HOURS")
 fi
 
 if [ -n "$APPROVAL" ]; then

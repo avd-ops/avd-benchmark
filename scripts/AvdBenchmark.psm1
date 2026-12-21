@@ -3,6 +3,11 @@
 
 Set-StrictMode -Version Latest
 
+$script:LiveModulePath = Join-Path $PSScriptRoot 'AvdBenchmarkLive.psm1'
+if (Test-Path -LiteralPath $script:LiveModulePath -PathType Leaf) {
+    Import-Module $script:LiveModulePath -Force -ErrorAction Stop
+}
+
 $script:AllowedProfiles = @(
     'storage-fslogix-io',
     'host-logon-storm',
@@ -508,10 +513,256 @@ function New-AvdDistribution {
     }
 }
 
+function Get-AvdOfflineFixtureProfileData {
+    <#
+    .SYNOPSIS
+        Returns deterministic synthetic fixture metrics strictly for -Mode OfflineFixture.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ProfileId,
+        [Parameter(Mandatory)][string]$Mode,
+        [Parameter(Mandatory)][string]$WorkloadClass,
+        [Parameter(Mandatory)][hashtable]$SkuSpec,
+        [Parameter(Mandatory)][string]$OsDiskType,
+        [Parameter(Mandatory)][bool]$EphemeralOsDisk,
+        [Parameter(Mandatory)][string]$WdotProfile,
+        [Parameter(Mandatory)][bool]$DefenderCachePresealed,
+        [Parameter(Mandatory)][string]$FslogixExclusions,
+        [Parameter(Mandatory)][string]$RecoveryTier
+    )
+
+    if ($Mode -ne 'OfflineFixture') {
+        throw "Refusing to emit offline fixture metrics in Mode '$Mode'. Supply real measured input (-MeasuredDataPath, -WorkspaceId, or local -DiskSpdPath + -StorageTestDirectory)."
+    }
+
+    $metrics = [ordered]@{}
+    $claims = @()
+    $gate = 'pass'
+    $effectiveClass = $WorkloadClass
+
+    switch ($ProfileId) {
+        'storage-fslogix-io' {
+            $effectiveClass = 'n/a'
+            $isEphemeral = ($OsDiskType -eq 'Ephemeral') -or $EphemeralOsDisk
+            $readIopsSamples = if ($isEphemeral) { @(2410, 2680, 2920, 3120, 3510, 3980, 4480) } else { @(1890, 2120, 2310, 2480, 2840, 3180, 3560) }
+            $writeIopsSamples = if ($isEphemeral) { @(1120, 1290, 1440, 1580, 1820, 2060, 2410) } else { @(840, 980, 1110, 1240, 1460, 1640, 1880) }
+            $readLatSamples = if ($isEphemeral) { @(0.8, 1.1, 1.3, 1.6, 2.2, 2.9, 5.2) } else { @(1.1, 1.4, 1.8, 2.1, 3.0, 3.8, 6.8) }
+            $writeLatSamples = if ($isEphemeral) { @(1.1, 1.4, 1.8, 2.1, 3.1, 4.1, 7.1) } else { @(1.5, 1.9, 2.4, 2.8, 4.2, 5.4, 9.2) }
+            $attachSamples = if ($FslogixExclusions -eq 'full') { @(940, 1080, 1220, 1380, 1790, 2180, 2890) } else { @(1420, 1680, 1980, 2340, 3260, 4120, 5640) }
+
+            $metrics = [ordered]@{
+                readIops       = New-AvdDistribution -Samples $readIopsSamples -Digits 0
+                writeIops      = New-AvdDistribution -Samples $writeIopsSamples -Digits 0
+                readLatencyMs  = New-AvdDistribution -Samples $readLatSamples -Digits 1
+                writeLatencyMs = New-AvdDistribution -Samples $writeLatSamples -Digits 1
+                vhdxAttachMs   = New-AvdDistribution -Samples $attachSamples -Digits 0
+            }
+            $gate = if ($metrics.readLatencyMs.p95 -le 5.0 -and $metrics.vhdxAttachMs.p95 -le 3500) { 'pass' } else { 'warn' }
+            $claims = @(
+                [ordered]@{
+                    claim       = 'ref:avd-deploy-host-pool#premium-ssd-os-disk'
+                    observation = 'obs:premium-ssd-os-disk-default'
+                    verdict     = 'agrees'
+                },
+                [ordered]@{
+                    claim       = 'ref:disk-encryption-options#encryption-at-host'
+                    observation = 'obs:encryption-at-host-by-default'
+                    verdict     = 'agrees'
+                }
+            )
+        }
+
+        'host-logon-storm' {
+            $effectiveClass = 'n/a'
+            $connectSamples = if ($DefenderCachePresealed -and $FslogixExclusions -eq 'full') {
+                @(11200, 12400, 13600, 14800, 18400, 22400, 28400)
+            } else {
+                @(13600, 15200, 17300, 19400, 25800, 31800, 41600)
+            }
+            $profileSamples = if ($FslogixExclusions -eq 'full') {
+                @(3100, 3500, 3850, 4200, 5800, 6900, 9100)
+            } else {
+                @(4600, 5300, 6050, 6800, 9200, 11400, 15600)
+            }
+            $attachSamples = if ($FslogixExclusions -eq 'full') {
+                @(980, 1120, 1270, 1420, 1880, 2240, 2950)
+            } else {
+                @(1420, 1680, 2010, 2340, 3260, 4120, 5640)
+            }
+            $cpuSamples = if ($DefenderCachePresealed) {
+                @(38.0, 46.5, 55.4, 64.2, 74.8, 79.4, 84.5)
+            } else {
+                @(52.0, 64.0, 71.2, 78.5, 87.4, 91.6, 94.2)
+            }
+            $memSamples = if ($SkuSpec.memoryGiB -ge 32 -and $DefenderCachePresealed) {
+                @(9420, 10180, 11410, 12640, 16120, 18240, 20480)
+            } else {
+                @(5120, 5840, 6880, 7920, 10800, 12800, 15360)
+            }
+            $metrics = [ordered]@{
+                timeToConnectMs    = New-AvdDistribution -Samples $connectSamples -Digits 0
+                profileLoadMs      = New-AvdDistribution -Samples $profileSamples -Digits 0
+                vhdxAttachMs       = New-AvdDistribution -Samples $attachSamples -Digits 0
+                cpuPct             = New-AvdDistribution -Samples $cpuSamples -Digits 1
+                availableMemoryMiB = New-AvdDistribution -Samples $memSamples -Digits 0
+            }
+            $gate = if ($metrics.timeToConnectMs.p95 -le 30000) { 'pass' } else { 'warn' }
+            $claims = @(
+                [ordered]@{
+                    claim       = 'ref:defender-av-vdi#cache-maintenance-before-seal'
+                    observation = 'obs:defender-cache-maintenance-not-in-image'
+                    verdict     = 'agrees'
+                },
+                [ordered]@{
+                    claim       = 'ref:fslogix-prerequisites#exclusion-scope'
+                    observation = 'obs:fslogix-exclusions-partial'
+                    verdict     = 'agrees'
+                }
+            )
+        }
+
+        'multisession-density' {
+            $densityMap = @{
+                'light'  = 6.0
+                'medium' = 4.0
+                'heavy'  = 2.0
+                'power'  = 1.0
+                'n/a'    = 4.0
+            }
+            $sessionsPerVcpu = $densityMap[$WorkloadClass]
+            $isMemOptimized = ($SkuSpec.memoryGiB / $SkuSpec.vcpu) -ge 8
+            $cpuSamples = if ($isMemOptimized) { @(34.0, 42.5, 50.4, 58.2, 71.8, 78.6, 86.0) } else { @(41.0, 49.2, 57.0, 64.8, 77.2, 83.2, 91.4) }
+            $pqlSamples = if ($isMemOptimized) { @(0.0, 0.1, 0.2, 0.4, 0.9, 1.4, 2.0) } else { @(0.1, 0.3, 0.5, 0.7, 1.4, 1.9, 2.8) }
+            $availMemSamples = if ($isMemOptimized) { @(7680, 8420, 9800, 11240, 13800, 15480, 16890) } else { @(1480, 1920, 2520, 3120, 5120, 6180, 7240) }
+            $memPerSessionSamples = if ($WdotProfile -eq 'none') { @(1080, 1190, 1290, 1390, 1620, 1760, 1960) } else { @(940, 1020, 1100, 1180, 1380, 1510, 1720) }
+            $inputDelaySamples = if ($isMemOptimized) { @(12, 16, 20, 24, 48, 68, 112) } else { @(18, 24, 31, 38, 82, 114, 188) }
+
+            $metrics = [ordered]@{
+                sessionsPerVcpuTested     = [double]$sessionsPerVcpu
+                maxPassingSessionsPerVcpu = if ($isMemOptimized) { [double]$sessionsPerVcpu } else { [double]([Math]::Max(1.0, $sessionsPerVcpu - 1.0)) }
+                cpuPct                    = New-AvdDistribution -Samples $cpuSamples -Digits 1
+                pqlPerCore                = New-AvdDistribution -Samples $pqlSamples -Digits 1
+                availableMemoryMiB        = New-AvdDistribution -Samples $availMemSamples -Digits 0
+                memoryPerSessionMiB       = New-AvdDistribution -Samples $memPerSessionSamples -Digits 0
+                inputDelayMs              = New-AvdDistribution -Samples $inputDelaySamples -Digits 0
+            }
+            $gate = if ($metrics.inputDelayMs.p95 -le 100 -and $metrics.availableMemoryMiB.p10 -ge 2048) { 'pass' } else { 'warn' }
+            $claims = @(
+                [ordered]@{
+                    claim       = 'ref:session-host-sizing#multisession-users-per-vcpu'
+                    observation = 'obs:users-per-vcpu-adopted'
+                    verdict     = 'agrees'
+                },
+                [ordered]@{
+                    claim       = 'ref:session-host-sizing#multisession-vcpu-range'
+                    observation = 'obs:sizing-floor-not-measured'
+                    verdict     = 'extends'
+                }
+            )
+        }
+
+        'control-plane-autoscale' {
+            $effectiveClass = 'n/a'
+            $bootSamples = @(134, 142, 156, 168, 192, 214, 242)
+            $wakeSamples = @(64, 72, 81, 89, 106, 118, 138)
+            $drainSamples = @(108, 118, 129, 138, 162, 178, 198)
+            $metrics = [ordered]@{
+                coldBootToAvailableSec = New-AvdDistribution -Samples $bootSamples -Digits 0
+                startOnConnectWaitSec  = New-AvdDistribution -Samples $wakeSamples -Digits 0
+                drainToDeallocateSec   = New-AvdDistribution -Samples $drainSamples -Digits 0
+            }
+            $gate = if ($metrics.startOnConnectWaitSec.p95 -le 180) { 'pass' } else { 'warn' }
+            $claims = @(
+                [ordered]@{
+                    claim       = 'ref:autoscale-plan#role-at-subscription'
+                    observation = 'obs:power-role-at-resource-group-scope'
+                    verdict     = 'disagrees'
+                },
+                [ordered]@{
+                    claim       = 'ref:avd-autoscale#scales-to-save-cost'
+                    observation = 'obs:scaling-and-start-on-connect-by-default'
+                    verdict     = 'agrees'
+                }
+            )
+        }
+
+        'bcdr-profile-recovery' {
+            $effectiveClass = 'n/a'
+            $rtoByTier = @{ 'R0' = 142.0; 'R1' = 8.8; 'R2' = 4.2 }
+            $rpoByTier = @{ 'R0' = 240.0; 'R1' = 15.0; 'R2' = 5.0 }
+            $metrics = [ordered]@{
+                measuredRtoMinutes = [double]$rtoByTier[$RecoveryTier]
+                measuredRpoMinutes = [double]$rpoByTier[$RecoveryTier]
+                backupJobSuccess   = $true
+            }
+            $gate = if ($metrics.backupJobSuccess) { 'pass' } else { 'fail' }
+            $claims = @(
+                [ordered]@{
+                    claim       = 'ref:avd-multiregion-bcdr#rto-rpo-by-model'
+                    observation = 'obs:recovery-tiers-not-yet-tested'
+                    verdict     = 'agrees'
+                },
+                [ordered]@{
+                    claim       = 'ref:files-backup-support#key-access-needed'
+                    observation = 'obs:files-backup-key-access-off'
+                    verdict     = 'extends'
+                }
+            )
+        }
+
+        'rpa-ui-responsiveness' {
+            $inputSamples = @(20, 32, 45, 58, 72)
+            $metrics = [ordered]@{
+                appLaunchMs        = [ordered]@{ n = 60; p50 = 420; p90 = 610; p95 = 685; p99 = 810 }
+                windowReadyMs      = [ordered]@{ n = 60; p50 = 180; p90 = 260; p95 = 310; p99 = 390 }
+                actionLatencyMs    = [ordered]@{ n = 240; p50 = 42; p90 = 78; p95 = 95; p99 = 132 }
+                saveCloseMs        = [ordered]@{ n = 60; p50 = 115; p90 = 175; p95 = 210; p99 = 275 }
+                stepSuccessRatePct = 100.0
+                stepTimeoutRatePct = 0.0
+                inputDelayMs       = New-AvdDistribution -Samples $inputSamples
+                cpuPct             = New-AvdDistribution -Samples @(48.0, 56.0, 62.0, 68.0, 74.0)
+                pqlPerCore         = New-AvdDistribution -Samples @(0.3, 0.5, 0.8, 1.0, 1.2)
+                memoryPerSessionMiB = New-AvdDistribution -Samples @(980, 1080, 1180, 1290, 1360)
+            }
+            $gate = if ($metrics.inputDelayMs.p95 -le 100) { 'pass' } else { 'warn' }
+            $claims = @(
+                [ordered]@{
+                    claim   = 'gap:workload-benchmark'
+                    verdict = 'extends'
+                },
+                [ordered]@{
+                    claim   = 'gap:ui-step-latency'
+                    verdict = 'extends'
+                }
+            )
+        }
+    }
+
+    return [ordered]@{
+        metrics        = $metrics
+        claims         = $claims
+        gate           = $gate
+        effectiveClass = $effectiveClass
+    }
+}
+
+function Get-AvdDefaultLiveClaims {
+    param([Parameter(Mandatory)][string]$ProfileId)
+    switch ($ProfileId) {
+        'storage-fslogix-io'      { return @([ordered]@{ claim = 'ref:avd-deploy-host-pool#premium-ssd-os-disk'; observation = 'obs:premium-ssd-os-disk-default'; verdict = 'extends' }) }
+        'host-logon-storm'        { return @([ordered]@{ claim = 'ref:fslogix-prerequisites#exclusion-scope'; observation = 'obs:fslogix-exclusions-partial'; verdict = 'extends' }) }
+        'multisession-density'    { return @([ordered]@{ claim = 'ref:session-host-sizing#multisession-vcpu-range'; observation = 'obs:sizing-floor-not-measured'; verdict = 'extends' }) }
+        'control-plane-autoscale' { return @([ordered]@{ claim = 'ref:avd-autoscale#scales-to-save-cost'; observation = 'obs:scaling-and-start-on-connect-by-default'; verdict = 'extends' }) }
+        'bcdr-profile-recovery'   { return @([ordered]@{ claim = 'ref:avd-multiregion-bcdr#rto-rpo-by-model'; observation = 'obs:recovery-tiers-not-yet-tested'; verdict = 'extends' }) }
+        'rpa-ui-responsiveness'   { return @([ordered]@{ claim = 'gap:workload-benchmark'; verdict = 'extends' }, [ordered]@{ claim = 'gap:ui-step-latency'; verdict = 'extends' }) }
+    }
+}
+
 function Invoke-AvdBenchmarkProfile {
     <#
     .SYNOPSIS
-        Executes or simulates one of the 5 Tier 1 benchmark profiles and returns a validated C25 hashtable.
+        Executes a Tier 1 benchmark profile (or deterministic OfflineFixture) and returns a validated C25 hashtable.
     #>
     [CmdletBinding()]
     param(
@@ -603,6 +854,28 @@ function Invoke-AvdBenchmarkProfile {
         [string]$DiskSpdPath,
 
         [Parameter()]
+        [string[]]$AllowedDiskSpdSha256,
+
+        [Parameter()]
+        [string]$StorageTestDirectory,
+
+        [Parameter()]
+        [string]$MeasuredDataPath,
+
+        [Parameter()]
+        [string]$WorkspaceId,
+
+        [Parameter()]
+        [string]$HostPoolName,
+
+        [Parameter()]
+        [ValidateRange(1, 168)]
+        [int]$WindowHours = 2,
+
+        [Parameter()]
+        [scriptblock]$QueryExecutor,
+
+        [Parameter()]
         [string]$AssessCommit = 'cfcc3026b968c3c15a4150b8c7160891a138d3f0',
 
         [Parameter()]
@@ -612,6 +885,10 @@ function Invoke-AvdBenchmarkProfile {
     $approval = Test-AvdSandboxApproval -Mode $Mode -StartStoppedHosts:$StartStoppedHosts -SandboxBatchApproval $SandboxBatchApproval
     if (-not $approval.Approved) {
         throw $approval.Reason
+    }
+
+    if ($ProfileId -eq 'rpa-ui-responsiveness' -and $Mode -eq 'ExistingHostPool') {
+        throw 'rpa-ui-responsiveness is restricted to SandboxBatch and OfflineFixture in v1 (see docs/rpa-workload-spec.md).'
     }
 
     $v2ModulePath = Join-Path $PSScriptRoot 'AvdBenchmarkV2.psm1'
@@ -640,7 +917,8 @@ function Invoke-AvdBenchmarkProfile {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($DiskSpdPath)) {
-        $checkBin = Test-AvdDiskSpdBinary -BinaryPath $DiskSpdPath
+        $allowList = if ($null -ne $AllowedDiskSpdSha256 -and $AllowedDiskSpdSha256.Count -gt 0) { $AllowedDiskSpdSha256 } else { $script:PinnedDiskSpdSha256 }
+        $checkBin = Test-AvdDiskSpdBinary -BinaryPath $DiskSpdPath -AllowedSha256 $allowList
         if (-not $checkBin.Verified) {
             throw "diskspd binary verification failed: $($checkBin.Reason)"
         }
@@ -650,213 +928,72 @@ function Invoke-AvdBenchmarkProfile {
     $dateStr = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
     $dateCompact = $dateStr.Replace('-', '')
     $skuSlug = ($VmSku -replace '^Standard_', '' -replace '_', '').ToLowerInvariant()
-    $hostsBand = ConvertTo-AvdSampleBand -Count $SampleHostsCount
-    $sessionsBand = ConvertTo-AvdSampleBand -Count $SampleSessionsCount
+    $effectiveClass = if (@('storage-fslogix-io', 'host-logon-storm', 'control-plane-autoscale', 'bcdr-profile-recovery') -contains $ProfileId) { 'n/a' } else { $WorkloadClass }
+    $effectiveWindowHours = $WindowHours
 
     $metrics = [ordered]@{}
     $claims = @()
     $gate = 'pass'
-    $effectiveClass = $WorkloadClass
 
-    switch ($ProfileId) {
-        'storage-fslogix-io' {
-            $effectiveClass = 'n/a'
-            $isEphemeral = ($OsDiskType -eq 'Ephemeral') -or $EphemeralOsDisk
-            $readIopsSamples = if ($isEphemeral) { @(2410, 2680, 2920, 3120, 3510, 3980, 4480) } else { @(1890, 2120, 2310, 2480, 2840, 3180, 3560) }
-            $writeIopsSamples = if ($isEphemeral) { @(1120, 1290, 1440, 1580, 1820, 2060, 2410) } else { @(840, 980, 1110, 1240, 1460, 1640, 1880) }
-            $readLatSamples = if ($isEphemeral) { @(0.8, 1.1, 1.3, 1.6, 2.2, 2.9, 5.2) } else { @(1.1, 1.4, 1.8, 2.1, 3.0, 3.8, 6.8) }
-            $writeLatSamples = if ($isEphemeral) { @(1.1, 1.4, 1.8, 2.1, 3.1, 4.1, 7.1) } else { @(1.5, 1.9, 2.4, 2.8, 4.2, 5.4, 9.2) }
-            $attachSamples = if ($FslogixExclusions -eq 'full') { @(940, 1080, 1220, 1380, 1790, 2180, 2890) } else { @(1420, 1680, 1980, 2340, 3260, 4120, 5640) }
-
-            $metrics = [ordered]@{
-                readIops       = New-AvdDistribution -Samples $readIopsSamples -Digits 0
-                writeIops      = New-AvdDistribution -Samples $writeIopsSamples -Digits 0
-                readLatencyMs  = New-AvdDistribution -Samples $readLatSamples -Digits 1
-                writeLatencyMs = New-AvdDistribution -Samples $writeLatSamples -Digits 1
-                vhdxAttachMs   = New-AvdDistribution -Samples $attachSamples -Digits 0
-            }
-            $gate = if ($metrics.readLatencyMs.p95 -le 5.0 -and $metrics.vhdxAttachMs.p95 -le 3500) { 'pass' } else { 'warn' }
-            $claims = @(
-                [ordered]@{
-                    claim       = 'ref:avd-deploy-host-pool#premium-ssd-os-disk'
-                    observation = 'obs:premium-ssd-os-disk-default'
-                    verdict     = 'agrees'
-                },
-                [ordered]@{
-                    claim       = 'ref:disk-encryption-options#encryption-at-host'
-                    observation = 'obs:encryption-at-host-by-default'
-                    verdict     = 'agrees'
+    if ($Mode -eq 'OfflineFixture') {
+        $fixtureData = Get-AvdOfflineFixtureProfileData `
+            -ProfileId $ProfileId `
+            -Mode $Mode `
+            -WorkloadClass $WorkloadClass `
+            -SkuSpec $skuSpec `
+            -OsDiskType $OsDiskType `
+            -EphemeralOsDisk $EphemeralOsDisk `
+            -WdotProfile $WdotProfile `
+            -DefenderCachePresealed $DefenderCachePresealed `
+            -FslogixExclusions $FslogixExclusions `
+            -RecoveryTier $RecoveryTier
+        $metrics = $fixtureData.metrics
+        $claims = $fixtureData.claims
+        $gate = $fixtureData.gate
+        $effectiveClass = $fixtureData.effectiveClass
+    } else {
+        $liveData = $null
+        if (-not [string]::IsNullOrWhiteSpace($MeasuredDataPath)) {
+            $liveData = Import-AvdMeasuredData -ProfileId $ProfileId -Path $MeasuredDataPath
+        } elseif ($ProfileId -in @('host-logon-storm', 'multisession-density', 'control-plane-autoscale') -and -not [string]::IsNullOrWhiteSpace($WorkspaceId)) {
+            $liveData = Invoke-AvdLogAnalyticsBenchmark `
+                -ProfileId $ProfileId `
+                -WorkspaceId $WorkspaceId `
+                -Cloud $Cloud `
+                -WindowHours $WindowHours `
+                -HostPoolName $HostPoolName `
+                -WorkloadClass $WorkloadClass `
+                -QueryExecutor $QueryExecutor
+        } elseif ($ProfileId -eq 'storage-fslogix-io' -and -not [string]::IsNullOrWhiteSpace($DiskSpdPath) -and -not [string]::IsNullOrWhiteSpace($StorageTestDirectory)) {
+            $probeScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts' 'probes' 'Invoke-AvdStorageProbe.ps1'
+            $tmpMeasured = Join-Path ([IO.Path]::GetTempPath()) ("avd-bm-measured-" + [Guid]::NewGuid().ToString('N') + '.json')
+            $allowList = if ($null -ne $AllowedDiskSpdSha256 -and $AllowedDiskSpdSha256.Count -gt 0) { $AllowedDiskSpdSha256 } else { $script:PinnedDiskSpdSha256 }
+            try {
+                & $probeScript -DiskSpdPath $DiskSpdPath -AllowedDiskSpdSha256 $allowList -ScratchRoot $StorageTestDirectory -OutputPath $tmpMeasured | Out-Null
+                $liveData = Import-AvdMeasuredData -ProfileId $ProfileId -Path $tmpMeasured
+            } finally {
+                if (Test-Path -LiteralPath $tmpMeasured) {
+                    Remove-Item -LiteralPath $tmpMeasured -Force
                 }
-            )
+            }
+        } else {
+            throw "Mode '$Mode' refuses to emit offline fixture metrics for profile '$ProfileId'. Provide real measured input via -MeasuredDataPath, -WorkspaceId (for Log Analytics profiles), or -DiskSpdPath with -StorageTestDirectory (for storage-fslogix-io), or use -Mode OfflineFixture for synthetic testing."
         }
 
-        'host-logon-storm' {
-            $effectiveClass = 'n/a'
-            $connectSamples = if ($DefenderCachePresealed -and $FslogixExclusions -eq 'full') {
-                @(11200, 12400, 13600, 14800, 18400, 22400, 28400)
-            } else {
-                @(13600, 15200, 17300, 19400, 25800, 31800, 41600)
-            }
-            $profileSamples = if ($FslogixExclusions -eq 'full') {
-                @(3100, 3500, 3850, 4200, 5800, 6900, 9100)
-            } else {
-                @(4600, 5300, 6050, 6800, 9200, 11400, 15600)
-            }
-            $attachSamples = if ($FslogixExclusions -eq 'full') {
-                @(980, 1120, 1270, 1420, 1880, 2240, 2950)
-            } else {
-                @(1420, 1680, 2010, 2340, 3260, 4120, 5640)
-            }
-            $cpuSamples = if ($DefenderCachePresealed) {
-                @(38.0, 46.5, 55.4, 64.2, 74.8, 79.4, 84.5)
-            } else {
-                @(52.0, 64.0, 71.2, 78.5, 87.4, 91.6, 94.2)
-            }
-            $memSamples = if ($skuSpec.memoryGiB -ge 32 -and $DefenderCachePresealed) {
-                @(9420, 10180, 11410, 12640, 16120, 18240, 20480)
-            } else {
-                @(5120, 5840, 6880, 7920, 10800, 12800, 15360)
-            }
-            $metrics = [ordered]@{
-                timeToConnectMs    = New-AvdDistribution -Samples $connectSamples -Digits 0
-                profileLoadMs      = New-AvdDistribution -Samples $profileSamples -Digits 0
-                vhdxAttachMs       = New-AvdDistribution -Samples $attachSamples -Digits 0
-                cpuPct             = New-AvdDistribution -Samples $cpuSamples -Digits 1
-                availableMemoryMiB = New-AvdDistribution -Samples $memSamples -Digits 0
-            }
-            $gate = if ($metrics.timeToConnectMs.p95 -le 30000) { 'pass' } else { 'warn' }
-            $claims = @(
-                [ordered]@{
-                    claim       = 'ref:defender-av-vdi#cache-maintenance-before-seal'
-                    observation = 'obs:defender-cache-maintenance-not-in-image'
-                    verdict     = 'agrees'
-                },
-                [ordered]@{
-                    claim       = 'ref:fslogix-prerequisites#exclusion-scope'
-                    observation = 'obs:fslogix-exclusions-partial'
-                    verdict     = 'agrees'
-                }
-            )
-        }
-
-        'multisession-density' {
-            $densityMap = @{
-                'light'  = 6.0
-                'medium' = 4.0
-                'heavy'  = 2.0
-                'power'  = 1.0
-                'n/a'    = 4.0
-            }
-            $sessionsPerVcpu = $densityMap[$WorkloadClass]
-            $isMemOptimized = ($skuSpec.memoryGiB / $skuSpec.vcpu) -ge 8
-            $cpuSamples = if ($isMemOptimized) { @(34.0, 42.5, 50.4, 58.2, 71.8, 78.6, 86.0) } else { @(41.0, 49.2, 57.0, 64.8, 77.2, 83.2, 91.4) }
-            $pqlSamples = if ($isMemOptimized) { @(0.0, 0.1, 0.2, 0.4, 0.9, 1.4, 2.0) } else { @(0.1, 0.3, 0.5, 0.7, 1.4, 1.9, 2.8) }
-            $availMemSamples = if ($isMemOptimized) { @(7680, 8420, 9800, 11240, 13800, 15480, 16890) } else { @(1480, 1920, 2520, 3120, 5120, 6180, 7240) }
-            $memPerSessionSamples = if ($WdotProfile -eq 'none') { @(1080, 1190, 1290, 1390, 1620, 1760, 1960) } else { @(940, 1020, 1100, 1180, 1380, 1510, 1720) }
-            $inputDelaySamples = if ($isMemOptimized) { @(12, 16, 20, 24, 48, 68, 112) } else { @(18, 24, 31, 38, 82, 114, 188) }
-
-            $metrics = [ordered]@{
-                sessionsPerVcpuTested     = [double]$sessionsPerVcpu
-                maxPassingSessionsPerVcpu = if ($isMemOptimized) { [double]$sessionsPerVcpu } else { [double]([Math]::Max(1.0, $sessionsPerVcpu - 1.0)) }
-                cpuPct                    = New-AvdDistribution -Samples $cpuSamples -Digits 1
-                pqlPerCore                = New-AvdDistribution -Samples $pqlSamples -Digits 1
-                availableMemoryMiB        = New-AvdDistribution -Samples $availMemSamples -Digits 0
-                memoryPerSessionMiB       = New-AvdDistribution -Samples $memPerSessionSamples -Digits 0
-                inputDelayMs              = New-AvdDistribution -Samples $inputDelaySamples -Digits 0
-            }
-            $gate = if ($metrics.inputDelayMs.p95 -le 100 -and $metrics.availableMemoryMiB.p10 -ge 2048) { 'pass' } else { 'warn' }
-            $claims = @(
-                [ordered]@{
-                    claim       = 'ref:session-host-sizing#multisession-users-per-vcpu'
-                    observation = 'obs:users-per-vcpu-adopted'
-                    verdict     = 'agrees'
-                },
-                [ordered]@{
-                    claim       = 'ref:session-host-sizing#multisession-vcpu-range'
-                    observation = 'obs:sizing-floor-not-measured'
-                    verdict     = 'extends'
-                }
-            )
-        }
-
-        'control-plane-autoscale' {
-            $effectiveClass = 'n/a'
-            $bootSamples = @(134, 142, 156, 168, 192, 214, 242)
-            $wakeSamples = @(64, 72, 81, 89, 106, 118, 138)
-            $drainSamples = @(108, 118, 129, 138, 162, 178, 198)
-            $metrics = [ordered]@{
-                coldBootToAvailableSec = New-AvdDistribution -Samples $bootSamples -Digits 0
-                startOnConnectWaitSec  = New-AvdDistribution -Samples $wakeSamples -Digits 0
-                drainToDeallocateSec   = New-AvdDistribution -Samples $drainSamples -Digits 0
-            }
-            $gate = if ($metrics.startOnConnectWaitSec.p95 -le 180) { 'pass' } else { 'warn' }
-            $claims = @(
-                [ordered]@{
-                    claim       = 'ref:autoscale-plan#role-at-subscription'
-                    observation = 'obs:power-role-at-resource-group-scope'
-                    verdict     = 'disagrees'
-                },
-                [ordered]@{
-                    claim       = 'ref:avd-autoscale#scales-to-save-cost'
-                    observation = 'obs:scaling-and-start-on-connect-by-default'
-                    verdict     = 'agrees'
-                }
-            )
-        }
-
-        'bcdr-profile-recovery' {
-            $effectiveClass = 'n/a'
-            $rtoByTier = @{ 'R0' = 142.0; 'R1' = 8.8; 'R2' = 4.2 }
-            $rpoByTier = @{ 'R0' = 240.0; 'R1' = 15.0; 'R2' = 5.0 }
-            $metrics = [ordered]@{
-                measuredRtoMinutes = [double]$rtoByTier[$RecoveryTier]
-                measuredRpoMinutes = [double]$rpoByTier[$RecoveryTier]
-                backupJobSuccess   = $true
-            }
-            $gate = if ($metrics.backupJobSuccess) { 'pass' } else { 'fail' }
-            $claims = @(
-                [ordered]@{
-                    claim       = 'ref:avd-multiregion-bcdr#rto-rpo-by-model'
-                    observation = 'obs:recovery-tiers-not-yet-tested'
-                    verdict     = 'agrees'
-                },
-                [ordered]@{
-                    claim       = 'ref:files-backup-support#key-access-needed'
-                    observation = 'obs:files-backup-key-access-off'
-                    verdict     = 'extends'
-                }
-            )
-        }
-        'rpa-ui-responsiveness' {
-            if ($Mode -eq 'ExistingHostPool') {
-                throw 'rpa-ui-responsiveness is restricted to SandboxBatch and OfflineFixture in v1 (see docs/rpa-workload-spec.md).'
-            }
-            $inputSamples = @(20, 32, 45, 58, 72)
-            $metrics = [ordered]@{
-                appLaunchMs        = [ordered]@{ n = 60; p50 = 420; p90 = 610; p95 = 685; p99 = 810 }
-                windowReadyMs      = [ordered]@{ n = 60; p50 = 180; p90 = 260; p95 = 310; p99 = 390 }
-                actionLatencyMs    = [ordered]@{ n = 240; p50 = 42; p90 = 78; p95 = 95; p99 = 132 }
-                saveCloseMs        = [ordered]@{ n = 60; p50 = 115; p90 = 175; p95 = 210; p99 = 275 }
-                stepSuccessRatePct = 100.0
-                stepTimeoutRatePct = 0.0
-                inputDelayMs       = New-AvdDistribution -Samples $inputSamples
-                cpuPct             = New-AvdDistribution -Samples @(48.0, 56.0, 62.0, 68.0, 74.0)
-                pqlPerCore         = New-AvdDistribution -Samples @(0.3, 0.5, 0.8, 1.0, 1.2)
-                memoryPerSessionMiB = New-AvdDistribution -Samples @(980, 1080, 1180, 1290, 1360)
-            }
-            $gate = if ($metrics.inputDelayMs.p95 -le 100) { 'pass' } else { 'warn' }
-            $claims = @(
-                [ordered]@{
-                    claim   = 'gap:workload-benchmark'
-                    verdict = 'extends'
-                },
-                [ordered]@{
-                    claim   = 'gap:ui-step-latency'
-                    verdict = 'extends'
-                }
-            )
-        }
+        $metrics = $liveData.metrics
+        $gate = if ($liveData.Contains('gate')) { [string]$liveData.gate } else { 'pass' }
+        $claims = @(if ($liveData.Contains('claims') -and @($liveData.claims).Count -gt 0) {
+            @($liveData.claims)
+        } else {
+            Get-AvdDefaultLiveClaims -ProfileId $ProfileId
+        })
+        if ($liveData.Contains('sampleHostsCount')) { $SampleHostsCount = [int]$liveData.sampleHostsCount }
+        if ($liveData.Contains('sampleSessionsCount')) { $SampleSessionsCount = [int]$liveData.sampleSessionsCount }
+        if ($liveData.Contains('windowHours')) { $effectiveWindowHours = [double]$liveData.windowHours }
     }
+
+    $hostsBand = ConvertTo-AvdSampleBand -Count $SampleHostsCount
+    $sessionsBand = ConvertTo-AvdSampleBand -Count $SampleSessionsCount
 
     $profileBlock = [ordered]@{
         id              = $ProfileId
@@ -897,7 +1034,7 @@ function Invoke-AvdBenchmarkProfile {
             networkEgress           = $NetworkEgress
             sampleHostsBand         = $hostsBand
             sampleSessionsBand      = $sessionsBand
-            windowHours             = 2
+            windowHours             = $effectiveWindowHours
         }
         metrics     = $metrics
         verdict     = [ordered]@{
@@ -1183,5 +1320,11 @@ Export-ModuleMember -Function @(
     'Test-AvdDiskSpdBinary',
     'Test-AvdBenchmarkResult',
     'Invoke-AvdBenchmarkProfile',
-    'ConvertFrom-EucScore'
+    'ConvertFrom-EucScore',
+    'ConvertFrom-DiskSpdXml',
+    'ConvertFrom-AvdRpaStepsJsonl',
+    'Get-AvdLogAnalyticsKql',
+    'ConvertFrom-AvdLogAnalyticsRows',
+    'Invoke-AvdLogAnalyticsBenchmark',
+    'Import-AvdMeasuredData'
 )

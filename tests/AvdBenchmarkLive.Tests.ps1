@@ -1,0 +1,320 @@
+#requires -Version 7.2
+# Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+
+BeforeAll {
+    $script:RepoRoot = Split-Path -Parent $PSScriptRoot
+    Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmark.psm1') -Force
+    Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkLive.psm1') -Force
+    Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
+    $script:RunnerPath = Join-Path $script:RepoRoot 'Invoke-AvdBenchmark.ps1'
+
+    $script:SampleDiskSpdXml1 = @'
+<?xml version="1.0" encoding="utf-8"?>
+<Results>
+  <TimeSpan>
+    <TestTimeSeconds>15.0</TestTimeSeconds>
+    <Thread>
+      <Target>
+        <ReadCount>42000</ReadCount>
+        <WriteCount>18000</WriteCount>
+        <AverageReadLatencyMilliseconds>1.42</AverageReadLatencyMilliseconds>
+        <AverageWriteLatencyMilliseconds>2.15</AverageWriteLatencyMilliseconds>
+      </Target>
+    </Thread>
+    <Latency>
+      <Bucket><Percentile>50</Percentile><ReadMilliseconds>1.20</ReadMilliseconds><WriteMilliseconds>1.80</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>90</Percentile><ReadMilliseconds>2.40</ReadMilliseconds><WriteMilliseconds>3.10</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>95</Percentile><ReadMilliseconds>3.10</ReadMilliseconds><WriteMilliseconds>4.20</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>99</Percentile><ReadMilliseconds>5.40</ReadMilliseconds><WriteMilliseconds>6.90</WriteMilliseconds></Bucket>
+    </Latency>
+  </TimeSpan>
+</Results>
+'@
+
+    $script:SampleDiskSpdXml2 = @'
+<?xml version="1.0" encoding="utf-8"?>
+<Results>
+  <TimeSpan>
+    <TestTimeSeconds>15.0</TestTimeSeconds>
+    <Thread>
+      <Target>
+        <ReadCount>45000</ReadCount>
+        <WriteCount>19500</WriteCount>
+        <AverageReadLatencyMilliseconds>1.28</AverageReadLatencyMilliseconds>
+        <AverageWriteLatencyMilliseconds>1.98</AverageWriteLatencyMilliseconds>
+      </Target>
+    </Thread>
+    <Latency>
+      <Bucket><Percentile>50</Percentile><ReadMilliseconds>1.10</ReadMilliseconds><WriteMilliseconds>1.60</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>90</Percentile><ReadMilliseconds>2.20</ReadMilliseconds><WriteMilliseconds>2.90</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>95</Percentile><ReadMilliseconds>2.80</ReadMilliseconds><WriteMilliseconds>3.90</WriteMilliseconds></Bucket>
+      <Bucket><Percentile>99</Percentile><ReadMilliseconds>4.90</ReadMilliseconds><WriteMilliseconds>6.10</WriteMilliseconds></Bucket>
+    </Latency>
+  </TimeSpan>
+</Results>
+'@
+}
+
+Describe 'Fail-Closed Guard Against Fixture Metrics in Live Modes' {
+    It 'Refuses to emit fixture metrics in ExistingHostPool for <Profile>' -ForEach @(
+        @{ Profile = 'storage-fslogix-io' }
+        @{ Profile = 'host-logon-storm' }
+        @{ Profile = 'multisession-density' }
+        @{ Profile = 'control-plane-autoscale' }
+        @{ Profile = 'bcdr-profile-recovery' }
+    ) {
+        { Invoke-AvdBenchmarkProfile -ProfileId $Profile -Mode 'ExistingHostPool' } |
+            Should -Throw '*refuses to emit offline fixture metrics*'
+    }
+
+    It 'Refuses to emit fixture metrics in SandboxBatch for <Profile>' -ForEach @(
+        @{ Profile = 'storage-fslogix-io' }
+        @{ Profile = 'host-logon-storm' }
+        @{ Profile = 'multisession-density' }
+        @{ Profile = 'rpa-ui-responsiveness' }
+        @{ Profile = 'control-plane-autoscale' }
+        @{ Profile = 'bcdr-profile-recovery' }
+    ) {
+        {
+            Invoke-AvdBenchmarkProfile `
+                -ProfileId $Profile `
+                -Mode 'SandboxBatch' `
+                -SandboxBatchApproval 'go batch bm-live-guard $15.00'
+        } | Should -Throw '*refuses to emit offline fixture metrics*'
+    }
+
+    It 'Refuses -EmitV2Bundle in live modes because New-AvdV2OfflineRunBundle emits fixture data' {
+        $xmlFile = Join-Path $TestDrive 'diskspd-run1.xml'
+        Set-Content -LiteralPath $xmlFile -Value $script:SampleDiskSpdXml1 -Encoding ascii
+        {
+            & $script:RunnerPath `
+                -ProfileId 'storage-fslogix-io' `
+                -Mode 'ExistingHostPool' `
+                -MeasuredDataPath $xmlFile `
+                -EmitV2Bundle `
+                -OutputPath $TestDrive
+        } | Should -Throw '*OfflineFixture only*'
+    }
+}
+
+Describe 'ConvertFrom-DiskSpdXml & Live Storage Ingestion' {
+    It 'Parses multi-iteration DiskSpd XML into real C25 distributions' {
+        $parsed = ConvertFrom-DiskSpdXml -XmlContent @($script:SampleDiskSpdXml1, $script:SampleDiskSpdXml2)
+        $parsed.sampleCount | Should -Be 2
+        $parsed.metrics.readIops.p50 | Should -Be 2900
+        $parsed.metrics.writeIops.p50 | Should -Be 1250
+        $parsed.metrics.readLatencyMs.p50 | Should -Be 1.15
+        $parsed.metrics.readLatencyMs.p95 | Should -Be 2.95
+        $parsed.metrics.writeLatencyMs.p99 | Should -Be 6.5
+    }
+
+    It 'Fails closed on empty, malformed, or zero-IO DiskSpd XML' {
+        { ConvertFrom-DiskSpdXml -XmlContent @() } | Should -Throw '*No DiskSpd XML*'
+        { ConvertFrom-DiskSpdXml -XmlContent @('<broken>') } | Should -Throw '*Malformed*'
+        $zeroXml = '<Results><TimeSpan><TestTimeSeconds>10</TestTimeSeconds><Thread><Target><ReadCount>0</ReadCount><WriteCount>0</WriteCount></Target></Thread></TimeSpan></Results>'
+        { ConvertFrom-DiskSpdXml -XmlContent @($zeroXml) } | Should -Throw '*zero completed*'
+    }
+
+    It 'Produces a valid source=lab C25 result from DiskSpd XML plus FederalAVD handoff' {
+        $xmlFile = Join-Path $TestDrive 'diskspd-live.xml'
+        Set-Content -LiteralPath $xmlFile -Value $script:SampleDiskSpdXml1 -Encoding ascii
+        $handoffFile = Join-Path $TestDrive 'fedavd-handoff.json'
+        @{
+            schema                    = 'avd-federalavd-handoff/v1'
+            cloud                     = 'usgov'
+            hostPoolManagement        = 'standard'
+            poolType                  = 'pooled'
+            identitySolution          = 'ActiveDirectoryDomainServices'
+            fslogixContainerType      = 'ProfileContainer'
+            fslogixStorageService     = 'AzureNetAppFiles'
+            fslogixNetAppServiceLevel = 'Premium'
+            securityType              = 'TrustedLaunch'
+            diskEncryption            = 'cmk'
+            avdPublicNetworkAccess    = 'Disabled'
+            monitoringTopology        = 'multi-subscription'
+            amplsPrivateMonitoring    = $true
+            stigBaseline              = 'dod-stig'
+            osOptimizer               = 'federalavd-optimize'
+            vmSku                     = 'Standard_D8ads_v5'
+            osDiskType                = 'Premium_LRS'
+            airGapped                 = $false
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $handoffFile -Encoding ascii
+
+        $res = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'storage-fslogix-io' `
+            -Mode 'ExistingHostPool' `
+            -MeasuredDataPath $xmlFile `
+            -FederalAvdHandoffPath $handoffFile
+
+        $res.source | Should -Be 'lab'
+        $res.environment.vmSku | Should -Be 'Standard_D8ads_v5'
+        $res.environment.profileStorageSku | Should -Be 'ANF_Premium'
+        $res.metrics.readIops.p50 | Should -Be 2800
+        $res.metrics.writeIops.p50 | Should -Be 1200
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+}
+
+Describe 'Import-AvdMeasuredData (avd-benchmark-measured/v1 JSON)' {
+    It 'Accepts clean measured JSON and fails closed on fixture tag, profile mismatch, or PII leaks' {
+        $goodFile = Join-Path $TestDrive 'measured-good.json'
+        @{
+            schema              = 'avd-benchmark-measured/v1'
+            profileId           = 'storage-fslogix-io'
+            sampleHostsCount    = 4
+            sampleSessionsCount = 20
+            windowHours         = 1
+            gate                = 'pass'
+            metrics             = @{
+                readIops      = @{ n = 3; p50 = 3100; p95 = 3500 }
+                readLatencyMs = @{ n = 3; p50 = 1.2; p95 = 2.8 }
+            }
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $goodFile -Encoding ascii
+
+        $res = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'storage-fslogix-io' `
+            -Mode 'ExistingHostPool' `
+            -MeasuredDataPath $goodFile
+
+        $res.source | Should -Be 'lab'
+        $res.environment.sampleHostsBand | Should -Be '3-9'
+        $res.environment.sampleSessionsBand | Should -Be '10-25'
+        $res.environment.windowHours | Should -Be 1
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+
+        $fixtureFile = Join-Path $TestDrive 'measured-fixture.json'
+        @{
+            schema    = 'avd-benchmark-measured/v1'
+            profileId = 'storage-fslogix-io'
+            source    = 'fixture'
+            metrics   = @{ readIops = @{ n = 3; p50 = 1000 } }
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $fixtureFile -Encoding ascii
+        { Import-AvdMeasuredData -ProfileId 'storage-fslogix-io' -Path $fixtureFile } | Should -Throw '*fixture*'
+
+        $mismatchFile = Join-Path $TestDrive 'measured-mismatch.json'
+        @{
+            schema    = 'avd-benchmark-measured/v1'
+            profileId = 'host-logon-storm'
+            metrics   = @{ timeToConnectMs = @{ n = 3; p50 = 12000 } }
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mismatchFile -Encoding ascii
+        { Import-AvdMeasuredData -ProfileId 'storage-fslogix-io' -Path $mismatchFile } | Should -Throw '*does not match*'
+
+        $piiFile = Join-Path $TestDrive 'measured-pii.json'
+        $rawPii = '{"schema":"avd-benchmark-measured/v1","profileId":"storage-fslogix-io","note":"acct.file.core.usgovcloudapi.net","metrics":{"readIops":{"n":3,"p50":1000}}}'
+        Set-Content -LiteralPath $piiFile -Value $rawPii -Encoding ascii
+        { Import-AvdMeasuredData -ProfileId 'storage-fslogix-io' -Path $piiFile } | Should -Throw '*sovereign-endpoint*'
+    }
+}
+
+Describe 'ConvertFrom-AvdRpaStepsJsonl & Live Sandbox RPA Ingestion' {
+    It 'Parses real AvdBenchmark.RpaWorker JSONL output including timeouts and not-ready skips' {
+        $jsonlFile = Join-Path $TestDrive 'rpa-steps.jsonl'
+        @(
+            '{"step":"desktop-guard","status":"not-ready"}',
+            '{"iteration":0,"status":"ok","appLaunchMs":410,"windowReadyMs":170,"actionLatencyMs":38,"saveCloseMs":110}',
+            '{"iteration":1,"status":"ok","appLaunchMs":430,"windowReadyMs":190,"actionLatencyMs":46,"saveCloseMs":120}',
+            '{"iteration":2,"status":"ok","appLaunchMs":450,"windowReadyMs":210,"actionLatencyMs":52,"saveCloseMs":130}',
+            '{"step":"window-ready","status":"timeout"}'
+        ) | Set-Content -LiteralPath $jsonlFile -Encoding ascii
+
+        $res = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'rpa-ui-responsiveness' `
+            -Mode 'SandboxBatch' `
+            -SandboxBatchApproval 'go batch bm-rpa-live $18.00' `
+            -MeasuredDataPath $jsonlFile
+
+        $res.source | Should -Be 'sandbox'
+        $res.metrics.appLaunchMs.n | Should -Be 3
+        $res.metrics.appLaunchMs.p50 | Should -Be 430
+        $res.metrics.stepSuccessRatePct | Should -Be 75.0
+        $res.metrics.stepTimeoutRatePct | Should -Be 25.0
+        $res.verdict.experienceGate | Should -Be 'warn'
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+}
+
+Describe 'Log Analytics KQL Builder & Fail-Closed Runner' {
+    It 'Builds privacy-safe non-allLogs KQL queries and rejects KQL injection in HostPoolName' {
+        foreach ($kind in @('daily-cap-check', 'host-logon-storm', 'multisession-density', 'control-plane-autoscale')) {
+            $kql = Get-AvdLogAnalyticsKql -QueryKind $kind -WindowHours 4 -HostPoolName 'hp-lab-01'
+            $kql | Should -Not -Match '\ballLogs\b'
+            $kql | Should -Not -Match 'UserName|ClientSideIPAddress'
+        }
+        { Get-AvdLogAnalyticsKql -QueryKind 'host-logon-storm' -HostPoolName "hp'; drop" } | Should -Throw '*Invalid HostPoolName*'
+    }
+
+    It 'Fails closed on DailyCap truncation and on zero returned rows' {
+        $wsId = '11111111-2222-3333-4444-555555555555'
+        $capTruncated = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":2}]' }
+            return '[]'
+        }
+        { Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -QueryExecutor $capTruncated } |
+            Should -Throw '*DailyCap truncation*'
+
+        $emptyRows = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":0}]' }
+            return '[]'
+        }
+        { Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -QueryExecutor $emptyRows } |
+            Should -Throw '*Refusing to synthesize*'
+    }
+
+    It 'Produces valid source=lab C25 results from mocked Log Analytics rows' {
+        $wsId = '11111111-2222-3333-4444-555555555555'
+        $logonExec = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":0}]' }
+            return '[
+                {"timeToConnectMs":11800,"profileLoadMs":3400,"vhdxAttachMs":980},
+                {"timeToConnectMs":13200,"profileLoadMs":4100,"vhdxAttachMs":1120},
+                {"timeToConnectMs":15400,"profileLoadMs":4800,"vhdxAttachMs":1340}
+            ]'
+        }
+        $logon = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'host-logon-storm' `
+            -Mode 'ExistingHostPool' `
+            -WorkspaceId $wsId `
+            -WindowHours 3 `
+            -QueryExecutor $logonExec
+        $logon.source | Should -Be 'lab'
+        $logon.environment.windowHours | Should -Be 3
+        $logon.metrics.timeToConnectMs.p50 | Should -Be 13200
+        (Test-AvdBenchmarkResult -InputObject $logon).IsValid | Should -BeTrue
+
+        $densityExec = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '{"tables":[{"columns":[{"name":"CounterName"},{"name":"CounterValue"}],"rows":[["Count",0]]}]}' }
+            return '[
+                {"CounterName":"% Processor Time","CounterValue":42.5},
+                {"CounterName":"% Processor Time","CounterValue":58.0},
+                {"CounterName":"Processor Queue Length","CounterValue":0.4},
+                {"CounterName":"Available MBytes","CounterValue":9600},
+                {"CounterName":"Max Input Delay","CounterValue":28}
+            ]'
+        }
+        $density = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'multisession-density' `
+            -Mode 'ExistingHostPool' `
+            -WorkspaceId $wsId `
+            -QueryExecutor $densityExec
+        $density.source | Should -Be 'lab'
+        $density.metrics.inputDelayMs.p95 | Should -Be 28
+        $density.verdict.experienceGate | Should -Be 'pass'
+        (Test-AvdBenchmarkResult -InputObject $density).IsValid | Should -BeTrue
+    }
+}
+
+Describe 'FederalAVD Offline Bundle Includes Storage Probe' {
+    It 'Includes scripts/probes/Invoke-AvdStorageProbe.ps1 and verifies manifest integrity' {
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
+        $bundleDir = Join-Path $TestDrive 'fedavd-bundle-live'
+        $out = & (Join-Path $script:RepoRoot 'packaging' 'federalavd' 'New-AvdBenchmarkOfflineBundle.ps1') -OutputPath $bundleDir
+        $manifest = Get-Content -LiteralPath $out.ManifestPath -Raw | ConvertFrom-Json
+        $paths = @($manifest.files | ForEach-Object { $_.path })
+        $paths | Should -Contain 'scripts/probes/Invoke-AvdStorageProbe.ps1'
+        (Test-AvdV2ManifestProvenance -RootPath $bundleDir -ManifestPath $out.ManifestPath).IsValid | Should -BeTrue
+    }
+}
