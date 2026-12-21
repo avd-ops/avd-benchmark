@@ -4,14 +4,18 @@
 .SYNOPSIS
     Runs an AVD Tier 1 benchmark profile and writes a redacted, validated C25 (avd-benchmark-result/v1) JSON file.
 .DESCRIPTION
-    Supports the five Tier 1 profiles defined in avd-assess:
+    Supports the six Tier 1 profiles defined in avd-assess:
       - storage-fslogix-io
       - host-logon-storm
       - multisession-density
+      - rpa-ui-responsiveness
       - control-plane-autoscale
       - bcdr-profile-recovery
     Enforces the family spend rule: any mode that provisions or starts cloud resources requires
     -SandboxBatchApproval "go batch <id> $<total>".
+    Live modes (ExistingHostPool and SandboxBatch) fail closed unless real measured input is
+    supplied via -MeasuredDataPath, -WorkspaceId, or -DiskSpdPath with -StorageTestDirectory.
+    Offline fixture metrics are emitted strictly in -Mode OfflineFixture.
 .PARAMETER ProfileId
     Benchmark profile identifier to run.
 .PARAMETER WorkloadClass
@@ -58,6 +62,18 @@
     Owner approval string for costed modes ("go batch <id> $<total>").
 .PARAMETER DiskSpdPath
     Optional path to diskspd executable.
+.PARAMETER AllowedDiskSpdSha256
+    Optional explicit SHA-256 hex digest allowlist for verifying DiskSpdPath.
+.PARAMETER StorageTestDirectory
+    Optional temporary directory for running Invoke-AvdStorageProbe.ps1 with DiskSpdPath in live storage-fslogix-io runs.
+.PARAMETER MeasuredDataPath
+    Optional path to real measured input (.xml DiskSpd output, .jsonl RpaWorker output, or avd-benchmark-measured/v1 .json).
+.PARAMETER WorkspaceId
+    Optional Log Analytics workspace GUID or ARM resource ID for live KQL-based profiles.
+.PARAMETER HostPoolName
+    Optional AVD host pool name filter applied to live Log Analytics KQL queries.
+.PARAMETER WindowHours
+    Lookback window in hours for live Log Analytics queries (1..168). Defaults to 2.
 .PARAMETER OutputPath
     Directory for the JSON result file.
 .PARAMETER PassThru
@@ -149,6 +165,25 @@ param(
     [string]$DiskSpdPath,
 
     [Parameter()]
+    [string[]]$AllowedDiskSpdSha256,
+
+    [Parameter()]
+    [string]$StorageTestDirectory,
+
+    [Parameter()]
+    [string]$MeasuredDataPath,
+
+    [Parameter()]
+    [string]$WorkspaceId,
+
+    [Parameter()]
+    [string]$HostPoolName,
+
+    [Parameter()]
+    [ValidateRange(1, 168)]
+    [int]$WindowHours = 2,
+
+    [Parameter()]
     [string]$OutputPath,
 
     [Parameter()]
@@ -197,7 +232,13 @@ $result = Invoke-AvdBenchmarkProfile `
     -Mode $Mode `
     -StartStoppedHosts:$StartStoppedHosts `
     -SandboxBatchApproval $SandboxBatchApproval `
-    -DiskSpdPath $DiskSpdPath
+    -DiskSpdPath $DiskSpdPath `
+    -AllowedDiskSpdSha256 $AllowedDiskSpdSha256 `
+    -StorageTestDirectory $StorageTestDirectory `
+    -MeasuredDataPath $MeasuredDataPath `
+    -WorkspaceId $WorkspaceId `
+    -HostPoolName $HostPoolName `
+    -WindowHours $WindowHours
 
 if ($PSCmdlet.ShouldProcess($OutputPath, "Write C25 benchmark result $($result.id).json")) {
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Container)) {
@@ -207,6 +248,9 @@ if ($PSCmdlet.ShouldProcess($OutputPath, "Write C25 benchmark result $($result.i
     $json = $result | ConvertTo-Json -Depth 12
     Set-Content -LiteralPath $outFile -Value $json -Encoding utf8NoBOM
     if ($EmitV2Bundle) {
+        if ($Mode -ne 'OfflineFixture') {
+            throw "Refusing to emit an offline fixture v2 bundle in Mode '$Mode'. -EmitV2Bundle currently supports OfflineFixture only."
+        }
         $v2ModulePath = Join-Path $PSScriptRoot 'scripts' 'AvdBenchmarkV2.psm1'
         Import-Module $v2ModulePath -Force
         $handoffObj = if (-not [string]::IsNullOrWhiteSpace($FederalAvdHandoffPath)) { Get-Content -LiteralPath $FederalAvdHandoffPath -Raw } else { $null }

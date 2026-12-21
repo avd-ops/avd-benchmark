@@ -28,6 +28,7 @@ New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 $copyMap = @(
     @{ Src = (Join-Path $PSScriptRoot 'Install-AvdBenchmarkGuest.ps1'); Rel = 'Install-AvdBenchmarkGuest.ps1' },
     @{ Src = (Join-Path $repoRoot 'scripts' 'rpa' 'Invoke-AvdRpaWorkload.ps1'); Rel = 'scripts/rpa/Invoke-AvdRpaWorkload.ps1' },
+    @{ Src = (Join-Path $repoRoot 'scripts' 'probes' 'Invoke-AvdStorageProbe.ps1'); Rel = 'scripts/probes/Invoke-AvdStorageProbe.ps1' },
     @{ Src = (Join-Path $repoRoot 'contracts' 'cloud-profiles.json'); Rel = 'contracts/cloud-profiles.json' }
 )
 
