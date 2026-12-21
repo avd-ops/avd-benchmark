@@ -32,6 +32,24 @@
     Storage SKU for FSLogix profiles.
 .PARAMETER RecoveryTier
     Recovery tier (R0, R1, or R2).
+.PARAMETER Cloud
+    Target Azure cloud profile (commercial, usgov, ussec, or usnat).
+.PARAMETER JoinType
+    Session host identity join type (entra-joined, hybrid-entra-joined, or ad-domain-joined).
+.PARAMETER ProfileAuth
+    FSLogix profile share authentication method (entra-kerberos, ad-ds, entra-ds, or none).
+.PARAMETER NetworkEgress
+    Session host outbound egress path (nat-gateway, azure-firewall, nva, default-outbound, public-ip, or private-link).
+.PARAMETER SmbChannelEncryption
+    SMB channel encryption posture for profile storage.
+.PARAMETER OsImage
+    Session host OS image identifier from the pinned C25 enum.
+.PARAMETER IntuneEnrolled
+    Whether session hosts are enrolled in Microsoft Intune.
+.PARAMETER FederalAvdHandoffPath
+    Optional path to a sanitized avd-federalavd-handoff/v1 JSON file used to populate environment fields.
+.PARAMETER EmitV2Bundle
+    Write a validated companion avd-benchmark-run/v2 JSON bundle alongside the C25 result.
 .PARAMETER Mode
     Run mode (OfflineFixture, ExistingHostPool, or SandboxBatch).
 .PARAMETER StartStoppedHosts
