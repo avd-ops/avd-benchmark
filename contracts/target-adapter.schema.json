@@ -18,6 +18,20 @@
     "schema": { "const": "avd-target-adapter/v1" },
     "platform": { "enum": ["avd", "windows365", "vdi-external", "local"] },
     "mode": { "enum": ["SandboxBatch", "ExternalAttach"] },
+    "cloud": { "enum": ["commercial", "usgov", "ussec", "usnat"] },
+    "airGapped": { "type": "boolean" },
+    "targetSource": { "enum": ["sandbox-batch", "federalavd-handoff", "c11-facts", "external-byo"] },
+    "hostPoolManagement": { "enum": ["standard", "automated", "external"] },
+    "automatedPoolPolicySafe": { "type": "boolean" },
+    "multiSubscription": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["controlPlaneSeparate", "monitoringSeparate"],
+      "properties": {
+        "controlPlaneSeparate": { "type": "boolean" },
+        "monitoringSeparate": { "type": "boolean" }
+      }
+    },
     "batchPrefix": { "const": "avd-bm-batch-" },
     "degradedNonSystemSupported": { "type": "boolean" },
     "operations": {

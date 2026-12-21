@@ -33,7 +33,10 @@
     'Standard_E4as_v5',
     'Standard_E8as_v5',
     'Standard_F8s_v2',
-    'Standard_NV8as_v4'
+    'Standard_NV6ads_A10_v5',
+    'Standard_NV8ads_A10_v5',
+    'Standard_NV4ads_V710_v5',
+    'Standard_NV8ads_V710_v5'
   ];
 
   const ALLOWED_OS_DISK_TYPES = ['Premium_LRS', 'Premium_ZRS', 'PremiumV2_LRS', 'StandardSSD_LRS', 'StandardSSD_ZRS', 'Standard_LRS', 'Ephemeral'];
@@ -67,6 +70,7 @@
   const ALLOWED_SMB_ENC = ['AES-128-GCM+AES-256-GCM', 'AES-256-GCM-only', 'includes-CCM', 'default', 'none'];
   const ALLOWED_EGRESS = ['nat-gateway', 'azure-firewall', 'nva', 'default-outbound', 'public-ip', 'private-link'];
   const ALLOWED_SAMPLE_BANDS = ['1-2', '3-9', '10-25', '26-100', '100+'];
+  const ALLOWED_CLOUDS = ['commercial', 'usgov', 'ussec', 'usnat'];
   const ALLOWED_SOURCES = ['sandbox', 'lab', 'estate', 'fixture'];
   const ALLOWED_TIERS = ['synthetic', 'observational'];
   const ALLOWED_WORKLOAD_CLASSES = ['light', 'medium', 'heavy', 'power'];
@@ -250,6 +254,10 @@
     const osDiskType = sanitizeToken(o.osDiskType, ALLOWED_OS_DISK_TYPES, 'Premium_LRS');
     const wdotProfile = sanitizeToken(o.wdotProfile, ALLOWED_WDOT, 'avd-ops-reviewed-v1');
     const fslogixExclusions = sanitizeToken(o.fslogixExclusions, ALLOWED_EXCLUSIONS, 'full');
+    const cloud = sanitizeToken(o.cloud, ALLOWED_CLOUDS, 'commercial');
+    const joinType = sanitizeToken(o.joinType, ALLOWED_JOIN_TYPES, 'entra-joined');
+    const profileAuth = sanitizeToken(o.profileAuth, ALLOWED_PROFILE_AUTH, 'entra-kerberos');
+    const profileStorageSku = sanitizeToken(o.profileStorageSku, ALLOWED_PROFILE_STORAGE, 'Premium_ZRS');
     const requestedMode = o.mode === 'SandboxBatch' ? 'SandboxBatch' : o.mode === 'ExistingHostPool' ? 'ExistingHostPool' : 'OfflineFixture';
     const approvalCheck = checkSandboxApproval(requestedMode, o.sandboxBatchApproval);
     const effectiveMode = approvalCheck.approved ? requestedMode : 'OfflineFixture';
@@ -260,6 +268,10 @@
         'cd "$HOME/avd-benchmark" && git checkout -q main && git pull -q --ff-only'
       ];
       let cmd = `bash ./scripts/run-benchmark.sh --profile ${profileId} --workload-class ${workloadClass} --vm-sku ${vmSku} --os-disk-type ${osDiskType} --wdot-profile ${wdotProfile} --fslogix-exclusions ${fslogixExclusions} --mode ${effectiveMode}`;
+      if (cloud !== 'commercial') cmd += ` --cloud ${cloud}`;
+      if (joinType !== 'entra-joined') cmd += ` --join-type ${joinType}`;
+      if (profileAuth !== 'entra-kerberos') cmd += ` --profile-auth ${profileAuth}`;
+      if (profileStorageSku !== 'Premium_ZRS') cmd += ` --profile-storage-sku ${profileStorageSku}`;
       if (effectiveMode === 'SandboxBatch' && approvalCheck.approved) {
         cmd += ` --sandbox-batch-approval "go batch ${approvalCheck.batchId} $${approvalCheck.budgetUsd}"`;
       }
@@ -272,6 +284,10 @@
       'Set-Location ~/avd-benchmark; git checkout -q main; git pull -q --ff-only'
     ];
     let cmd = `pwsh -NoLogo -File ./Invoke-AvdBenchmark.ps1 -ProfileId ${profileId} -WorkloadClass ${workloadClass} -VmSku ${vmSku} -OsDiskType ${osDiskType} -WdotProfile ${wdotProfile} -FslogixExclusions ${fslogixExclusions} -Mode ${effectiveMode}`;
+    if (cloud !== 'commercial') cmd += ` -Cloud ${cloud}`;
+    if (joinType !== 'entra-joined') cmd += ` -JoinType ${joinType}`;
+    if (profileAuth !== 'entra-kerberos') cmd += ` -ProfileAuth ${profileAuth}`;
+    if (profileStorageSku !== 'Premium_ZRS') cmd += ` -ProfileStorageSku ${profileStorageSku}`;
     if (effectiveMode === 'SandboxBatch' && approvalCheck.approved) {
       cmd += ` -SandboxBatchApproval 'go batch ${approvalCheck.batchId} $${approvalCheck.budgetUsd}'`;
     }
@@ -425,6 +441,7 @@
     ALLOWED_WDOT,
     ALLOWED_EXCLUSIONS,
     ALLOWED_SAMPLE_BANDS,
+    ALLOWED_CLOUDS,
     buildCitation,
     filterCorpus,
     extractDistributionBars,

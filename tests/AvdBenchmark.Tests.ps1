@@ -252,3 +252,66 @@ Describe 'ConvertFrom-EucScore (Experimental BYO Adapter)' {
         { ConvertFrom-EucScore -EucScoreCsvPath $script:SynthCsv -Experimental -Source 'estate' -Consent -SampleSessionsBand '1-2' } | Should -Throw '*10-25*'
     }
 }
+
+Describe 'AvdBenchmark.psm1 - FederalAVD Environments, ANF Enums & Active C32 GPU SKUs' {
+    It 'Accepts ANF storage SKUs, sovereign clouds, AD DS join, and private-link egress' {
+        $res = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'storage-fslogix-io' `
+            -VmSku 'Standard_NV8ads_A10_v5' `
+            -ProfileStorageSku 'ANF_Standard' `
+            -Cloud 'usgov' `
+            -JoinType 'ad-domain-joined' `
+            -ProfileAuth 'ad-ds' `
+            -NetworkEgress 'private-link' `
+            -IntuneEnrolled $false `
+            -Mode 'OfflineFixture'
+        $res['environment']['profileStorageSku'] | Should -Be 'ANF_Standard'
+        $res['environment']['joinType'] | Should -Be 'ad-domain-joined'
+        $res['environment']['profileAuth'] | Should -Be 'ad-ds'
+        $res['environment']['networkEgress'] | Should -Be 'private-link'
+        $res['environment']['intuneEnrolled'] | Should -BeFalse
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+
+    It 'Rejects retired Standard_NV8as_v4 SKU in v1 harness' {
+        { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_NV8as_v4' -Mode 'OfflineFixture' } | Should -Throw '*Unsupported*'
+    }
+
+    It 'Auto-populates environment fields from -FederalAvdHandoffPath' {
+        $handoffFile = Join-Path $TestDrive 'handoff.json'
+        @{
+            schema                          = 'avd-federalavd-handoff/v1'
+            cloud                           = 'usnat'
+            hostPoolManagement              = 'standard'
+            poolType                        = 'pooled'
+            identitySolution                = 'ActiveDirectoryDomainServices'
+            fslogixContainerType            = 'ProfileContainer'
+            fslogixStorageService           = 'AzureNetAppFiles'
+            fslogixNetAppServiceLevel       = 'Premium'
+            securityType                    = 'TrustedLaunch'
+            diskEncryption                  = 'cmk'
+            avdPublicNetworkAccess          = 'Disabled'
+            monitoringTopology              = 'multi-subscription'
+            amplsPrivateMonitoring          = $true
+            stigBaseline                    = 'dod-stig'
+            osOptimizer                     = 'federalavd-optimize'
+            vmSku                           = 'Standard_D8ads_v5'
+            osDiskType                      = 'Premium_LRS'
+            airGapped                       = $true
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $handoffFile -Encoding ascii
+
+        $res = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -FederalAvdHandoffPath $handoffFile -Mode 'OfflineFixture'
+        $res['environment']['vmSku'] | Should -Be 'Standard_D8ads_v5'
+        $res['environment']['joinType'] | Should -Be 'ad-domain-joined'
+        $res['environment']['profileAuth'] | Should -Be 'ad-ds'
+        $res['environment']['profileStorageSku'] | Should -Be 'ANF_Premium'
+        $res['environment']['networkEgress'] | Should -Be 'private-link'
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+
+    It 'Flags leaked sovereign cloud storage or vault domains in Test-AvdBenchmarkResult' {
+        $clean = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture'
+        $json = $clean | ConvertTo-Json -Depth 12
+        (Test-AvdBenchmarkResult -InputObject ($json.Replace('"nat-gateway"', '"acct.file.core.usgovcloudapi.net"'))).IsValid | Should -BeFalse
+    }
+}

@@ -23,6 +23,13 @@ VM_SKU="Standard_E4s_v5"
 OS_DISK_TYPE="Premium_LRS"
 WDOT_PROFILE="avd-ops-reviewed-v1"
 FSLOGIX_EXCLUSIONS="full"
+PROFILE_STORAGE_SKU="Premium_ZRS"
+CLOUD="commercial"
+JOIN_TYPE="entra-joined"
+PROFILE_AUTH="entra-kerberos"
+NETWORK_EGRESS="nat-gateway"
+FEDERALAVD_HANDOFF=""
+EMIT_V2_BUNDLE="false"
 MODE="OfflineFixture"
 APPROVAL=""
 OUTPUT_PATH=""
@@ -53,6 +60,34 @@ while [ "$#" -gt 0 ]; do
       FSLOGIX_EXCLUSIONS="$2"
       shift 2
       ;;
+    --profile-storage-sku)
+      PROFILE_STORAGE_SKU="$2"
+      shift 2
+      ;;
+    --cloud)
+      CLOUD="$2"
+      shift 2
+      ;;
+    --join-type)
+      JOIN_TYPE="$2"
+      shift 2
+      ;;
+    --profile-auth)
+      PROFILE_AUTH="$2"
+      shift 2
+      ;;
+    --network-egress)
+      NETWORK_EGRESS="$2"
+      shift 2
+      ;;
+    --federalavd-handoff)
+      FEDERALAVD_HANDOFF="$2"
+      shift 2
+      ;;
+    --emit-v2-bundle)
+      EMIT_V2_BUNDLE="true"
+      shift 1
+      ;;
     --mode)
       MODE="$2"
       shift 2
@@ -66,7 +101,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: ./scripts/run-benchmark.sh [--profile <id>] [--workload-class <class>] [--vm-sku <sku>] [--os-disk-type <type>] [--mode <OfflineFixture|ExistingHostPool|SandboxBatch>] [--sandbox-batch-approval 'go batch <id> \$<total>'] [--output-path <dir>]"
+      echo "Usage: ./scripts/run-benchmark.sh [--profile <id>] [--workload-class <class>] [--vm-sku <sku>] [--os-disk-type <type>] [--cloud <commercial|usgov|ussec|usnat>] [--join-type <type>] [--profile-auth <auth>] [--profile-storage-sku <sku>] [--network-egress <egress>] [--federalavd-handoff <path>] [--emit-v2-bundle] [--mode <OfflineFixture|ExistingHostPool|SandboxBatch>] [--sandbox-batch-approval 'go batch <id> \$<total>'] [--output-path <dir>]"
       exit 0
       ;;
     *)
@@ -86,8 +121,21 @@ ARGS=(
   -OsDiskType "$OS_DISK_TYPE"
   -WdotProfile "$WDOT_PROFILE"
   -FslogixExclusions "$FSLOGIX_EXCLUSIONS"
+  -ProfileStorageSku "$PROFILE_STORAGE_SKU"
+  -Cloud "$CLOUD"
+  -JoinType "$JOIN_TYPE"
+  -ProfileAuth "$PROFILE_AUTH"
+  -NetworkEgress "$NETWORK_EGRESS"
   -Mode "$MODE"
 )
+
+if [ -n "$FEDERALAVD_HANDOFF" ]; then
+  ARGS+=(-FederalAvdHandoffPath "$FEDERALAVD_HANDOFF")
+fi
+
+if [ "$EMIT_V2_BUNDLE" = "true" ]; then
+  ARGS+=(-EmitV2Bundle)
+fi
 
 if [ -n "$APPROVAL" ]; then
   ARGS+=(-SandboxBatchApproval "$APPROVAL")

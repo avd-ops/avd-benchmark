@@ -223,6 +223,10 @@
     const osDiskType = byId('run-disk') ? byId('run-disk').value : 'Premium_LRS';
     const wdotProfile = byId('run-wdot') ? byId('run-wdot').value : 'avd-ops-reviewed-v1';
     const fslogixExclusions = byId('run-exclusions') ? byId('run-exclusions').value : 'full';
+    const cloud = byId('run-cloud') ? byId('run-cloud').value : 'commercial';
+    const joinType = byId('run-join-type') ? byId('run-join-type').value : 'entra-joined';
+    const profileAuth = byId('run-profile-auth') ? byId('run-profile-auth').value : 'entra-kerberos';
+    const profileStorageSku = byId('run-profile-storage') ? byId('run-profile-storage').value : 'Premium_ZRS';
     const mode = byId('run-mode') ? byId('run-mode').value : 'OfflineFixture';
     const approval = byId('run-approval') ? byId('run-approval').value : '';
 
@@ -234,6 +238,10 @@
       osDiskType: osDiskType,
       wdotProfile: wdotProfile,
       fslogixExclusions: fslogixExclusions,
+      cloud: cloud,
+      joinType: joinType,
+      profileAuth: profileAuth,
+      profileStorageSku: profileStorageSku,
       mode: mode,
       sandboxBatchApproval: approval
     });
@@ -312,7 +320,7 @@
       if (el) el.addEventListener('change', renderComparison);
     });
 
-    ['run-profile', 'run-workload', 'run-sku', 'run-disk', 'run-wdot', 'run-exclusions', 'run-mode', 'run-approval'].forEach(function (id) {
+    ['run-profile', 'run-workload', 'run-sku', 'run-disk', 'run-wdot', 'run-exclusions', 'run-cloud', 'run-join-type', 'run-profile-auth', 'run-profile-storage', 'run-mode', 'run-approval'].forEach(function (id) {
       const el = byId(id);
       if (el) {
         el.addEventListener('change', updateRunCommand);

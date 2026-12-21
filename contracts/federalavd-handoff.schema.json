@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-federalavd-handoff/v1.json",
+  "title": "avd-federalavd-handoff/v1: sanitized Azure/FederalAVD lab topology handoff",
+  "description": "Contract-chaining payload produced from Azure/FederalAVD deployment outputs, canonical resource-group tags, or avd-current-state C11 facts. Contains zero secrets, GUIDs, IPv4/IPv6 addresses, or Azure resource IDs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "cloud",
+    "hostPoolManagement",
+    "poolType",
+    "identitySolution",
+    "fslogixContainerType",
+    "fslogixStorageService",
+    "securityType",
+    "diskEncryption",
+    "avdPublicNetworkAccess",
+    "monitoringTopology",
+    "amplsPrivateMonitoring",
+    "stigBaseline",
+    "osOptimizer",
+    "vmSku",
+    "osDiskType",
+    "airGapped"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": "avd-federalavd-handoff/v1" },
+    "cloud": { "enum": ["commercial", "usgov", "ussec", "usnat"] },
+    "hostPoolManagement": { "enum": ["standard", "automated"] },
+    "poolType": { "enum": ["pooled", "personal"] },
+    "identitySolution": {
+      "enum": [
+        "ActiveDirectoryDomainServices",
+        "EntraDomainServices",
+        "EntraKerberos-Hybrid",
+        "EntraKerberos-CloudOnly",
+        "EntraId"
+      ]
+    },
+    "fslogixContainerType": {
+      "enum": [
+        "ProfileContainer",
+        "ProfileOfficeContainer",
+        "CloudCacheProfileContainer",
+        "CloudCacheProfileOfficeContainer",
+        "none"
+      ]
+    },
+    "fslogixStorageService": { "enum": ["AzureFiles", "AzureNetAppFiles", "none"] },
+    "fslogixProfileStorageTier": { "enum": ["Standard", "Premium", "none"] },
+    "fslogixProfileBillingModel": { "enum": ["Legacy", "ProvisionedV2", "none"] },
+    "fslogixProfileStorageRedundancy": { "enum": ["LRS", "ZRS", "none"] },
+    "fslogixNetAppServiceLevel": { "enum": ["Standard", "Premium", "Ultra", "none"] },
+    "securityType": { "enum": ["Standard", "TrustedLaunch", "ConfidentialVM"] },
+    "diskEncryption": { "enum": ["pmk", "cmk", "pmk-and-cmk", "cvm-cmk"] },
+    "avdPublicNetworkAccess": { "enum": ["Enabled", "EnabledForClientsOnly", "Disabled"] },
+    "monitoringTopology": { "enum": ["single-subscription", "multi-subscription"] },
+    "controlPlaneSeparateSubscription": { "type": "boolean" },
+    "monitoringSeparateSubscription": { "type": "boolean" },
+    "amplsPrivateMonitoring": { "type": "boolean" },
+    "stigBaseline": { "enum": ["none", "dod-stig", "cis", "custom"] },
+    "osOptimizer": { "enum": ["federalavd-optimize", "avd-ops-reviewed-v1", "wdot-default", "none"] },
+    "appDelivery": { "enum": ["native-image", "vm-applications", "app-layering", "none"] },
+    "vmSku": { "type": "string", "pattern": "^Standard_[A-Za-z0-9_]{1,40}$" },
+    "osDiskType": { "enum": ["Premium_LRS", "Premium_ZRS", "PremiumV2_LRS", "StandardSSD_LRS", "Standard_LRS", "Ephemeral"] },
+    "airGapped": { "type": "boolean" }
+  }
+}

@@ -46,6 +46,32 @@
     "mode": { "enum": ["OfflineFixture", "SandboxBatch", "ExternalAttach"] },
     "source": { "enum": ["sandbox", "lab", "estate", "fixture"] },
     "platform": { "enum": ["avd", "windows365", "vdi-external", "local"] },
+    "cloud": { "enum": ["commercial", "usgov", "ussec", "usnat"] },
+    "airGapped": { "type": "boolean" },
+    "hostPoolManagement": { "enum": ["standard", "automated", "external"] },
+    "topologyMode": { "enum": ["single-subscription", "multi-subscription"] },
+    "identitySolution": {
+      "enum": [
+        "ActiveDirectoryDomainServices",
+        "EntraDomainServices",
+        "EntraKerberos-Hybrid",
+        "EntraKerberos-CloudOnly",
+        "EntraId",
+        "external"
+      ]
+    },
+    "securityPosture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["securityType", "diskEncryption", "stigBaseline", "privateLinkTopology", "amplsPrivateMonitoring"],
+      "properties": {
+        "securityType": { "enum": ["Standard", "TrustedLaunch", "ConfidentialVM"] },
+        "diskEncryption": { "enum": ["pmk", "cmk", "pmk-and-cmk", "cvm-cmk"] },
+        "stigBaseline": { "enum": ["none", "dod-stig", "cis", "custom"] },
+        "privateLinkTopology": { "enum": ["none", "enabled-for-clients-only", "private-only"] },
+        "amplsPrivateMonitoring": { "type": "boolean" }
+      }
+    },
     "remotingProtocol": { "enum": ["rdp-shortpath", "rdp-turn", "rdp-tcp", "hdx", "blast", "local-console"] },
     "scenario": {
       "type": "object",
@@ -102,8 +128,33 @@
       "required": ["profileManager", "appDelivery", "osOptimizer", "securityStack", "exclusionScope"],
       "properties": {
         "profileManager": { "enum": ["fslogix", "profileunity", "upm-external", "local"] },
-        "appDelivery": { "enum": ["native-image", "app-layering", "none"] },
-        "osOptimizer": { "enum": ["avd-ops-reviewed-v1", "wdot-default", "none"] },
+        "fslogixContainerMode": {
+          "enum": [
+            "ProfileContainer",
+            "ProfileOfficeContainer",
+            "CloudCacheProfileContainer",
+            "CloudCacheProfileOfficeContainer",
+            "none"
+          ]
+        },
+        "profileStorageSku": {
+          "enum": [
+            "Premium_ZRS",
+            "Premium_LRS",
+            "Standard_ZRS",
+            "Standard_LRS",
+            "StandardV2_LRS",
+            "StandardV2_ZRS",
+            "PremiumV2_LRS",
+            "PremiumV2_ZRS",
+            "ANF_Standard",
+            "ANF_Premium",
+            "ANF_Ultra",
+            "none"
+          ]
+        },
+        "appDelivery": { "enum": ["native-image", "vm-applications", "app-layering", "none"] },
+        "osOptimizer": { "enum": ["avd-ops-reviewed-v1", "federalavd-optimize", "wdot-default", "none"] },
         "securityStack": { "enum": ["defender", "third-party-edr", "none"] },
         "exclusionScope": { "enum": ["full", "partial", "none"] }
       }

@@ -25,8 +25,11 @@ $script:AllowedVmSkus = @{
     'Standard_E8s_v5'   = @{ vcpu = 8;  memoryGiB = 64 }
     'Standard_E4as_v5'  = @{ vcpu = 4;  memoryGiB = 32 }
     'Standard_E8as_v5'  = @{ vcpu = 8;  memoryGiB = 64 }
-    'Standard_F8s_v2'   = @{ vcpu = 8;  memoryGiB = 16 }
-    'Standard_NV8as_v4' = @{ vcpu = 8;  memoryGiB = 28 }
+    'Standard_F8s_v2'         = @{ vcpu = 8;  memoryGiB = 16 }
+    'Standard_NV6ads_A10_v5'  = @{ vcpu = 6;  memoryGiB = 55 }
+    'Standard_NV8ads_A10_v5'  = @{ vcpu = 8;  memoryGiB = 88 }
+    'Standard_NV4ads_V710_v5' = @{ vcpu = 4;  memoryGiB = 16 }
+    'Standard_NV8ads_V710_v5' = @{ vcpu = 8;  memoryGiB = 32 }
 }
 
 $script:AllowedSampleBands = @('1-2', '3-9', '10-25', '26-100', '100+')
@@ -551,6 +554,36 @@ function Invoke-AvdBenchmarkProfile {
         [string]$RecoveryTier = 'R1',
 
         [Parameter()]
+        [ValidateSet('commercial', 'usgov', 'ussec', 'usnat')]
+        [string]$Cloud = 'commercial',
+
+        [Parameter()]
+        [ValidateSet('entra-joined', 'hybrid-entra-joined', 'ad-domain-joined')]
+        [string]$JoinType = 'entra-joined',
+
+        [Parameter()]
+        [ValidateSet('entra-kerberos', 'ad-ds', 'entra-ds', 'none')]
+        [string]$ProfileAuth = 'entra-kerberos',
+
+        [Parameter()]
+        [ValidateSet('nat-gateway', 'azure-firewall', 'nva', 'default-outbound', 'public-ip', 'private-link')]
+        [string]$NetworkEgress = 'nat-gateway',
+
+        [Parameter()]
+        [ValidateSet('AES-128-GCM+AES-256-GCM', 'AES-256-GCM-only', 'includes-CCM', 'default', 'none')]
+        [string]$SmbChannelEncryption = 'AES-128-GCM+AES-256-GCM',
+
+        [Parameter()]
+        [ValidateSet('win11-24h2-avd-m365', 'win11-24h2-avd', 'win11-23h2-avd-m365', 'win11-23h2-avd', 'win10-22h2-avd', 'ws2025-datacenter', 'ws2022-datacenter', 'custom-optimized', 'custom-unoptimized')]
+        [string]$OsImage = 'win11-24h2-avd-m365',
+
+        [Parameter()]
+        [bool]$IntuneEnrolled = $true,
+
+        [Parameter()]
+        [string]$FederalAvdHandoffPath,
+
+        [Parameter()]
         [int]$SampleHostsCount = 2,
 
         [Parameter()]
@@ -579,6 +612,27 @@ function Invoke-AvdBenchmarkProfile {
     $approval = Test-AvdSandboxApproval -Mode $Mode -StartStoppedHosts:$StartStoppedHosts -SandboxBatchApproval $SandboxBatchApproval
     if (-not $approval.Approved) {
         throw $approval.Reason
+    }
+
+    $v2ModulePath = Join-Path $PSScriptRoot 'AvdBenchmarkV2.psm1'
+    if (Test-Path -LiteralPath $v2ModulePath -PathType Leaf) {
+        Import-Module $v2ModulePath -Force -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($FederalAvdHandoffPath)) {
+            if (-not (Test-Path -LiteralPath $FederalAvdHandoffPath -PathType Leaf)) {
+                throw "FederalAVD handoff file not found: $FederalAvdHandoffPath"
+            }
+            $handoffJson = Get-Content -LiteralPath $FederalAvdHandoffPath -Raw
+            $handoff = ConvertFrom-FederalAvdHandoff -Handoff $handoffJson
+            $Cloud = [string]$handoff.CloudProfile.id
+            $VmSku = $handoff.VmSku
+            $OsDiskType = $handoff.OsDiskType
+            $JoinType = $handoff.JoinType
+            $ProfileAuth = $handoff.ProfileAuth
+            $ProfileStorageSku = if ($script:AllowedProfileStorageSkus -contains $handoff.ProfileStorageSku) { $handoff.ProfileStorageSku } else { 'none' }
+            $NetworkEgress = $handoff.NetworkEgress
+        } else {
+            $null = Get-AvdV2CloudProfile -Cloud $Cloud
+        }
     }
 
     if (-not $script:AllowedVmSkus.ContainsKey($VmSku)) {
@@ -831,16 +885,16 @@ function Invoke-AvdBenchmarkProfile {
             ephemeralOsDisk         = [bool](($OsDiskType -eq 'Ephemeral') -or $EphemeralOsDisk)
             encryptionAtHost        = [bool]$EncryptionAtHost
             trustedLaunch           = $true
-            osImage                 = 'win11-24h2-avd-m365'
+            osImage                 = $OsImage
             wdotProfile             = $WdotProfile
             defenderCacheMaintained = [bool]$DefenderCachePresealed
             fslogixExclusions       = $FslogixExclusions
-            joinType                = 'entra-joined'
-            intuneEnrolled          = $true
+            joinType                = $JoinType
+            intuneEnrolled          = [bool]$IntuneEnrolled
             profileStorageSku       = $ProfileStorageSku
-            profileAuth             = 'entra-kerberos'
-            smbChannelEncryption    = 'AES-128-GCM+AES-256-GCM'
-            networkEgress           = 'nat-gateway'
+            profileAuth             = $ProfileAuth
+            smbChannelEncryption    = $SmbChannelEncryption
+            networkEgress           = $NetworkEgress
             sampleHostsBand         = $hostsBand
             sampleSessionsBand      = $sessionsBand
             windowHours             = 2

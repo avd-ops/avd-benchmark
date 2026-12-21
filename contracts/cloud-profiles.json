@@ -1,0 +1,90 @@
+{
+  "schema": "avd-cloud-profiles/v1",
+  "version": 1,
+  "clouds": {
+    "commercial": {
+      "id": "commercial",
+      "displayName": "Azure Commercial",
+      "azCloudName": "AzureCloud",
+      "armEndpoint": "https://management.azure.com",
+      "storageSuffix": "core.windows.net",
+      "keyVaultSuffix": "vault.azure.net",
+      "logAnalyticsSuffix": "opinsights.azure.com",
+      "avdControlPlaneSuffix": "wvd.microsoft.com",
+      "airGapped": false,
+      "automatedHostPoolsSupported": true,
+      "blueButtonSupported": true,
+      "defaultRegions": ["eastus2", "centralus", "westus3"],
+      "allowedRegions": [
+        "eastus",
+        "eastus2",
+        "centralus",
+        "northcentralus",
+        "southcentralus",
+        "westus",
+        "westus2",
+        "westus3",
+        "canadacentral",
+        "canadaeast",
+        "northeurope",
+        "westeurope",
+        "uksouth",
+        "ukwest",
+        "australiaeast",
+        "japaneast",
+        "southeastasia"
+      ]
+    },
+    "usgov": {
+      "id": "usgov",
+      "displayName": "Azure US Government",
+      "azCloudName": "AzureUSGovernment",
+      "armEndpoint": "https://management.usgovcloudapi.net",
+      "storageSuffix": "core.usgovcloudapi.net",
+      "keyVaultSuffix": "vault.usgovcloudapi.net",
+      "logAnalyticsSuffix": "opinsights.azure.us",
+      "avdControlPlaneSuffix": "wvd.azure.us",
+      "airGapped": false,
+      "automatedHostPoolsSupported": false,
+      "blueButtonSupported": true,
+      "defaultRegions": ["usgovvirginia", "usgovarizona"],
+      "allowedRegions": [
+        "usgovvirginia",
+        "usgovarizona",
+        "usgovtexas",
+        "usdodcentral",
+        "usdodeast"
+      ]
+    },
+    "ussec": {
+      "id": "ussec",
+      "displayName": "Azure Government Secret",
+      "azCloudName": "USSEC",
+      "armEndpoint": "https://management.microsoft.scloud",
+      "storageSuffix": "core.microsoft.scloud",
+      "keyVaultSuffix": "vault.microsoft.scloud",
+      "logAnalyticsSuffix": "opinsights.azure.microsoft.scloud",
+      "avdControlPlaneSuffix": "wvd.azure.microsoft.scloud",
+      "airGapped": true,
+      "automatedHostPoolsSupported": false,
+      "blueButtonSupported": false,
+      "defaultRegions": ["ussecwest", "usseceast"],
+      "allowedRegions": ["ussecwest", "usseceast", "ussecwestcentral"]
+    },
+    "usnat": {
+      "id": "usnat",
+      "displayName": "Azure Government Top Secret",
+      "azCloudName": "USNat",
+      "armEndpoint": "https://management.eaglex.ic.gov",
+      "storageSuffix": "core.eaglex.ic.gov",
+      "keyVaultSuffix": "vault.eaglex.ic.gov",
+      "logAnalyticsSuffix": "opinsights.azure.eaglex.ic.gov",
+      "avdControlPlaneSuffix": "wvd.azure.eaglex.ic.gov",
+      "airGapped": true,
+      "automatedHostPoolsSupported": false,
+      "blueButtonSupported": false,
+      "defaultRegions": ["usnateast", "usnatwest"],
+      "allowedRegions": ["usnateast", "usnatwest"]
+    }
+  }
+}
