@@ -644,6 +644,204 @@ function Invoke-AvdLogAnalyticsBenchmark {
     return $aggregated
 }
 
+function ConvertFrom-LinuxBrokerTelemetry {
+    <#
+    .SYNOPSIS
+        Converts Microsoft Linux Broker for AVD Access telemetry into redacted C25 benchmark metrics.
+    .DESCRIPTION
+        Supports both upstream dbo.GetCheckoutStats summary objects (Shape A) and CheckoutEvents /
+        HostStartEvents arrays (Shape B). Never reads, stores, or emits Username, AvdHost, Hostname,
+        OccurredAt, RequestedAt, ReadyAt, LastDeniedUtc, or EventID.
+        Fails closed on empty/zero metrics, negative timings, unknown outcomes, or fixture sources.
+    .PARAMETER ProfileId
+        Target C25 profile ID (control-plane-autoscale or host-logon-storm).
+    .PARAMETER Telemetry
+        Parsed hashtable/object conforming to avd-linux-broker-telemetry/v1.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('control-plane-autoscale', 'host-logon-storm')]
+        [string]$ProfileId,
+
+        [Parameter(Mandatory)]
+        [object]$Telemetry
+    )
+
+    $getVal = {
+        param($Obj, [string]$Key)
+        if ($null -eq $Obj) { return $null }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($Key)) { return $Obj[$Key] }
+            foreach ($k in $Obj.Keys) {
+                if ("$k" -ieq $Key) { return $Obj[$k] }
+            }
+            return $null
+        }
+        foreach ($p in $Obj.PSObject.Properties) {
+            if ($p.Name -ieq $Key) { return $p.Value }
+        }
+        return $null
+    }
+
+    $toNonNegativeDouble = {
+        param($Val, [string]$Label)
+        if ($null -eq $Val -or "$Val" -eq '') { return $null }
+        $num = [double]::NaN
+        if (-not [double]::TryParse("$Val", [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$num)) {
+            throw "Invalid numeric value for $Label."
+        }
+        if ([double]::IsNaN($num) -or [double]::IsInfinity($num) -or $num -lt 0) {
+            throw "Negative or non-finite value rejected for $Label ($num)."
+        }
+        return $num
+    }
+
+    $src = & $getVal $Telemetry 'source'
+    if ($null -ne $src -and "$src" -eq 'fixture') {
+        throw 'Refusing to import fixture-tagged Linux Broker telemetry into a live benchmark run.'
+    }
+
+    $validOutcomes = @('Assigned', 'Reused', 'NoneAvailable', 'ProvisionFailed', 'Error', 'Starting')
+    $coldBoot = $null
+    $startWait = $null
+    $timeToConnect = $null
+    $failureRatePct = $null
+    $sampleCount = 0
+
+    $statsObj = & $getVal $Telemetry 'stats'
+    $checkoutEvents = & $getVal $Telemetry 'checkoutEvents'
+    $hostStartEvents = & $getVal $Telemetry 'hostStartEvents'
+
+    if ($null -ne $statsObj) {
+        $total = & $toNonNegativeDouble (& $getVal $statsObj 'Total') 'stats.Total'
+        $assigned = & $toNonNegativeDouble (& $getVal $statsObj 'Assigned') 'stats.Assigned'
+        $reused = & $toNonNegativeDouble (& $getVal $statsObj 'Reused') 'stats.Reused'
+        $noneAvail = & $toNonNegativeDouble (& $getVal $statsObj 'NoneAvailable') 'stats.NoneAvailable'
+        $provFail = & $toNonNegativeDouble (& $getVal $statsObj 'ProvisionFailed') 'stats.ProvisionFailed'
+        $errors = & $toNonNegativeDouble (& $getVal $statsObj 'Errors') 'stats.Errors'
+        $p50Ms = & $toNonNegativeDouble (& $getVal $statsObj 'P50Ms') 'stats.P50Ms'
+        $p95Ms = & $toNonNegativeDouble (& $getVal $statsObj 'P95Ms') 'stats.P95Ms'
+        $hostStarts = & $toNonNegativeDouble (& $getVal $statsObj 'HostStarts') 'stats.HostStarts'
+        $startP50 = & $toNonNegativeDouble (& $getVal $statsObj 'StartP50Seconds') 'stats.StartP50Seconds'
+        $startP95 = & $toNonNegativeDouble (& $getVal $statsObj 'StartP95Seconds') 'stats.StartP95Seconds'
+        $waitsServed = & $toNonNegativeDouble (& $getVal $statsObj 'WaitsServed') 'stats.WaitsServed'
+        $waitP50 = & $toNonNegativeDouble (& $getVal $statsObj 'WaitP50Seconds') 'stats.WaitP50Seconds'
+        $waitP95 = & $toNonNegativeDouble (& $getVal $statsObj 'WaitP95Seconds') 'stats.WaitP95Seconds'
+
+        if ($null -ne $hostStarts -and $hostStarts -gt 0 -and $null -ne $startP50 -and $null -ne $startP95) {
+            $coldBoot = [ordered]@{
+                n   = [int]$hostStarts
+                p50 = [Math]::Round($startP50, 0)
+                p95 = [Math]::Round($startP95, 0)
+            }
+            $sampleCount += [int]$hostStarts
+        }
+        if ($null -ne $waitsServed -and $waitsServed -gt 0 -and $null -ne $waitP50 -and $null -ne $waitP95) {
+            $startWait = [ordered]@{
+                n   = [int]$waitsServed
+                p50 = [Math]::Round($waitP50, 0)
+                p95 = [Math]::Round($waitP95, 0)
+            }
+        }
+        $servedCount = 0.0
+        if ($null -ne $assigned) { $servedCount += $assigned }
+        if ($null -ne $reused) { $servedCount += $reused }
+        if ($servedCount -gt 0 -and $null -ne $p50Ms -and $null -ne $p95Ms) {
+            $timeToConnect = [ordered]@{
+                n   = [int]$servedCount
+                p50 = [Math]::Round($p50Ms, 0)
+                p95 = [Math]::Round($p95Ms, 0)
+            }
+            $sampleCount += [int]$servedCount
+        }
+        if ($null -ne $total -and $total -gt 0) {
+            $failSum = 0.0
+            if ($null -ne $noneAvail) { $failSum += $noneAvail }
+            if ($null -ne $provFail) { $failSum += $provFail }
+            if ($null -ne $errors) { $failSum += $errors }
+            $failureRatePct = [Math]::Round(($failSum / $total) * 100.0, 2)
+        }
+    } else {
+        $startSamples = [System.Collections.Generic.List[double]]::new()
+        foreach ($ev in @($hostStartEvents | Where-Object { $null -ne $_ })) {
+            $sec = & $toNonNegativeDouble (& $getVal $ev 'Seconds') 'hostStartEvents.Seconds'
+            if ($null -ne $sec) {
+                $startSamples.Add($sec)
+            }
+        }
+        if ($startSamples.Count -gt 0) {
+            $coldBoot = New-LiveDistribution -Samples $startSamples.ToArray() -Digits 0
+            $sampleCount += $startSamples.Count
+        }
+
+        $connectSamples = [System.Collections.Generic.List[double]]::new()
+        $nonStartingTotal = 0
+        $failedTotal = 0
+        foreach ($ev in @($checkoutEvents | Where-Object { $null -ne $_ })) {
+            $outcomeRaw = & $getVal $ev 'Outcome'
+            if ($null -eq $outcomeRaw -or [string]::IsNullOrWhiteSpace("$outcomeRaw")) {
+                throw 'checkoutEvents row is missing required Outcome.'
+            }
+            $outcome = "$outcomeRaw"
+            if ($validOutcomes -notcontains $outcome) {
+                throw "Unknown checkoutEvents Outcome '$outcome'."
+            }
+            $dur = & $toNonNegativeDouble (& $getVal $ev 'DurationMs') 'checkoutEvents.DurationMs'
+            if ($outcome -eq 'Starting') {
+                continue
+            }
+            $nonStartingTotal++
+            if ($outcome -in @('NoneAvailable', 'ProvisionFailed', 'Error')) {
+                $failedTotal++
+            } elseif ($outcome -in @('Assigned', 'Reused') -and $null -ne $dur) {
+                $connectSamples.Add($dur)
+            }
+        }
+        if ($connectSamples.Count -gt 0) {
+            $timeToConnect = New-LiveDistribution -Samples $connectSamples.ToArray() -Digits 0
+            $sampleCount += $connectSamples.Count
+        }
+        if ($nonStartingTotal -gt 0) {
+            $failureRatePct = [Math]::Round(($failedTotal / $nonStartingTotal) * 100.0, 2)
+        }
+    }
+
+    $metrics = [ordered]@{}
+    $gate = 'pass'
+    if ($ProfileId -eq 'control-plane-autoscale') {
+        if ($null -ne $coldBoot) { $metrics['coldBootToAvailableSec'] = $coldBoot }
+        if ($null -ne $startWait) { $metrics['startOnConnectWaitSec'] = $startWait }
+        if ($null -ne $timeToConnect) { $metrics['timeToConnectMs'] = $timeToConnect }
+        if ($null -ne $failureRatePct) { $metrics['connectionFailureRatePct'] = $failureRatePct }
+        if (-not $metrics.Contains('coldBootToAvailableSec') -and -not $metrics.Contains('startOnConnectWaitSec')) {
+            throw "Linux Broker telemetry for 'control-plane-autoscale' contained no coldBootToAvailableSec or startOnConnectWaitSec metrics."
+        }
+        $waitWarn = $metrics.Contains('startOnConnectWaitSec') -and $metrics['startOnConnectWaitSec']['p95'] -gt 180
+        $bootWarn = $metrics.Contains('coldBootToAvailableSec') -and $metrics['coldBootToAvailableSec']['p95'] -gt 300
+        $failWarn = $metrics.Contains('connectionFailureRatePct') -and $metrics['connectionFailureRatePct'] -gt 5.0
+        $gate = if ($waitWarn -or $bootWarn -or $failWarn) { 'warn' } else { 'pass' }
+    } else {
+        if ($null -ne $timeToConnect) { $metrics['timeToConnectMs'] = $timeToConnect }
+        if ($null -ne $failureRatePct) { $metrics['connectionFailureRatePct'] = $failureRatePct }
+        if ($null -ne $startWait) { $metrics['startOnConnectWaitSec'] = $startWait }
+        if (-not $metrics.Contains('timeToConnectMs')) {
+            throw "Linux Broker telemetry for 'host-logon-storm' contained no timeToConnectMs metrics."
+        }
+        $connWarn = $metrics['timeToConnectMs']['p95'] -gt 30000
+        $failWarn = $metrics.Contains('connectionFailureRatePct') -and $metrics['connectionFailureRatePct'] -gt 2.0
+        $gate = if ($connWarn -or $failWarn) { 'warn' } else { 'pass' }
+    }
+
+    $result = [ordered]@{
+        metrics     = $metrics
+        gate        = $gate
+        sampleCount = [int]$sampleCount
+    }
+    Test-LiveTextNoLeaks -Text ($result | ConvertTo-Json -Depth 8 -Compress) -Label 'Linux Broker telemetry output'
+    return $result
+}
+
 function Import-AvdMeasuredData {
     <#
     .SYNOPSIS
@@ -716,8 +914,21 @@ function Import-AvdMeasuredData {
             } catch {
                 throw "Malformed measured JSON input: $($_.Exception.Message)"
             }
+            if ($obj['schema'] -eq 'avd-linux-broker-telemetry/v1') {
+                if (@('control-plane-autoscale', 'host-logon-storm') -notcontains $ProfileId) {
+                    throw "Linux Broker telemetry ('avd-linux-broker-telemetry/v1') is only valid for 'control-plane-autoscale' or 'host-logon-storm' (got '$ProfileId')."
+                }
+                if ($obj.ContainsKey('source') -and $obj['source'] -eq 'fixture') {
+                    throw 'Refusing to import fixture-tagged data into a live benchmark run.'
+                }
+                $converted = ConvertFrom-LinuxBrokerTelemetry -ProfileId $ProfileId -Telemetry $obj
+                if ($obj.ContainsKey('sampleHostsCount')) { $converted['sampleHostsCount'] = [int]$obj['sampleHostsCount'] }
+                if ($obj.ContainsKey('sampleSessionsCount')) { $converted['sampleSessionsCount'] = [int]$obj['sampleSessionsCount'] }
+                if ($obj.ContainsKey('windowHours')) { $converted['windowHours'] = [double]$obj['windowHours'] }
+                return $converted
+            }
             if ($obj['schema'] -ne 'avd-benchmark-measured/v1') {
-                throw "Unsupported measured JSON schema '$($obj['schema'])'. Expected 'avd-benchmark-measured/v1'."
+                throw "Unsupported measured JSON schema '$($obj['schema'])'. Expected 'avd-benchmark-measured/v1' or 'avd-linux-broker-telemetry/v1'."
             }
             if ($obj['profileId'] -ne $ProfileId) {
                 throw "Measured JSON profileId '$($obj['profileId'])' does not match requested profile '$ProfileId'."
@@ -748,7 +959,7 @@ function Import-AvdMeasuredData {
         }
 
         default {
-            throw "Unsupported measured data extension '$ext'. Use .xml (DiskSpd), .jsonl (RpaWorker), or .json (avd-benchmark-measured/v1)."
+            throw "Unsupported measured data extension '$ext'. Use .xml (DiskSpd), .jsonl (RpaWorker), or .json (avd-benchmark-measured/v1 or avd-linux-broker-telemetry/v1)."
         }
     }
 }
@@ -759,5 +970,6 @@ Export-ModuleMember -Function @(
     'Get-AvdLogAnalyticsKql',
     'ConvertFrom-AvdLogAnalyticsRows',
     'Invoke-AvdLogAnalyticsBenchmark',
+    'ConvertFrom-LinuxBrokerTelemetry',
     'Import-AvdMeasuredData'
 )

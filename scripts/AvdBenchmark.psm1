@@ -1326,5 +1326,6 @@ Export-ModuleMember -Function @(
     'Get-AvdLogAnalyticsKql',
     'ConvertFrom-AvdLogAnalyticsRows',
     'Invoke-AvdLogAnalyticsBenchmark',
+    'ConvertFrom-LinuxBrokerTelemetry',
     'Import-AvdMeasuredData'
 )
