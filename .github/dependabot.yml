@@ -5,7 +5,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       actions-minor-patch:
         applies-to: version-updates
@@ -17,7 +17,7 @@ updates:
   - package-ecosystem: "nuget"
     directory: "/src/AvdBenchmark.RpaWorker"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       nuget-minor-patch:
         applies-to: version-updates
