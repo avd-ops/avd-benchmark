@@ -5,7 +5,7 @@
   "name": "avd-ops/avd-benchmark",
   "documentNamespace": "https://github.com/avd-ops/avd-benchmark/sbom/spdx-2.3",
   "creationInfo": {
-    "created": "2026-12-22T17:48:51Z",
+    "created": "2026-12-22T18:34:39Z",
     "creators": [
       "Organization: avd-ops",
       "Tool: avd-ops-sbom-generator-1.1.0"
@@ -27,6 +27,23 @@
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
           "referenceLocator": "pkg:github/avd-ops/avd-benchmark"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-Package-actions-attest-build-provenance-v4.2.2--4d101475d8b2",
+      "name": "actions/attest-build-provenance",
+      "versionInfo": "v4.2.2 (4d101475d8b2)",
+      "downloadLocation": "https://github.com/actions/attest-build-provenance",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
         }
       ]
     },
@@ -82,9 +99,26 @@
       ]
     },
     {
-      "SPDXID": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.0--fc324d354710",
+      "SPDXID": "SPDXRef-Package-actions-setup-dotnet-v6.1.0--0f4a354dd554",
+      "name": "actions/setup-dotnet",
+      "versionInfo": "v6.1.0 (0f4a354dd554)",
+      "downloadLocation": "https://github.com/actions/setup-dotnet",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.1--184611a94951",
       "name": "actions/upload-pages-artifact",
-      "versionInfo": "v5.0.0 (fc324d354710)",
+      "versionInfo": "v5.0.1 (184611a94951)",
       "downloadLocation": "https://github.com/actions/upload-pages-artifact",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
@@ -94,7 +128,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9"
+          "referenceLocator": "pkg:github/actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf"
         }
       ]
     },
@@ -140,6 +174,11 @@
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
     {
+      "spdxElementId": "SPDXRef-Package-actions-attest-build-provenance-v4.2.2--4d101475d8b2",
+      "relationshipType": "BUILD_DEPENDENCY_OF",
+      "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
+    },
+    {
       "spdxElementId": "SPDXRef-Package-actions-checkout-v7.0.1--3d3c42e5aac5",
       "relationshipType": "BUILD_DEPENDENCY_OF",
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
@@ -155,7 +194,12 @@
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
     {
-      "spdxElementId": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.0--fc324d354710",
+      "spdxElementId": "SPDXRef-Package-actions-setup-dotnet-v6.1.0--0f4a354dd554",
+      "relationshipType": "BUILD_DEPENDENCY_OF",
+      "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.1--184611a94951",
       "relationshipType": "BUILD_DEPENDENCY_OF",
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
