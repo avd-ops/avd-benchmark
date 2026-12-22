@@ -52,7 +52,7 @@ These hold in every AVD repo. The repo's own rules below and in CLAUDE.md add to
   `docs/script-and-report-standards.md`. Any standard applying to two or more repos in `repos.json`
   lives once in `avd-ops` and is called via a SHA-pinned reusable workflow.
 - **Write down what you learn** in the knowledge base this repo uses, in the same PR, or say why
-  not (`no-kb` label and a `No KB entry: <reason>` line where the repo asks for it).
+  not (`No KB entry: <reason>` line in the PR body, `no-kb` label optional, where the repo asks for it).
 - **Hooks are Claude Code's; the steps are everyone's.** If `.claude/settings.json` wires hooks
   (open `handoff` issues at the start, the knowledge check at the end), other agents run the same
   scripts by hand.
@@ -103,5 +103,5 @@ node --test "tests/*.test.mjs"
 - This repo has no knowledge base of its own; what it learns goes to
   [avd-second-brain's KB](https://github.com/avd-ops/avd-second-brain/tree/main/docs/knowledge).
   A PR that changes code links the lesson there with a `KB: <link>` line in its body, or carries
-  the `no-kb` label and a `No KB entry: <reason>` line. The Stop hook and the `kb-capture` check
+  a `No KB entry: <reason>` line (`no-kb` label optional). The Stop hook and the `kb-capture` check
   ask for it (avd-second-brain decision 0013, settings in `.claude/kb-capture.toml`).
