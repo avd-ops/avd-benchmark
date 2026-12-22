@@ -13,7 +13,7 @@ permissions: {}
 
 jobs:
   gates:
-    uses: avd-ops/avd-ops/.github/workflows/reusable-security.yml@3ab9fbb21183a584bbc93edfc72a4cda5cc90077 # main
+    uses: avd-ops/avd-ops/.github/workflows/reusable-security.yml@d71de0ce129b77e33610b4c9f25d18b5c0371ada # main
     permissions:
       contents: read
       pull-requests: read
