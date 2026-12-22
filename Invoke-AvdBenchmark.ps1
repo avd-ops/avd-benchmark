@@ -67,7 +67,7 @@
 .PARAMETER StorageTestDirectory
     Optional temporary directory for running Invoke-AvdStorageProbe.ps1 with DiskSpdPath in live storage-fslogix-io runs.
 .PARAMETER MeasuredDataPath
-    Optional path to real measured input (.xml DiskSpd output, .jsonl RpaWorker output, or avd-benchmark-measured/v1 .json).
+    Optional path to real measured input (.xml DiskSpd output, .jsonl RpaWorker output, avd-benchmark-measured/v1 .json, or avd-linux-broker-telemetry/v1 .json).
 .PARAMETER WorkspaceId
     Optional Log Analytics workspace GUID or ARM resource ID for live KQL-based profiles.
 .PARAMETER HostPoolName

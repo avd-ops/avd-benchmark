@@ -318,3 +318,121 @@ Describe 'FederalAVD Offline Bundle Includes Storage Probe' {
         (Test-AvdV2ManifestProvenance -RootPath $bundleDir -ManifestPath $out.ManifestPath).IsValid | Should -BeTrue
     }
 }
+
+Describe 'Microsoft Linux Broker for AVD Access Telemetry Adapter' {
+    It 'Converts dbo.GetCheckoutStats summary shape for control-plane-autoscale and host-logon-storm' {
+        $telemetry = @{
+            schema = 'avd-linux-broker-telemetry/v1'
+            stats  = @{
+                Total           = 100
+                Assigned        = 80
+                Reused          = 18
+                NoneAvailable   = 1
+                ProvisionFailed = 1
+                Errors          = 0
+                P50Ms           = 4200
+                P95Ms           = 12800
+                HostStarts      = 12
+                StartP50Seconds = 95
+                StartP95Seconds = 165
+                WaitsServed     = 10
+                WaitP50Seconds  = 110
+                WaitP95Seconds  = 170
+            }
+        }
+        $autoscale = ConvertFrom-LinuxBrokerTelemetry -ProfileId 'control-plane-autoscale' -Telemetry $telemetry
+        $autoscale.metrics.coldBootToAvailableSec.n | Should -Be 12
+        $autoscale.metrics.coldBootToAvailableSec.p95 | Should -Be 165
+        $autoscale.metrics.startOnConnectWaitSec.p95 | Should -Be 170
+        $autoscale.metrics.timeToConnectMs.n | Should -Be 98
+        $autoscale.metrics.connectionFailureRatePct | Should -Be 2.0
+        $autoscale.gate | Should -Be 'pass'
+
+        $logon = ConvertFrom-LinuxBrokerTelemetry -ProfileId 'host-logon-storm' -Telemetry $telemetry
+        $logon.metrics.timeToConnectMs.p50 | Should -Be 4200
+        $logon.metrics.connectionFailureRatePct | Should -Be 2.0
+        $logon.metrics.Contains('coldBootToAvailableSec') | Should -BeFalse
+        $logon.gate | Should -Be 'pass'
+    }
+
+    It 'Drops PII fields in checkoutEvents/hostStartEvents arrays and excludes Starting retries from denominator' {
+        $telemetry = @{
+            schema          = 'avd-linux-broker-telemetry/v1'
+            hostStartEvents = @(
+                @{ EventID = 1; Hostname = 'lx-secret-01.internal'; RequestedAt = '2026-12-21T00:00:00Z'; ReadyAt = '2026-12-21T00:01:30Z'; Seconds = 90 },
+                @{ EventID = 2; Hostname = 'lx-secret-02.internal'; RequestedAt = '2026-12-21T00:05:00Z'; ReadyAt = '2026-12-21T00:07:00Z'; Seconds = 120 }
+            )
+            checkoutEvents  = @(
+                @{ EventID = 10; Username = 'alice@contoso.com'; AvdHost = 'avd-01.internal'; Hostname = 'lx-secret-01.internal'; OccurredAt = '2026-12-21T00:02:00Z'; Outcome = 'Starting'; DurationMs = 500 },
+                @{ EventID = 11; Username = 'alice@contoso.com'; AvdHost = 'avd-01.internal'; Hostname = 'lx-secret-01.internal'; OccurredAt = '2026-12-21T00:03:00Z'; Outcome = 'Assigned'; DurationMs = 4000 },
+                @{ EventID = 12; Username = 'bob@contoso.com'; AvdHost = 'avd-02.internal'; Hostname = 'lx-secret-02.internal'; OccurredAt = '2026-12-21T00:04:00Z'; Outcome = 'Reused'; DurationMs = 2000 },
+                @{ EventID = 13; Username = 'carol@contoso.com'; AvdHost = 'avd-02.internal'; Hostname = ''; OccurredAt = '2026-12-21T00:05:00Z'; Outcome = 'NoneAvailable'; DurationMs = 1500 },
+                @{ EventID = 14; Username = 'dan@contoso.com'; AvdHost = 'avd-02.internal'; Hostname = ''; OccurredAt = '2026-12-21T00:06:00Z'; Outcome = 'Error'; DurationMs = 900 }
+            )
+        }
+        $out = ConvertFrom-LinuxBrokerTelemetry -ProfileId 'control-plane-autoscale' -Telemetry $telemetry
+        $json = $out | ConvertTo-Json -Depth 8 -Compress
+        $json | Should -Not -Match 'alice|bob|carol|dan|lx-secret|avd-01|avd-02|EventID|OccurredAt|RequestedAt|ReadyAt'
+        $out.metrics.coldBootToAvailableSec.n | Should -Be 2
+        $out.metrics.coldBootToAvailableSec.p50 | Should -Be 105
+        $out.metrics.timeToConnectMs.n | Should -Be 2
+        # 2 failures (NoneAvailable + Error) / 4 non-Starting outcomes = 50.0%
+        $out.metrics.connectionFailureRatePct | Should -Be 50.0
+        $out.gate | Should -Be 'warn'
+    }
+
+    It 'Fails closed on empty metrics, negative timings, unknown outcomes, fixture source, invalid profile, and PII leaks' {
+        { ConvertFrom-LinuxBrokerTelemetry -ProfileId 'control-plane-autoscale' -Telemetry @{ schema = 'avd-linux-broker-telemetry/v1'; stats = @{} } } | Should -Throw '*coldBootToAvailableSec*'
+        { ConvertFrom-LinuxBrokerTelemetry -ProfileId 'control-plane-autoscale' -Telemetry @{ schema = 'avd-linux-broker-telemetry/v1'; hostStartEvents = @(@{ Seconds = -5 }) } } | Should -Throw '*Negative*'
+        { ConvertFrom-LinuxBrokerTelemetry -ProfileId 'host-logon-storm' -Telemetry @{ schema = 'avd-linux-broker-telemetry/v1'; checkoutEvents = @(@{ Outcome = 'BogusState'; DurationMs = 100 }) } } | Should -Throw '*Unknown checkoutEvents Outcome*'
+        { ConvertFrom-LinuxBrokerTelemetry -ProfileId 'control-plane-autoscale' -Telemetry @{ schema = 'avd-linux-broker-telemetry/v1'; source = 'fixture'; stats = @{ HostStarts = 1; StartP50Seconds = 10; StartP95Seconds = 10 } } } | Should -Throw '*fixture*'
+
+        $badProfileFile = Join-Path $TestDrive 'lb-bad-profile.json'
+        '{"schema":"avd-linux-broker-telemetry/v1","stats":{"HostStarts":2,"StartP50Seconds":80,"StartP95Seconds":110}}' | Set-Content -LiteralPath $badProfileFile
+        { Import-AvdMeasuredData -ProfileId 'storage-fslogix-io' -Path $badProfileFile } | Should -Throw '*control-plane-autoscale*'
+
+        $leakFile = Join-Path $TestDrive 'lb-leak.json'
+        '{"schema":"avd-linux-broker-telemetry/v1","checkoutEvents":[{"Username":"user@contoso.com","Outcome":"Assigned","DurationMs":1000}]}' | Set-Content -LiteralPath $leakFile
+        { Import-AvdMeasuredData -ProfileId 'host-logon-storm' -Path $leakFile } | Should -Throw '*leak check*'
+    }
+
+    It 'Runs Invoke-AvdBenchmark.ps1 end-to-end with avd-linux-broker-telemetry/v1 and emits valid C25 JSON' {
+        $inFile = Join-Path $TestDrive 'lb-stats.json'
+        $outDir = Join-Path $TestDrive 'lb-out'
+        @{
+            schema              = 'avd-linux-broker-telemetry/v1'
+            sampleHostsCount    = 4
+            sampleSessionsCount = 24
+            windowHours         = 2
+            stats               = @{
+                Total           = 40
+                Assigned        = 35
+                Reused          = 5
+                NoneAvailable   = 0
+                ProvisionFailed = 0
+                Errors          = 0
+                P50Ms           = 3500
+                P95Ms           = 9000
+                HostStarts      = 6
+                StartP50Seconds = 85
+                StartP95Seconds = 140
+                WaitsServed     = 4
+                WaitP50Seconds  = 95
+                WaitP95Seconds  = 150
+            }
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $inFile
+
+        $res = & (Join-Path $script:RepoRoot 'Invoke-AvdBenchmark.ps1') `
+            -Mode 'ExistingHostPool' `
+            -ProfileId 'control-plane-autoscale' `
+            -MeasuredDataPath $inFile `
+            -OutputPath $outDir `
+            -PassThru
+        $res.source | Should -Be 'lab'
+        $res.metrics.coldBootToAvailableSec.p95 | Should -Be 140
+        $res.metrics.startOnConnectWaitSec.p95 | Should -Be 150
+        $res.metrics.connectionFailureRatePct | Should -Be 0
+        $res.verdict.experienceGate | Should -Be 'pass'
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+}
