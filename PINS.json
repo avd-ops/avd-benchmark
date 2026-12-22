@@ -1,11 +1,11 @@
 {
   "$comment": "Pinned avd-assess release for C25 schema and baseline corpus. Schema file must stay byte-identical to avd-assess/contracts/schemas/benchmark-result.schema.json.",
   "source": "https://github.com/avd-ops/avd-assess",
-  "release": "v4.0.0",
-  "commit": "bb35da95f283b26a4c47677a51cc3c0253414524",
-  "pinnedAt": "2026-11-18",
+  "release": "v4.6.0",
+  "commit": "c041ed8ff79412add3193fe94e7d4921878f146b",
+  "pinnedAt": "2026-12-22",
   "hashes": {
-    "contracts/benchmark-result.schema.json": "3a5b48ea94982caa31f6de1b6fbe3ddf55fdadd3790bf29f6a702ddc431925e2"
+    "contracts/benchmark-result.schema.json": "23884a49439ae932f98bcc839e469af5e4b9318bff9e7bc2d777421cac3de148"
   },
   "artifacts": {
     "schema": "contracts/benchmark-result.schema.json",
