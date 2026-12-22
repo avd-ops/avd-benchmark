@@ -5,7 +5,7 @@
   "name": "avd-ops/avd-benchmark",
   "documentNamespace": "https://github.com/avd-ops/avd-benchmark/sbom/spdx-2.3",
   "creationInfo": {
-    "created": "2026-12-20T03:52:38Z",
+    "created": "2026-12-22T05:25:30Z",
     "creators": [
       "Organization: avd-ops",
       "Tool: avd-ops-sbom-generator-1.1.0"
@@ -82,23 +82,6 @@
       ]
     },
     {
-      "SPDXID": "SPDXRef-Package-actions-setup-python-v7.1.0--6d4fd22b2046",
-      "name": "actions/setup-python",
-      "versionInfo": "v7.1.0 (6d4fd22b2046)",
-      "downloadLocation": "https://github.com/actions/setup-python",
-      "filesAnalyzed": false,
-      "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
-      "copyrightText": "NOASSERTION",
-      "externalRefs": [
-        {
-          "referenceCategory": "PACKAGE-MANAGER",
-          "referenceType": "purl",
-          "referenceLocator": "pkg:github/actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
-        }
-      ]
-    },
-    {
       "SPDXID": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.0--fc324d354710",
       "name": "actions/upload-pages-artifact",
       "versionInfo": "v5.0.0 (fc324d354710)",
@@ -129,6 +112,23 @@
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
           "referenceLocator": "pkg:github/avd-ops/avd-ops@092eab38c9e42717e128bb6f720d32d607284e7b"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-Package-avd-ops-avd-ops-main--636583d80597",
+      "name": "avd-ops/avd-ops",
+      "versionInfo": "main (636583d80597)",
+      "downloadLocation": "https://github.com/avd-ops/avd-ops",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/avd-ops/avd-ops@636583d805976b950acbd2b28c88bcb159135a58"
         }
       ]
     },
@@ -172,17 +172,17 @@
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
     {
-      "spdxElementId": "SPDXRef-Package-actions-setup-python-v7.1.0--6d4fd22b2046",
-      "relationshipType": "BUILD_DEPENDENCY_OF",
-      "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
-    },
-    {
       "spdxElementId": "SPDXRef-Package-actions-upload-pages-artifact-v5.0.0--fc324d354710",
       "relationshipType": "BUILD_DEPENDENCY_OF",
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
     {
       "spdxElementId": "SPDXRef-Package-avd-ops-avd-ops-main--092eab38c9e4",
+      "relationshipType": "BUILD_DEPENDENCY_OF",
+      "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-avd-ops-avd-ops-main--636583d80597",
       "relationshipType": "BUILD_DEPENDENCY_OF",
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
