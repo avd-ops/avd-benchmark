@@ -23,13 +23,27 @@
       "minProperties": 1,
       "properties": {
         "n": { "type": "integer", "minimum": 1 },
+        "min": { "type": "number" },
         "p10": { "type": "number" },
+        "p25": { "type": "number" },
         "p50": { "type": "number" },
+        "p75": { "type": "number" },
         "p90": { "type": "number" },
         "p95": { "type": "number" },
         "p99": { "type": "number" },
-        "min": { "type": "number" },
-        "max": { "type": "number" }
+        "max": { "type": "number" },
+        "iqr": { "type": "number", "minimum": 0 },
+        "mean": { "type": "number" },
+        "stddev": { "type": "number", "minimum": 0 },
+        "ci95": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["low", "high"],
+          "properties": {
+            "low": { "type": "number" },
+            "high": { "type": "number" }
+          }
+        }
       }
     },
     "sampleBand": {
@@ -91,6 +105,40 @@
             "engine": { "enum": ["in-session-uia"] },
             "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" }
           }
+        }
+      }
+    },
+    "experiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional experimental design, replication count, A/B pairing, and raw-artifact provenance metadata.",
+      "properties": {
+        "maturity": {
+          "enum": ["pilot", "replicated", "field-validated"]
+        },
+        "replications": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "role": {
+          "enum": ["baseline", "treatment", "observational"]
+        },
+        "pairedBaselineId": {
+          "type": "string",
+          "pattern": "^bm-[0-9]{8}-[a-z0-9-]{3,64}$"
+        },
+        "factor": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{2,64}$"
+        },
+        "rawArtifactSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "runRecordRef": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+$"
         }
       }
     },
@@ -195,8 +243,35 @@
             "custom-unoptimized"
           ]
         },
+        "cloud": {
+          "enum": ["commercial", "usgov", "ussec", "usnat"]
+        },
+        "hostPoolManagement": {
+          "enum": ["standard", "automated"]
+        },
+        "securityType": {
+          "enum": ["Standard", "TrustedLaunch", "ConfidentialVM"]
+        },
+        "diskEncryption": {
+          "enum": ["pmk", "cmk", "pmk-and-cmk", "cvm-cmk"]
+        },
+        "stigBaseline": {
+          "enum": ["none", "dod-stig", "cis", "custom"]
+        },
+        "fslogixContainerMode": {
+          "enum": [
+            "ProfileContainer",
+            "ProfileOfficeContainer",
+            "CloudCacheProfileContainer",
+            "CloudCacheProfileOfficeContainer",
+            "none"
+          ]
+        },
+        "privateLinkTopology": {
+          "enum": ["none", "enabled-for-clients-only", "private-only"]
+        },
         "wdotProfile": {
-          "enum": ["avd-ops-reviewed-v1", "wdot-default", "none", "other"]
+          "enum": ["avd-ops-reviewed-v1", "federalavd-optimize", "wdot-default", "none", "other"]
         },
         "defenderCacheMaintained": {
           "type": "boolean"
@@ -218,6 +293,10 @@
             "Standard_LRS",
             "Standard_GZRS",
             "Standard_GRS",
+            "StandardV2_LRS",
+            "StandardV2_ZRS",
+            "PremiumV2_LRS",
+            "PremiumV2_ZRS",
             "ANF_Standard",
             "ANF_Premium",
             "ANF_Ultra",
@@ -225,7 +304,15 @@
           ]
         },
         "profileAuth": {
-          "enum": ["entra-kerberos", "ad-ds", "entra-ds", "none"]
+          "enum": [
+            "entra-kerberos",
+            "entra-kerberos-cloud-only",
+            "entra-kerberos-hybrid",
+            "ad-ds",
+            "entra-ds",
+            "storage-key",
+            "none"
+          ]
         },
         "smbChannelEncryption": {
           "enum": [
