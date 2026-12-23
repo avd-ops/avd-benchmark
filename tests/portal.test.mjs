@@ -1,4 +1,4 @@
-/* Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+/* Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
    tests/portal.test.mjs: verifies the avd-benchmark Explorer & Runner Portal, vendored design system,
    standalone Cloud Shell command blocks (lesson 0015), C25 corpus, and benchmark-core.js pure functions. */
 import { test } from 'node:test';
@@ -25,7 +25,7 @@ test('README and LICENSE keep the avd-ops brand line and research-only warning b
   assert.match(top, /Part of \[avd-ops\]\(https:\/\/avd-ops\.dev\/\), the open toolkit for Azure Virtual Desktop\./);
   for (const re of [
     /Community research project\. Use at your own risk\. No warranty\./,
-    /not affiliated with, endorsed by or supported by my employer, Liquidware or Microsoft/,
+    /not affiliated with, endorsed by or supported by my employer or Microsoft/,
     /"as is", without warranty of any kind/,
     /Contributions and forks are welcome and encouraged\./
   ]) {

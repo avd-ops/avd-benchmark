@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 # Companion Bash wrapper for Invoke-AvdBenchmark.ps1 (docs/run-anywhere.md).
 
 set -euo pipefail

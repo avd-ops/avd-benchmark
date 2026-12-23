@@ -1,4 +1,4 @@
-// Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+// Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 // Hardened ephemeral driver VM aligned with Azure/FederalAVD Zero Trust and four-cloud standards.
 // Credential boundary: callers pass adminPassword via Key Vault getSecret() or secureObject envelopes;
 // secrets are never emitted in outputs, logs, or extension public settings.

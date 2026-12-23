@@ -1,5 +1,5 @@
 #requires -Version 7.2
-# Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 # Gate 7 tests proving canonical C25 benchmark output is 100% byte-for-byte identical
 # across baseline and all C36 fail-open states.
 
