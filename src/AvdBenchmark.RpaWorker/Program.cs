@@ -1,4 +1,4 @@
-// Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+// Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 using System;
 using System.Diagnostics;
 using System.IO;

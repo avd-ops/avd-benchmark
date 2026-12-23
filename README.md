@@ -7,7 +7,7 @@ Active Tier 1 synthetic and control-plane benchmark harness (`Invoke-AvdBenchmar
 > [!WARNING]
 > **Community research project. Use at your own risk. No warranty.**
 >
-> - This is my own personal project, built on my own time **for research and learning**. It is **not affiliated with, endorsed by or supported by my employer, Liquidware or Microsoft**, and it does not represent their views, products or guidance. It is not an official Microsoft product, and it is not a certified or supported tool.
+> - This is my own personal project, built on my own time **for research and learning**. It is **not affiliated with, endorsed by or supported by my employer or Microsoft**, and it does not represent their views, products or guidance. It is not an official Microsoft product, and it is not a certified or supported tool.
 > - **Do not run active synthetic load profiles on production session hosts.** Use an isolated lab host pool or an approved ephemeral sandbox batch (`-SandboxBatchApproval "go batch <id> $<total>"`). Output is not a production-readiness certification, a compliance attestation or a security audit.
 > - It is provided **"as is", without warranty of any kind**, under the [MIT License](LICENSE). You use it at your own risk. You are responsible for where you run it and for what you do with its output.
 > - **Contributions and forks are welcome and encouraged.** See [Contributing](#contributing).

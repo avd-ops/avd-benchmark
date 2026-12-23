@@ -1,5 +1,5 @@
 #requires -Version 7.2
-# Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 
 Set-StrictMode -Version Latest
 

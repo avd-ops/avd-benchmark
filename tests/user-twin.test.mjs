@@ -1,4 +1,4 @@
-/* Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+/* Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
    tests/user-twin.test.mjs: validates Phase 1 Windows User Digital Twin offline JSON schemas and persona templates. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
