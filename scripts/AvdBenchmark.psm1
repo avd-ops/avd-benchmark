@@ -26,10 +26,19 @@ $script:AllowedVmSkus = @{
     'Standard_D8as_v5'  = @{ vcpu = 8;  memoryGiB = 32 }
     'Standard_D4ads_v5' = @{ vcpu = 4;  memoryGiB = 16 }
     'Standard_D8ads_v5' = @{ vcpu = 8;  memoryGiB = 32 }
+    'Standard_D2as_v6'  = @{ vcpu = 2;  memoryGiB = 8 }
+    'Standard_D4as_v6'  = @{ vcpu = 4;  memoryGiB = 16 }
+    'Standard_D8as_v6'  = @{ vcpu = 8;  memoryGiB = 32 }
+    'Standard_D4ads_v6' = @{ vcpu = 4;  memoryGiB = 16 }
+    'Standard_D8ads_v6' = @{ vcpu = 8;  memoryGiB = 32 }
     'Standard_E4s_v5'   = @{ vcpu = 4;  memoryGiB = 32 }
     'Standard_E8s_v5'   = @{ vcpu = 8;  memoryGiB = 64 }
     'Standard_E4as_v5'  = @{ vcpu = 4;  memoryGiB = 32 }
     'Standard_E8as_v5'  = @{ vcpu = 8;  memoryGiB = 64 }
+    'Standard_E4as_v6'  = @{ vcpu = 4;  memoryGiB = 32 }
+    'Standard_E8as_v6'  = @{ vcpu = 8;  memoryGiB = 64 }
+    'Standard_E4ads_v6' = @{ vcpu = 4;  memoryGiB = 32 }
+    'Standard_E8ads_v6' = @{ vcpu = 8;  memoryGiB = 64 }
     'Standard_F8s_v2'         = @{ vcpu = 8;  memoryGiB = 16 }
     'Standard_NV6ads_A10_v5'  = @{ vcpu = 6;  memoryGiB = 55 }
     'Standard_NV8ads_A10_v5'  = @{ vcpu = 8;  memoryGiB = 88 }
