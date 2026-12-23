@@ -1,0 +1,44 @@
+{
+  "schema": "avd-user-twin-timeline/v1",
+  "persona": "light",
+  "buildProfile": "mit-only",
+  "requiresEphemeralTwin": true,
+  "fslogixSoakEnabled": false,
+  "workingHours": {
+    "start": "08:00",
+    "end": "17:00",
+    "ignoredInOneShotMode": true
+  },
+  "cadence": {
+    "minIntervalSec": 45,
+    "maxIntervalSec": 120,
+    "jitterPct": 25
+  },
+  "handlers": [
+    {
+      "handler": "BrowserEdge",
+      "weightPct": 60,
+      "requiresBrowserPreflight": true,
+      "commands": ["browse", "random"],
+      "mockUrls": ["https://mock.internal.example.com/"]
+    },
+    {
+      "handler": "Word",
+      "weightPct": 20,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "Clicks",
+      "weightPct": 15,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "PowerShell",
+      "weightPct": 5,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "schema": "avd-user-twin-timeline/v1",
+  "persona": "heavy",
+  "buildProfile": "mit-only",
+  "requiresEphemeralTwin": true,
+  "fslogixSoakEnabled": false,
+  "workingHours": {
+    "start": "08:00",
+    "end": "17:00",
+    "ignoredInOneShotMode": true
+  },
+  "cadence": {
+    "minIntervalSec": 10,
+    "maxIntervalSec": 30,
+    "jitterPct": 20
+  },
+  "handlers": [
+    {
+      "handler": "BrowserEdge",
+      "weightPct": 35,
+      "requiresBrowserPreflight": true,
+      "commands": ["browse", "random"],
+      "mockUrls": ["https://mock.internal.example.com/"]
+    },
+    {
+      "handler": "Excel",
+      "weightPct": 30,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "Word",
+      "weightPct": 15,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "PowerPoint",
+      "weightPct": 10,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "PowerShell",
+      "weightPct": 5,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    },
+    {
+      "handler": "Print",
+      "weightPct": 5,
+      "requiresBrowserPreflight": false,
+      "commands": ["random"]
+    }
+  ]
+}

@@ -1,11 +1,22 @@
 #requires -Version 7.2
 # Personal project, not for production, as is; not affiliated with the author's employer, Liquidware or Microsoft. MIT.
+
 <#
 .SYNOPSIS
     Builds an air-gapped offline avd-benchmark artifact bundle for Azure/FederalAVD lab staging.
 .DESCRIPTION
-    Copies guest installer, RPA helper, cloud profiles, scenarios, and any operator-supplied pre-staged
-    binaries into OutputPath and writes a verified manifest.sha256.json compatible with Test-AvdV2ManifestProvenance.
+    Copies guest installer, RPA helper, cloud profiles, scenarios, optional User Digital Twin templates,
+    and any operator-supplied pre-staged binaries into OutputPath and writes a verified manifest.sha256.json
+    compatible with Test-AvdV2ManifestProvenance.
+    Refuses proprietary Outlook Redemption and freeware AutoItX binaries by default so public bundles remain MIT-only.
+.PARAMETER OutputPath
+    Destination directory where the offline bundle and manifest.sha256.json are written.
+.PARAMETER AdditionalBinaryPaths
+    Optional array of pre-staged binary file paths to include under bin/ in the bundle.
+.PARAMETER IncludeUserTwinTemplates
+    Includes templates/user-twin/*.json and contracts/user-twin-*.schema.json in the generated offline bundle.
+.PARAMETER AllowExternalByoRedemption
+    Allows operator-supplied Redemption.dll or Redemption64.dll in AdditionalBinaryPaths for licensed external labs only.
 #>
 [CmdletBinding()]
 param(
@@ -13,7 +24,13 @@ param(
     [string]$OutputPath,
 
     [Parameter()]
-    [string[]]$AdditionalBinaryPaths = @()
+    [string[]]$AdditionalBinaryPaths = @(),
+
+    [Parameter()]
+    [switch]$IncludeUserTwinTemplates,
+
+    [Parameter()]
+    [switch]$AllowExternalByoRedemption
 )
 
 Set-StrictMode -Version Latest
@@ -39,11 +56,32 @@ if (Test-Path -LiteralPath $scenariosDir -PathType Container) {
     }
 }
 
+if ($IncludeUserTwinTemplates) {
+    $twinTemplatesDir = Join-Path $repoRoot 'templates' 'user-twin'
+    if (Test-Path -LiteralPath $twinTemplatesDir -PathType Container) {
+        foreach ($tf in (Get-ChildItem -LiteralPath $twinTemplatesDir -Filter '*.json' -File)) {
+            $copyMap += @{ Src = $tf.FullName; Rel = "templates/user-twin/$($tf.Name)" }
+        }
+    }
+    foreach ($schemaName in @('user-twin-config.schema.json', 'user-twin-timeline.schema.json')) {
+        $schemaPath = Join-Path $repoRoot 'contracts' $schemaName
+        if (Test-Path -LiteralPath $schemaPath -PathType Leaf) {
+            $copyMap += @{ Src = $schemaPath; Rel = "contracts/$schemaName" }
+        }
+    }
+}
+
 foreach ($bin in $AdditionalBinaryPaths) {
     if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
         throw "Pre-staged binary not found: $bin"
     }
     $leaf = Split-Path -Leaf $bin
+    if ($leaf -match '^AutoItX.*\.(dll|exe)$') {
+        throw "Non-OSS binary disallowed in offline bundle: $leaf"
+    }
+    if (($leaf -match '^Redemption(64)?\.dll$') -and (-not $AllowExternalByoRedemption)) {
+        throw "Proprietary binary disallowed in MIT-only offline bundle: $leaf (use -AllowExternalByoRedemption only for licensed external labs)"
+    }
     $copyMap += @{ Src = $bin; Rel = "bin/$leaf" }
 }
 

@@ -1,0 +1,25 @@
+{
+  "Sockets": {
+    "IsEnabled": false
+  },
+  "Id": {
+    "IsEnabled": false
+  },
+  "ClientUpdates": {
+    "IsEnabled": false
+  },
+  "ClientResults": {
+    "IsEnabled": false
+  },
+  "Survey": {
+    "IsEnabled": false
+  },
+  "HealthIsEnabled": false,
+  "HandlersIsEnabled": true,
+  "Listener": {
+    "Port": -1
+  },
+  "Timeline": {
+    "Location": "config/timeline.json"
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-user-twin-config/v1.json",
+  "title": "avd-user-twin-config/v1: standalone offline GHOSTS client configuration",
+  "description": "Enforces 100% standalone offline operation for Ghosts.Client.Universal with all C2, update, survey, and health hooks disabled, Listener.Port set to -1, and a relative traversal-free local timeline path.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "Sockets",
+    "Id",
+    "ClientUpdates",
+    "ClientResults",
+    "Survey",
+    "HealthIsEnabled",
+    "HandlersIsEnabled",
+    "Listener",
+    "Timeline"
+  ],
+  "properties": {
+    "Sockets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["IsEnabled"],
+      "properties": {
+        "IsEnabled": { "const": false }
+      }
+    },
+    "Id": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["IsEnabled"],
+      "properties": {
+        "IsEnabled": { "const": false }
+      }
+    },
+    "ClientUpdates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["IsEnabled"],
+      "properties": {
+        "IsEnabled": { "const": false }
+      }
+    },
+    "ClientResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["IsEnabled"],
+      "properties": {
+        "IsEnabled": { "const": false }
+      }
+    },
+    "Survey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["IsEnabled"],
+      "properties": {
+        "IsEnabled": { "const": false }
+      }
+    },
+    "HealthIsEnabled": { "const": false },
+    "HandlersIsEnabled": { "const": true },
+    "Listener": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Port"],
+      "properties": {
+        "Port": { "const": -1 }
+      }
+    },
+    "Timeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Location"],
+      "properties": {
+        "Location": {
+          "type": "string",
+          "pattern": "^(?!(?:\\\\|/|[A-Za-z]:))(?!.*(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$))[A-Za-z0-9._/-]{1,128}$"
+        }
+      }
+    }
+  }
+}

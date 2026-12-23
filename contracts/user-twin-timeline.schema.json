@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-user-twin-timeline/v1.json",
+  "title": "avd-user-twin-timeline/v1: MIT-only offline user digital twin persona timeline",
+  "description": "Declarative persona workload timeline for trimmed MIT-only Ghosts.Client.Universal runs. Excludes Outlook/Redemption and AutoItX handlers, gates browser handlers on pre-flight, and restricts mock URLs to VNet-local internal.example.com endpoints.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "persona",
+    "buildProfile",
+    "requiresEphemeralTwin",
+    "fslogixSoakEnabled",
+    "workingHours",
+    "cadence",
+    "handlers"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": "avd-user-twin-timeline/v1" },
+    "persona": { "enum": ["light", "medium", "heavy", "power"] },
+    "buildProfile": { "const": "mit-only" },
+    "requiresEphemeralTwin": { "const": true },
+    "fslogixSoakEnabled": { "type": "boolean" },
+    "workingHours": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end", "ignoredInOneShotMode"],
+      "properties": {
+        "start": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "end": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "ignoredInOneShotMode": { "const": true }
+      }
+    },
+    "cadence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minIntervalSec", "maxIntervalSec", "jitterPct"],
+      "properties": {
+        "minIntervalSec": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "maxIntervalSec": { "type": "integer", "minimum": 1, "maximum": 900 },
+        "jitterPct": { "type": "integer", "minimum": 0, "maximum": 50 }
+      }
+    },
+    "handlers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["handler", "weightPct", "requiresBrowserPreflight", "commands"],
+        "properties": {
+          "handler": {
+            "enum": ["Word", "Excel", "PowerPoint", "BrowserEdge", "PowerShell", "Clicks", "Print"]
+          },
+          "weightPct": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "requiresBrowserPreflight": { "type": "boolean" },
+          "commands": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$" }
+          },
+          "mockUrls": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "pattern": "^https://[a-z0-9-]+\\.internal\\.example\\.com(?:/[A-Za-z0-9._/-]*)?$"
+            }
+          }
+        }
+      }
+    }
+  }
+}
