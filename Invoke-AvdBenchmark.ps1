@@ -76,6 +76,11 @@
     Lookback window in hours for live Log Analytics queries (1..168). Defaults to 2.
 .PARAMETER OutputPath
     Directory for the JSON result file.
+.PARAMETER EstateIndexRoot
+    Optional path to a redacted C36 Estate RAG index directory. When supplied, writes a separate
+    <result-id>.narrative.json sidecar (trust: data-not-instructions) beside <result-id>.json.
+    Fails open across absent, stale, corrupt, incompatible-v2, timed-out, and degraded states.
+    Canonical C25 outputs never depend on this parameter.
 .PARAMETER PassThru
     Return the benchmark result object to the pipeline.
 #>
@@ -187,6 +192,9 @@ param(
     [string]$OutputPath,
 
     [Parameter()]
+    [string]$EstateIndexRoot,
+
+    [Parameter()]
     [switch]$PassThru
 )
 
@@ -257,6 +265,14 @@ if ($PSCmdlet.ShouldProcess($OutputPath, "Write C25 benchmark result $($result.i
         $v2Bundle = New-AvdV2OfflineRunBundle -Cloud $Cloud -VmSku $result.environment.vmSku -Vcpu $result.environment.vcpu -MemoryGiB $result.environment.memoryGiB -OsDiskType $result.environment.osDiskType -Mode $(if ($Mode -eq 'ExistingHostPool') { 'ExternalAttach' } else { $Mode }) -FederalAvdHandoff $handoffObj
         $v2File = Join-Path $OutputPath "$($v2Bundle.runId).v2.json"
         Set-Content -LiteralPath $v2File -Value ($v2Bundle | ConvertTo-Json -Depth 12) -Encoding utf8NoBOM
+    }
+    if (-not [string]::IsNullOrWhiteSpace($EstateIndexRoot)) {
+        $ragModulePath = Join-Path $PSScriptRoot 'scripts' 'AvdEstateRag.psm1'
+        if (Test-Path -LiteralPath $ragModulePath) {
+            Import-Module $ragModulePath -Force
+            $ragNarrative = Get-AvdBenchmarkRagNarrative -IndexRoot $EstateIndexRoot -Operation 'check_index'
+            $null = Write-AvdBenchmarkNarrativeSidecar -OutputPath $OutputPath -ResultId $result.id -Narrative $ragNarrative
+        }
     }
     $statePayload = [ordered]@{
         v       = 1
