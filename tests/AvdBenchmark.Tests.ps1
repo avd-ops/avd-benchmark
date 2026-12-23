@@ -321,3 +321,17 @@ Describe 'AvdBenchmark.psm1 - FederalAVD Environments, ANF Enums & Active C32 GP
         (Test-AvdBenchmarkResult -InputObject ($json.Replace('"nat-gateway"', '"acct.file.core.usgovcloudapi.net"'))).IsValid | Should -BeFalse
     }
 }
+
+Describe 'AvdBenchmark.psm1 - v6 D/E-Series VM SKU Support' {
+    It 'Emits schema-valid C25 results for <VmSku> (<Vcpu> vCPU, <MemoryGiB> GiB)' -ForEach @(
+        @{ VmSku = 'Standard_D2as_v6'; Vcpu = 2; MemoryGiB = 8 }
+        @{ VmSku = 'Standard_D4as_v6'; Vcpu = 4; MemoryGiB = 16 }
+    ) {
+        $res = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku $VmSku -Mode 'OfflineFixture'
+        $res['environment']['vmSku'] | Should -Be $VmSku
+        $res['environment']['vcpu'] | Should -Be $Vcpu
+        $res['environment']['memoryGiB'] | Should -Be $MemoryGiB
+        $check = Test-AvdBenchmarkResult -InputObject $res
+        $check.IsValid | Should -BeTrue -Because ($check.Errors -join '; ')
+    }
+}
