@@ -1,7 +1,7 @@
 {
-  "$comment": "Empirical C25 (avd-benchmark-result/v1) benchmark corpus records from sandbox and lab runs pinned to avd-assess cfcc3026b968c3c15a4150b8c7160891a138d3f0 and avd-benchmark 52c93d5c516c36536796fc9388b694c5fcad71ed.",
+  "$comment": "Empirical C25 (avd-benchmark-result/v2) benchmark corpus records from sandbox and lab runs pinned to avd-assess 8102cb1ebf359127fdbc94644c780f85049fb5f9 and avd-benchmark 52c93d5c516c36536796fc9388b694c5fcad71ed.",
   "schema": "avd-benchmark-corpus/v1",
-  "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
+  "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
   "generatedAt": "2026-11-10",
   "profiles": [
     {
@@ -61,7 +61,7 @@
   ],
   "records": [
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-multisession-density-e4sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -70,8 +70,9 @@
         "id": "multisession-density",
         "version": "1.0.0",
         "workloadClass": "medium",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_E4s_v5",
@@ -98,11 +99,61 @@
       "metrics": {
         "sessionsPerVcpuTested": 4.0,
         "maxPassingSessionsPerVcpu": 4.0,
-        "cpuPct": { "min": 34.0, "p10": 42.5, "p50": 58.2, "p90": 74.1, "p95": 78.6, "p99": 83.4, "max": 86.0 },
-        "pqlPerCore": { "min": 0.0, "p10": 0.1, "p50": 0.4, "p90": 1.1, "p95": 1.4, "p99": 1.8, "max": 2.0 },
-        "availableMemoryMiB": { "min": 7680, "p10": 8420, "p50": 11240, "p90": 14600, "p95": 15480, "p99": 16200, "max": 16890 },
-        "memoryPerSessionMiB": { "min": 940, "p10": 1020, "p50": 1180, "p90": 1420, "p95": 1510, "p99": 1640, "max": 1720 },
-        "inputDelayMs": { "min": 12, "p10": 16, "p50": 24, "p90": 52, "p95": 68, "p99": 94, "max": 112 }
+        "cpuPct": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 34.0,
+          "p10": 42.5,
+          "p50": 58.2,
+          "p90": 74.1,
+          "p95": 78.6,
+          "p99": 83.4,
+          "max": 86.0
+        },
+        "pqlPerCore": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 0.0,
+          "p10": 0.1,
+          "p50": 0.4,
+          "p90": 1.1,
+          "p95": 1.4,
+          "p99": 1.8,
+          "max": 2.0
+        },
+        "availableMemoryMiB": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 7680,
+          "p10": 8420,
+          "p50": 11240,
+          "p90": 14600,
+          "p95": 15480,
+          "p99": 16200,
+          "max": 16890
+        },
+        "memoryPerSessionMiB": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 940,
+          "p10": 1020,
+          "p50": 1180,
+          "p90": 1420,
+          "p95": 1510,
+          "p99": 1640,
+          "max": 1720
+        },
+        "inputDelayMs": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 12,
+          "p10": 16,
+          "p50": 24,
+          "p90": 52,
+          "p95": 68,
+          "p99": 94,
+          "max": 112
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -126,10 +177,22 @@
             "verdict": "extends"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-multisession-density-e4sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-multisession-density-e4sv5",
+        "rawArtifactSha256": "78aeb320fb8f7a19eb98f94f2cd4bfd0e6420091f76cc2714d2336f055388b43",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-multisession-density-d8sv5",
       "date": "2026-11-10",
       "source": "lab",
@@ -138,8 +201,9 @@
         "id": "multisession-density",
         "version": "1.0.0",
         "workloadClass": "medium",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_D8s_v5",
@@ -166,11 +230,61 @@
       "metrics": {
         "sessionsPerVcpuTested": 4.0,
         "maxPassingSessionsPerVcpu": 3.0,
-        "cpuPct": { "min": 41.0, "p10": 49.2, "p50": 64.8, "p90": 79.4, "p95": 83.2, "p99": 88.6, "max": 91.4 },
-        "pqlPerCore": { "min": 0.1, "p10": 0.3, "p50": 0.7, "p90": 1.6, "p95": 1.9, "p99": 2.4, "max": 2.8 },
-        "availableMemoryMiB": { "min": 1480, "p10": 1920, "p50": 3120, "p90": 5420, "p95": 6180, "p99": 6840, "max": 7240 },
-        "memoryPerSessionMiB": { "min": 1080, "p10": 1190, "p50": 1390, "p90": 1680, "p95": 1760, "p99": 1890, "max": 1960 },
-        "inputDelayMs": { "min": 18, "p10": 24, "p50": 38, "p90": 88, "p95": 114, "p99": 162, "max": 188 }
+        "cpuPct": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 41.0,
+          "p10": 49.2,
+          "p50": 64.8,
+          "p90": 79.4,
+          "p95": 83.2,
+          "p99": 88.6,
+          "max": 91.4
+        },
+        "pqlPerCore": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 0.1,
+          "p10": 0.3,
+          "p50": 0.7,
+          "p90": 1.6,
+          "p95": 1.9,
+          "p99": 2.4,
+          "max": 2.8
+        },
+        "availableMemoryMiB": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 1480,
+          "p10": 1920,
+          "p50": 3120,
+          "p90": 5420,
+          "p95": 6180,
+          "p99": 6840,
+          "max": 7240
+        },
+        "memoryPerSessionMiB": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 1080,
+          "p10": 1190,
+          "p50": 1390,
+          "p90": 1680,
+          "p95": 1760,
+          "p99": 1890,
+          "max": 1960
+        },
+        "inputDelayMs": {
+          "n": 240,
+          "quantileMethod": "exact-hf7",
+          "min": 18,
+          "p10": 24,
+          "p50": 38,
+          "p90": 88,
+          "p95": 114,
+          "p99": 162,
+          "max": 188
+        }
       },
       "verdict": {
         "experienceGate": "warn",
@@ -190,10 +304,22 @@
             "verdict": "extends"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-multisession-density-d8sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-multisession-density-d8sv5",
+        "rawArtifactSha256": "3bed06d9639b0cbfda64e2e69e9d236e9b90fc5701c5685a7d92989614b76917",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-storage-fslogix-io-e4sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -201,8 +327,9 @@
       "profile": {
         "id": "storage-fslogix-io",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_E4s_v5",
@@ -227,11 +354,61 @@
         "windowHours": 2
       },
       "metrics": {
-        "readIops": { "min": 1890, "p10": 2120, "p50": 2480, "p90": 2980, "p95": 3180, "p99": 3410, "max": 3560 },
-        "writeIops": { "min": 840, "p10": 980, "p50": 1240, "p90": 1520, "p95": 1640, "p99": 1790, "max": 1880 },
-        "readLatencyMs": { "min": 1.1, "p10": 1.4, "p50": 2.1, "p90": 3.2, "p95": 3.8, "p99": 5.4, "max": 6.8 },
-        "writeLatencyMs": { "min": 1.5, "p10": 1.9, "p50": 2.8, "p90": 4.5, "p95": 5.4, "p99": 7.6, "max": 9.2 },
-        "vhdxAttachMs": { "min": 940, "p10": 1080, "p50": 1380, "p90": 1920, "p95": 2180, "p99": 2640, "max": 2890 }
+        "readIops": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 1890,
+          "p10": 2120,
+          "p50": 2480,
+          "p90": 2980,
+          "p95": 3180,
+          "p99": 3410,
+          "max": 3560
+        },
+        "writeIops": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 840,
+          "p10": 980,
+          "p50": 1240,
+          "p90": 1520,
+          "p95": 1640,
+          "p99": 1790,
+          "max": 1880
+        },
+        "readLatencyMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 1.1,
+          "p10": 1.4,
+          "p50": 2.1,
+          "p90": 3.2,
+          "p95": 3.8,
+          "p99": 5.4,
+          "max": 6.8
+        },
+        "writeLatencyMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 1.5,
+          "p10": 1.9,
+          "p50": 2.8,
+          "p90": 4.5,
+          "p95": 5.4,
+          "p99": 7.6,
+          "max": 9.2
+        },
+        "vhdxAttachMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 940,
+          "p10": 1080,
+          "p50": 1380,
+          "p90": 1920,
+          "p95": 2180,
+          "p99": 2640,
+          "max": 2890
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -256,10 +433,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-storage-fslogix-io-e4sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-storage-fslogix-io-e4sv5",
+        "rawArtifactSha256": "f9c5465edf4231318ad3cb7071a4b5196434243a656879bd1a786578d7969622",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-storage-fslogix-io-d8sv5",
       "date": "2026-11-10",
       "source": "lab",
@@ -267,8 +456,9 @@
       "profile": {
         "id": "storage-fslogix-io",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_D8s_v5",
@@ -293,11 +483,61 @@
         "windowHours": 2
       },
       "metrics": {
-        "readIops": { "min": 2410, "p10": 2680, "p50": 3120, "p90": 3740, "p95": 3980, "p99": 4290, "max": 4480 },
-        "writeIops": { "min": 1120, "p10": 1290, "p50": 1580, "p90": 1910, "p95": 2060, "p99": 2280, "max": 2410 },
-        "readLatencyMs": { "min": 0.8, "p10": 1.1, "p50": 1.6, "p90": 2.4, "p95": 2.9, "p99": 4.1, "max": 5.2 },
-        "writeLatencyMs": { "min": 1.1, "p10": 1.4, "p50": 2.1, "p90": 3.4, "p95": 4.1, "p99": 5.9, "max": 7.1 },
-        "vhdxAttachMs": { "min": 820, "p10": 940, "p50": 1190, "p90": 1680, "p95": 1890, "p99": 2310, "max": 2540 }
+        "readIops": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 2410,
+          "p10": 2680,
+          "p50": 3120,
+          "p90": 3740,
+          "p95": 3980,
+          "p99": 4290,
+          "max": 4480
+        },
+        "writeIops": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 1120,
+          "p10": 1290,
+          "p50": 1580,
+          "p90": 1910,
+          "p95": 2060,
+          "p99": 2280,
+          "max": 2410
+        },
+        "readLatencyMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 0.8,
+          "p10": 1.1,
+          "p50": 1.6,
+          "p90": 2.4,
+          "p95": 2.9,
+          "p99": 4.1,
+          "max": 5.2
+        },
+        "writeLatencyMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 1.1,
+          "p10": 1.4,
+          "p50": 2.1,
+          "p90": 3.4,
+          "p95": 4.1,
+          "p99": 5.9,
+          "max": 7.1
+        },
+        "vhdxAttachMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 820,
+          "p10": 940,
+          "p50": 1190,
+          "p90": 1680,
+          "p95": 1890,
+          "p99": 2310,
+          "max": 2540
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -317,10 +557,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-storage-fslogix-io-d8sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-storage-fslogix-io-d8sv5",
+        "rawArtifactSha256": "e6a6c11ef121a022bb14826fe2b25a3e78857746e8360335bb8cd4cb23d17a1e",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-host-logon-storm-e4sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -328,8 +580,9 @@
       "profile": {
         "id": "host-logon-storm",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_E4s_v5",
@@ -354,11 +607,61 @@
         "windowHours": 1
       },
       "metrics": {
-        "timeToConnectMs": { "min": 11200, "p10": 12400, "p50": 14800, "p90": 19600, "p95": 22400, "p99": 26800, "max": 28400 },
-        "profileLoadMs": { "min": 3100, "p10": 3500, "p50": 4200, "p90": 6100, "p95": 6900, "p99": 8400, "max": 9100 },
-        "vhdxAttachMs": { "min": 980, "p10": 1120, "p50": 1420, "p90": 1980, "p95": 2240, "p99": 2720, "max": 2950 },
-        "cpuPct": { "min": 38.0, "p10": 46.5, "p50": 64.2, "p90": 76.8, "p95": 79.4, "p99": 82.8, "max": 84.5 },
-        "availableMemoryMiB": { "min": 9420, "p10": 10180, "p50": 12640, "p90": 16820, "p95": 18240, "p99": 19600, "max": 20480 }
+        "timeToConnectMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 11200,
+          "p10": 12400,
+          "p50": 14800,
+          "p90": 19600,
+          "p95": 22400,
+          "p99": 26800,
+          "max": 28400
+        },
+        "profileLoadMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 3100,
+          "p10": 3500,
+          "p50": 4200,
+          "p90": 6100,
+          "p95": 6900,
+          "p99": 8400,
+          "max": 9100
+        },
+        "vhdxAttachMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 980,
+          "p10": 1120,
+          "p50": 1420,
+          "p90": 1980,
+          "p95": 2240,
+          "p99": 2720,
+          "max": 2950
+        },
+        "cpuPct": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 38.0,
+          "p10": 46.5,
+          "p50": 64.2,
+          "p90": 76.8,
+          "p95": 79.4,
+          "p99": 82.8,
+          "max": 84.5
+        },
+        "availableMemoryMiB": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 9420,
+          "p10": 10180,
+          "p50": 12640,
+          "p90": 16820,
+          "p95": 18240,
+          "p99": 19600,
+          "max": 20480
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -382,10 +685,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-host-logon-storm-e4sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-host-logon-storm-e4sv5",
+        "rawArtifactSha256": "c766a00db1b0f3e769150f2ae176c3e959ecd16be95b01155973499c2b301a2f",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-host-logon-storm-d8sv5",
       "date": "2026-11-10",
       "source": "lab",
@@ -393,8 +708,9 @@
       "profile": {
         "id": "host-logon-storm",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_D8s_v5",
@@ -419,11 +735,61 @@
         "windowHours": 1
       },
       "metrics": {
-        "timeToConnectMs": { "min": 13600, "p10": 15200, "p50": 19400, "p90": 27200, "p95": 31800, "p99": 38900, "max": 41600 },
-        "profileLoadMs": { "min": 4600, "p10": 5300, "p50": 6800, "p90": 9800, "p95": 11400, "p99": 14200, "max": 15600 },
-        "vhdxAttachMs": { "min": 1420, "p10": 1680, "p50": 2340, "p90": 3480, "p95": 4120, "p99": 5180, "max": 5640 },
-        "cpuPct": { "min": 52.0, "p10": 64.0, "p50": 78.5, "p90": 89.2, "p95": 91.6, "p99": 93.8, "max": 94.2 },
-        "availableMemoryMiB": { "min": 5120, "p10": 5840, "p50": 7920, "p90": 11400, "p95": 12800, "p99": 14200, "max": 15360 }
+        "timeToConnectMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 13600,
+          "p10": 15200,
+          "p50": 19400,
+          "p90": 27200,
+          "p95": 31800,
+          "p99": 38900,
+          "max": 41600
+        },
+        "profileLoadMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 4600,
+          "p10": 5300,
+          "p50": 6800,
+          "p90": 9800,
+          "p95": 11400,
+          "p99": 14200,
+          "max": 15600
+        },
+        "vhdxAttachMs": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 1420,
+          "p10": 1680,
+          "p50": 2340,
+          "p90": 3480,
+          "p95": 4120,
+          "p99": 5180,
+          "max": 5640
+        },
+        "cpuPct": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 52.0,
+          "p10": 64.0,
+          "p50": 78.5,
+          "p90": 89.2,
+          "p95": 91.6,
+          "p99": 93.8,
+          "max": 94.2
+        },
+        "availableMemoryMiB": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 5120,
+          "p10": 5840,
+          "p50": 7920,
+          "p90": 11400,
+          "p95": 12800,
+          "p99": 14200,
+          "max": 15360
+        }
       },
       "verdict": {
         "experienceGate": "warn",
@@ -443,10 +809,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-host-logon-storm-d8sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-host-logon-storm-d8sv5",
+        "rawArtifactSha256": "245a97cde70ba5a08d2a88e8bf7483ec87d36fc7ccd49573a9b154c07ee8fb33",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-control-plane-autoscale-e4sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -454,8 +832,9 @@
       "profile": {
         "id": "control-plane-autoscale",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_E4s_v5",
@@ -480,9 +859,39 @@
         "windowHours": 4
       },
       "metrics": {
-        "coldBootToAvailableSec": { "min": 162, "p10": 170, "p50": 184, "p90": 212, "p95": 228, "p99": 246, "max": 254 },
-        "startOnConnectWaitSec": { "min": 78, "p10": 84, "p50": 96, "p90": 118, "p95": 128, "p99": 142, "max": 149 },
-        "drainToDeallocateSec": { "min": 118, "p10": 126, "p50": 142, "p90": 172, "p95": 185, "p99": 198, "max": 204 }
+        "coldBootToAvailableSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 162,
+          "p10": 170,
+          "p50": 184,
+          "p90": 212,
+          "p95": 228,
+          "p99": 246,
+          "max": 254
+        },
+        "startOnConnectWaitSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 78,
+          "p10": 84,
+          "p50": 96,
+          "p90": 118,
+          "p95": 128,
+          "p99": 142,
+          "max": 149
+        },
+        "drainToDeallocateSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 118,
+          "p10": 126,
+          "p50": 142,
+          "p90": 172,
+          "p95": 185,
+          "p99": 198,
+          "max": 204
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -503,10 +912,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-control-plane-autoscale-e4sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-control-plane-autoscale-e4sv5",
+        "rawArtifactSha256": "bfd90cc854014485a1ef80a5c2876f09717e384411a3302690dabeebbdb49026",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-control-plane-autoscale-d8sv5",
       "date": "2026-11-10",
       "source": "lab",
@@ -514,8 +935,9 @@
       "profile": {
         "id": "control-plane-autoscale",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_D8s_v5",
@@ -540,9 +962,39 @@
         "windowHours": 4
       },
       "metrics": {
-        "coldBootToAvailableSec": { "min": 134, "p10": 140, "p50": 152, "p90": 176, "p95": 188, "p99": 204, "max": 212 },
-        "startOnConnectWaitSec": { "min": 64, "p10": 70, "p50": 82, "p90": 100, "p95": 108, "p99": 120, "max": 126 },
-        "drainToDeallocateSec": { "min": 108, "p10": 116, "p50": 134, "p90": 158, "p95": 168, "p99": 182, "max": 190 }
+        "coldBootToAvailableSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 134,
+          "p10": 140,
+          "p50": 152,
+          "p90": 176,
+          "p95": 188,
+          "p99": 204,
+          "max": 212
+        },
+        "startOnConnectWaitSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 64,
+          "p10": 70,
+          "p50": 82,
+          "p90": 100,
+          "p95": 108,
+          "p99": 120,
+          "max": 126
+        },
+        "drainToDeallocateSec": {
+          "n": 60,
+          "quantileMethod": "exact-hf7",
+          "min": 108,
+          "p10": 116,
+          "p50": 134,
+          "p90": 158,
+          "p95": 168,
+          "p99": 182,
+          "max": 190
+        }
       },
       "verdict": {
         "experienceGate": "pass",
@@ -558,10 +1010,22 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-control-plane-autoscale-d8sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-control-plane-autoscale-d8sv5",
+        "rawArtifactSha256": "f7b76507dcd51eb7a770ff3fb2f3adf1dba531360bd5d8a9811a2bf1112db48c",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-bcdr-profile-recovery-e4sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -569,8 +1033,9 @@
       "profile": {
         "id": "bcdr-profile-recovery",
         "version": "1.0.0",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_E4s_v5",
@@ -613,10 +1078,22 @@
             "verdict": "extends"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-bcdr-profile-recovery-e4sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-bcdr-profile-recovery-e4sv5",
+        "rawArtifactSha256": "9163f0e25b76180d38fe1f62f4170203412ea4941e2f99f1cb916fdb79373b55",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     },
     {
-      "schema": "avd-benchmark-result/v1",
+      "schema": "avd-benchmark-result/v2",
       "id": "bm-20261110-insights-observational-d8sv5",
       "date": "2026-11-10",
       "source": "sandbox",
@@ -625,8 +1102,9 @@
         "id": "insights-observational",
         "version": "1.0.0",
         "workloadClass": "medium",
-        "assessCommit": "cfcc3026b968c3c15a4150b8c7160891a138d3f0",
-        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed"
+        "assessCommit": "8102cb1ebf359127fdbc94644c780f85049fb5f9",
+        "benchmarkCommit": "52c93d5c516c36536796fc9388b694c5fcad71ed",
+        "predicatesSha256": "93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475"
       },
       "environment": {
         "vmSku": "Standard_D8s_v5",
@@ -651,12 +1129,72 @@
         "windowHours": 168
       },
       "metrics": {
-        "rttMs": { "min": 18, "p10": 22, "p50": 31, "p90": 48, "p95": 56, "p99": 74, "max": 89 },
-        "inputDelayMs": { "min": 14, "p10": 18, "p50": 26, "p90": 54, "p95": 68, "p99": 96, "max": 118 },
-        "timeToConnectMs": { "min": 10800, "p10": 12100, "p50": 15200, "p90": 20400, "p95": 23100, "p99": 27900, "max": 30400 },
-        "profileLoadMs": { "min": 2900, "p10": 3300, "p50": 4100, "p90": 5900, "p95": 6700, "p99": 8100, "max": 8800 },
-        "cpuPct": { "min": 18.4, "p10": 26.2, "p50": 48.6, "p90": 68.4, "p95": 74.2, "p99": 81.0, "max": 84.6 },
-        "availableMemoryMiB": { "min": 6840, "p10": 7920, "p50": 11480, "p90": 16200, "p95": 18400, "p99": 21200, "max": 22800 },
+        "rttMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 18,
+          "p10": 22,
+          "p50": 31,
+          "p90": 48,
+          "p95": 56,
+          "p99": 74,
+          "max": 89
+        },
+        "inputDelayMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 14,
+          "p10": 18,
+          "p50": 26,
+          "p90": 54,
+          "p95": 68,
+          "p99": 96,
+          "max": 118
+        },
+        "timeToConnectMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 10800,
+          "p10": 12100,
+          "p50": 15200,
+          "p90": 20400,
+          "p95": 23100,
+          "p99": 27900,
+          "max": 30400
+        },
+        "profileLoadMs": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 2900,
+          "p10": 3300,
+          "p50": 4100,
+          "p90": 5900,
+          "p95": 6700,
+          "p99": 8100,
+          "max": 8800
+        },
+        "cpuPct": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 18.4,
+          "p10": 26.2,
+          "p50": 48.6,
+          "p90": 68.4,
+          "p95": 74.2,
+          "p99": 81.0,
+          "max": 84.6
+        },
+        "availableMemoryMiB": {
+          "n": 20,
+          "quantileMethod": "exact-hf7",
+          "min": 6840,
+          "p10": 7920,
+          "p50": 11480,
+          "p90": 16200,
+          "p95": 18400,
+          "p99": 21200,
+          "max": 22800
+        },
         "connectionFailureRatePct": 0.6,
         "shortpathUdpSharePct": 0.0,
         "turnRelaySharePct": 94.2
@@ -683,6 +1221,18 @@
             "verdict": "agrees"
           }
         ]
+      },
+      "experiment": {
+        "maturity": "pilot",
+        "batchId": "seed-20261110-insights-observational-d8sv5",
+        "runRecordRef": "avd-benchmark@52c93d5c516c36536796fc9388b694c5fcad71ed#bm-20261110-insights-observational-d8sv5",
+        "rawArtifactSha256": "a7c88d75e55ad923b735677fd77d0370128218feb3468d63c9637061e71d61ff",
+        "lifecycleAttestation": {
+          "tornDownClean": false,
+          "residualMetersZero": false,
+          "goBatchApproved": false,
+          "tPlus3Reconciled": false
+        }
       }
     }
   ]

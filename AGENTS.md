@@ -91,7 +91,7 @@ node --test "tests/*.test.mjs"
 - Any mode that provisions, starts or scales cloud resources requires an explicit
   `-SandboxBatchApproval "go batch <id> $<total>"`. Without it, `Invoke-AvdBenchmark.ps1` runs only
   in offline/fixture or existing-host-pool inspection mode.
-- Every emitted `C25` (`avd-benchmark-result/v1`) file is validated and scanned for leaks before
+- Every emitted `C25` (`avd-benchmark-result/v2`) file is validated and scanned for leaks before
   writing: closed enums, public VM SKUs, banded sample counts (`1-2`, `3-9`, `10-25`, `26-100`,
   `100+`), and aggregate percentiles (`p50`, `p90`, `p95`, `p99`) only.
 - The foundation contracts and benchmark profiles come from avd-assess at the pinned commit

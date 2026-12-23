@@ -150,7 +150,7 @@ test('benchmark-core.js enforces SandboxBatch approval gate and validates all se
   for (const rec of corpus.records) {
     const check = core.validateC25(rec);
     assert.equal(check.valid, true, `${rec.id} failed validation: ${check.errors.join('; ')}`);
-    assert.match(core.buildCitation(rec), /^avd-assess@cfcc302:evidence\/[a-z0-9-]+\/bm-\d{8}-[a-z0-9-]+\.json$/);
+    assert.match(core.buildCitation(rec), /^avd-assess@8102cb1:evidence\/[a-z0-9-]+\/bm-\d{8}-[a-z0-9-]+\.json$/);
   }
 
   const densityRecords = core.filterCorpus(corpus.records, { profileId: 'multisession-density' });

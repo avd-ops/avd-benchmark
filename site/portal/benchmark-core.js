@@ -51,7 +51,7 @@
     'custom-optimized',
     'custom-unoptimized'
   ];
-  const ALLOWED_WDOT = ['avd-ops-reviewed-v1', 'wdot-default', 'none', 'other'];
+  const ALLOWED_WDOT = ['avd-ops-reviewed-v1', 'federalavd-optimize', 'wdot-default', 'none', 'other'];
   const ALLOWED_EXCLUSIONS = ['full', 'partial', 'none'];
   const ALLOWED_JOIN_TYPES = ['entra-joined', 'hybrid-entra-joined', 'ad-domain-joined'];
   const ALLOWED_PROFILE_STORAGE = [
@@ -61,12 +61,16 @@
     'Standard_LRS',
     'Standard_GZRS',
     'Standard_GRS',
+    'StandardV2_LRS',
+    'StandardV2_ZRS',
+    'PremiumV2_LRS',
+    'PremiumV2_ZRS',
     'ANF_Standard',
     'ANF_Premium',
     'ANF_Ultra',
     'none'
   ];
-  const ALLOWED_PROFILE_AUTH = ['entra-kerberos', 'ad-ds', 'entra-ds', 'none'];
+  const ALLOWED_PROFILE_AUTH = ['entra-kerberos', 'entra-kerberos-cloud-only', 'entra-kerberos-hybrid', 'ad-ds', 'entra-ds', 'storage-key', 'none'];
   const ALLOWED_SMB_ENC = ['AES-128-GCM+AES-256-GCM', 'AES-256-GCM-only', 'includes-CCM', 'default', 'none'];
   const ALLOWED_EGRESS = ['nat-gateway', 'azure-firewall', 'nva', 'default-outbound', 'public-ip', 'private-link'];
   const ALLOWED_SAMPLE_BANDS = ['1-2', '3-9', '10-25', '26-100', '100+'];
@@ -74,7 +78,7 @@
   const ALLOWED_SOURCES = ['sandbox', 'lab', 'estate', 'fixture'];
   const ALLOWED_TIERS = ['synthetic', 'observational'];
   const ALLOWED_WORKLOAD_CLASSES = ['light', 'medium', 'heavy', 'power'];
-  const ALLOWED_PERCENTILE_KEYS = ['n', 'p10', 'p50', 'p90', 'p95', 'p99', 'min', 'max'];
+  const ALLOWED_PERCENTILE_KEYS = ['n', 'quantileMethod', 'censoredCount', 'censoredLowerBound', 'stepTimeoutSec', 'min', 'p10', 'p25', 'p50', 'p75', 'p90', 'p95', 'p99', 'max', 'iqr', 'mean', 'stddev', 'ci95'];
 
   const LEAK_PATTERNS = [
     { name: 'GUID', re: /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/ },
@@ -93,7 +97,7 @@
 
   function buildCitation(record) {
     if (!record || !record.profile || !record.id) return '';
-    const commit = (record.profile.assessCommit || 'cfcc302').slice(0, 7);
+    const commit = (record.profile.assessCommit || '8102cb1').slice(0, 7);
     return `avd-assess@${commit}:evidence/${record.profile.id}/${record.id}.json`;
   }
 
@@ -321,7 +325,7 @@
       }
     }
 
-    if (doc.schema !== 'avd-benchmark-result/v1') errors.push('schema must be "avd-benchmark-result/v1".');
+    if (doc.schema !== 'avd-benchmark-result/v2') errors.push('schema must be "avd-benchmark-result/v2".');
     if (!/^bm-[0-9]{8}-[a-z0-9-]+$/.test(String(doc.id || ''))) errors.push('id must match "^bm-YYYYMMDD-<slug>$".');
     if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(String(doc.date || ''))) errors.push('date must match "YYYY-MM-DD".');
     if (!ALLOWED_SOURCES.includes(doc.source)) errors.push(`source must be one of: ${ALLOWED_SOURCES.join(', ')}.`);
@@ -337,7 +341,27 @@
         errors.push(`profile.workloadClass "${p.workloadClass}" is not in the closed enum.`);
       }
       if (!/^[0-9a-f]{40}$/.test(String(p.assessCommit || ''))) errors.push('profile.assessCommit must be a 40-char hex SHA-1.');
-      if (!/^[0-9a-f]{40}$/.test(String(p.benchmarkCommit || ''))) errors.push('profile.benchmarkCommit must be a 40-char hex SHA-1.');
+      if (p.benchmarkCommit !== undefined && !/^[0-9a-f]{40}$/.test(String(p.benchmarkCommit || ''))) errors.push('profile.benchmarkCommit must be a 40-char hex SHA-1.');
+      if (!/^[0-9a-f]{64}$/.test(String(p.predicatesSha256 || ''))) errors.push('profile.predicatesSha256 must be a 64-char hex SHA-256.');
+    }
+
+    if (doc.source === 'sandbox' || doc.source === 'lab') {
+      const exp = doc.experiment;
+      if (!exp || typeof exp !== 'object') {
+        errors.push(`source "${doc.source}" requires experiment provenance metadata.`);
+      } else {
+        if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(String(exp.batchId || ''))) errors.push('experiment.batchId must match ^[a-z0-9][a-z0-9-]{2,63}$.');
+        if (!/^[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+$/.test(String(exp.runRecordRef || ''))) errors.push('experiment.runRecordRef must match <repo>@<40-hex>#<run-id>.');
+        if (!/^[0-9a-f]{64}$/.test(String(exp.rawArtifactSha256 || ''))) errors.push('experiment.rawArtifactSha256 must be a 64-char hex SHA-256.');
+        const la = exp.lifecycleAttestation;
+        if (!la || typeof la !== 'object') {
+          errors.push('experiment.lifecycleAttestation object is required for sandbox/lab runs.');
+        } else {
+          for (const lk of ['tornDownClean', 'residualMetersZero', 'goBatchApproved', 'tPlus3Reconciled']) {
+            if (typeof la[lk] !== 'boolean') errors.push(`experiment.lifecycleAttestation.${lk} must be a boolean.`);
+          }
+        }
+      }
     }
 
     const env = doc.environment;
@@ -346,14 +370,14 @@
     } else {
       if (!ALLOWED_VM_SKUS.includes(env.vmSku)) errors.push(`environment.vmSku "${env.vmSku}" is not an allowed public VM SKU.`);
       if (!ALLOWED_OS_DISK_TYPES.includes(env.osDiskType)) errors.push(`environment.osDiskType "${env.osDiskType}" is not in the closed enum.`);
-      if (!ALLOWED_OS_IMAGES.includes(env.osImage)) errors.push(`environment.osImage "${env.osImage}" is not in the closed enum.`);
-      if (!ALLOWED_WDOT.includes(env.wdotProfile)) errors.push(`environment.wdotProfile "${env.wdotProfile}" is not in the closed enum.`);
-      if (!ALLOWED_EXCLUSIONS.includes(env.fslogixExclusions)) errors.push(`environment.fslogixExclusions "${env.fslogixExclusions}" is not in the closed enum.`);
+      if (env.osImage !== undefined && !ALLOWED_OS_IMAGES.includes(env.osImage)) errors.push(`environment.osImage "${env.osImage}" is not in the closed enum.`);
+      if (env.wdotProfile !== undefined && !ALLOWED_WDOT.includes(env.wdotProfile)) errors.push(`environment.wdotProfile "${env.wdotProfile}" is not in the closed enum.`);
+      if (env.fslogixExclusions !== undefined && !ALLOWED_EXCLUSIONS.includes(env.fslogixExclusions)) errors.push(`environment.fslogixExclusions "${env.fslogixExclusions}" is not in the closed enum.`);
       if (!ALLOWED_JOIN_TYPES.includes(env.joinType)) errors.push(`environment.joinType "${env.joinType}" is not in the closed enum.`);
-      if (!ALLOWED_PROFILE_STORAGE.includes(env.profileStorageSku)) errors.push(`environment.profileStorageSku "${env.profileStorageSku}" is not in the closed enum.`);
-      if (!ALLOWED_PROFILE_AUTH.includes(env.profileAuth)) errors.push(`environment.profileAuth "${env.profileAuth}" is not in the closed enum.`);
-      if (!ALLOWED_SMB_ENC.includes(env.smbChannelEncryption)) errors.push(`environment.smbChannelEncryption "${env.smbChannelEncryption}" is not in the closed enum.`);
-      if (!ALLOWED_EGRESS.includes(env.networkEgress)) errors.push(`environment.networkEgress "${env.networkEgress}" is not in the closed enum.`);
+      if (env.profileStorageSku !== undefined && !ALLOWED_PROFILE_STORAGE.includes(env.profileStorageSku)) errors.push(`environment.profileStorageSku "${env.profileStorageSku}" is not in the closed enum.`);
+      if (env.profileAuth !== undefined && !ALLOWED_PROFILE_AUTH.includes(env.profileAuth)) errors.push(`environment.profileAuth "${env.profileAuth}" is not in the closed enum.`);
+      if (env.smbChannelEncryption !== undefined && !ALLOWED_SMB_ENC.includes(env.smbChannelEncryption)) errors.push(`environment.smbChannelEncryption "${env.smbChannelEncryption}" is not in the closed enum.`);
+      if (env.networkEgress !== undefined && !ALLOWED_EGRESS.includes(env.networkEgress)) errors.push(`environment.networkEgress "${env.networkEgress}" is not in the closed enum.`);
       if (!ALLOWED_SAMPLE_BANDS.includes(env.sampleHostsBand)) errors.push('environment.sampleHostsBand must be a banded count (1-2, 3-9, 10-25, 26-100, 100+).');
       if (!ALLOWED_SAMPLE_BANDS.includes(env.sampleSessionsBand)) errors.push('environment.sampleSessionsBand must be a banded count (1-2, 3-9, 10-25, 26-100, 100+).');
     }
@@ -371,13 +395,24 @@
               errors.push(`metrics.${k}.${subKey} is not an allowed percentile key.`);
             }
           }
+          if (!['exact-hf7', 'nearest-rank', 'kql-tdigest'].includes(v.quantileMethod)) {
+            errors.push(`metrics.${k}.quantileMethod must be exact-hf7, nearest-rank, or kql-tdigest.`);
+          } else if (['exact-hf7', 'nearest-rank'].includes(v.quantileMethod) && (!Number.isInteger(v.n) || v.n < 1)) {
+            errors.push(`metrics.${k}.n must be a positive integer when quantileMethod is ${v.quantileMethod}.`);
+          }
         }
       }
     }
 
     const v = doc.verdict;
-    if (!v || typeof v !== 'object' || !['pass', 'warn', 'fail'].includes(v.experienceGate)) {
-      errors.push('verdict.experienceGate must be pass, warn, or fail.');
+    if (!v || typeof v !== 'object' || !['pass', 'warn', 'fail', 'insufficient'].includes(v.experienceGate)) {
+      errors.push('verdict.experienceGate must be pass, warn, fail, or insufficient.');
+    } else if (Array.isArray(v.claims)) {
+      for (const cl of v.claims) {
+        if (cl && typeof cl.claim === 'string' && cl.claim.startsWith('gap:') && !['extends', 'insufficient', 'not-yet-tested'].includes(cl.verdict)) {
+          errors.push(`gap claim "${cl.claim}" verdict must be extends, insufficient, or not-yet-tested.`);
+        }
+      }
     }
 
     if (doc.extensions && typeof doc.extensions === 'object') {
@@ -408,11 +443,11 @@
         for (const k of Object.keys(g)) {
           if (!allowedGenKeys.includes(k)) errors.push(`extensions.generator.${k} is not an allowed property.`);
         }
-        if (!['native', 'euc-score-byo'].includes(g.kind)) errors.push('extensions.generator.kind must be native or euc-score-byo.');
-        if (!/^(?:[0-9]+\.[0-9]+(?:\.[0-9]+)?|unknown)$/.test(String(g.version || ''))) errors.push('extensions.generator.version must be semver or unknown.');
-        if (!['author', 'knowledge-worker', 'power-user', 'media-user', 'other'].includes(g.persona)) errors.push('extensions.generator.persona is not in the closed enum.');
-        if (g.licenseSelfDeclared !== 'community-public-results') errors.push('extensions.generator.licenseSelfDeclared must be community-public-results.');
-        if (!/^[0-9a-f]{64}$/.test(String(g.exportSha256 || ''))) errors.push('extensions.generator.exportSha256 must be a 64-char hex SHA-256.');
+        if (!['native', 'euc-score-byo', 'user-twin'].includes(g.kind)) errors.push('extensions.generator.kind must be native, euc-score-byo, or user-twin.');
+        if (g.version !== undefined && !/^[A-Za-z0-9._-]{1,32}$/.test(String(g.version || ''))) errors.push('extensions.generator.version must match ^[A-Za-z0-9._-]{1,32}$.');
+        if (g.persona !== undefined && !['light', 'medium', 'heavy', 'power', 'knowledge-worker', 'task-worker'].includes(g.persona)) errors.push('extensions.generator.persona is not in the closed enum.');
+        if (g.licenseSelfDeclared !== undefined && g.licenseSelfDeclared !== 'community-public-results') errors.push('extensions.generator.licenseSelfDeclared must be community-public-results.');
+        if (g.exportSha256 !== undefined && !/^[0-9a-f]{64}$/.test(String(g.exportSha256 || ''))) errors.push('extensions.generator.exportSha256 must be a 64-char hex SHA-256.');
       }
     }
 

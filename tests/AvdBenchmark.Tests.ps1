@@ -86,8 +86,9 @@ Describe 'AvdBenchmark.psm1 - Five Tier 1 Profiles & Contract C25 Validation' {
         @{ Profile = 'bcdr-profile-recovery' }
     ) {
         $res = Invoke-AvdBenchmarkProfile -ProfileId $Profile -VmSku 'Standard_E4s_v5' -Mode OfflineFixture
-        $res.schema | Should -Be 'avd-benchmark-result/v1'
+        $res.schema | Should -Be 'avd-benchmark-result/v2'
         $res.profile.id | Should -Be $Profile
+        $res.profile.predicatesSha256 | Should -Match '^[0-9a-f]{64}$'
         $check = Test-AvdBenchmarkResult -InputObject $res
         $check.IsValid | Should -BeTrue -Because ($check.Errors -join '; ')
     }
@@ -203,10 +204,15 @@ Describe 'ConvertFrom-EucScore (Experimental BYO Adapter)' {
         { ConvertFrom-EucScore -EucScoreCsvPath $script:SynthCsv } | Should -Throw '*Experimental*'
     }
 
-    It 'Normalizes synthetic telemetry CSV + Telemetry.ini into a valid C25 v1 result with extensions.generator' {
+    It 'Normalizes synthetic telemetry CSV + Telemetry.ini into a valid C25 v2 result with extensions.generator' {
         $res = ConvertFrom-EucScore -EucScoreCsvPath $script:SynthCsv -Experimental -Persona 'knowledge-worker' -VmSku 'Standard_E4s_v5'
-        $res['schema'] | Should -Be 'avd-benchmark-result/v1'
+        $res['schema'] | Should -Be 'avd-benchmark-result/v2'
         $res['source'] | Should -Be 'lab'
+        $res['profile']['predicatesSha256'] | Should -Match '^[0-9a-f]{64}$'
+        $res['experiment']['batchId'] | Should -Match '^[a-z0-9][a-z0-9-]{2,63}$'
+        $res['experiment']['lifecycleAttestation']['tornDownClean'] | Should -BeFalse
+        $res['metrics']['inputDelayMs']['n'] | Should -Be 3
+        $res['metrics']['inputDelayMs']['quantileMethod'] | Should -Be 'exact-hf7'
         $res['extensions']['generator']['kind'] | Should -Be 'euc-score-byo'
         $res['extensions']['generator']['persona'] | Should -Be 'knowledge-worker'
         $res['extensions']['generator']['licenseSelfDeclared'] | Should -Be 'community-public-results'
