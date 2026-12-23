@@ -223,3 +223,33 @@ test('portal supports four clouds, FederalAVD identity/storage options, and acti
   assert.match(secBash.command, /--cloud ussec/);
   assert.match(secBash.command, /--profile-storage-sku ANF_Standard/);
 });
+
+test('portal supports v6 D/E-series VM SKUs matching AvdBenchmark.psm1', () => {
+  for (const sku of [
+    'Standard_D2as_v6',
+    'Standard_D4as_v6',
+    'Standard_D8as_v6',
+    'Standard_D4ads_v6',
+    'Standard_D8ads_v6',
+    'Standard_E4as_v6',
+    'Standard_E8as_v6',
+    'Standard_E4ads_v6',
+    'Standard_E8ads_v6'
+  ]) {
+    assert.ok(core.ALLOWED_VM_SKUS.includes(sku), `missing ${sku}`);
+  }
+  const d2 = core.buildCommandBlock({
+    shell: 'pwsh',
+    profileId: 'storage-fslogix-io',
+    vmSku: 'Standard_D2as_v6',
+    mode: 'OfflineFixture'
+  });
+  assert.match(d2.command, /-VmSku Standard_D2as_v6/);
+  const d4 = core.buildCommandBlock({
+    shell: 'pwsh',
+    profileId: 'multisession-density',
+    vmSku: 'Standard_D4as_v6',
+    mode: 'OfflineFixture'
+  });
+  assert.match(d4.command, /-VmSku Standard_D4as_v6/);
+});
