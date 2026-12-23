@@ -35,7 +35,7 @@
   <section class="wz-stage" id="stage-explore" data-step="explore" aria-labelledby="explore-title">
     <h2 id="explore-title">Explorer (Compare)</h2>
     <p class="purpose">Filter by Tier 1 benchmark profile and compare VM SKUs, OS disks, and guest optimizations side by side.</p>
-    <p class="prior-banner" role="note">Empirical corpus records marked <code>source: sandbox</code> and <code>source: lab</code> replace earlier <code>source: prior</code> baselines across all benchmark profiles pinned to <code>avd-assess@cfcc302</code>.</p>
+    <p class="prior-banner" role="note">Empirical corpus records marked <code>source: sandbox</code> and <code>source: lab</code> replace earlier <code>source: prior</code> baselines across all benchmark profiles pinned to <code>avd-assess@8102cb1</code>.</p>
     <div class="row">
       <label class="field" for="filter-profile"><span>Benchmark profile</span>
         <select id="filter-profile">
@@ -219,8 +219,8 @@ pwsh -NoLogo -File ./Invoke-AvdBenchmark.ps1 -ProfileId multisession-density -Wo
   <section class="wz-stage hidden" id="stage-submit" data-step="submit" aria-labelledby="submit-title">
     <h2 id="submit-title">Validate &amp; Submit Benchmark Evidence<span class="dev-id"> (C25)</span></h2>
     <p class="purpose">Validate a local Benchmark Evidence<span class="dev-id"> (C25)</span> JSON file in your browser and open a prefilled GitHub Issue Form on avd-assess.</p>
-    <label class="field" for="c25-input"><span>Paste a Benchmark Evidence<span class="dev-id"> (C25, avd-benchmark-result/v1)</span> JSON document</span>
-      <textarea class="paste" id="c25-input" rows="10" spellcheck="false" autocomplete="off" placeholder="{ &quot;schema&quot;: &quot;avd-benchmark-result/v1&quot;, ... }"></textarea>
+    <label class="field" for="c25-input"><span>Paste a Benchmark Evidence<span class="dev-id"> (C25, avd-benchmark-result/v2)</span> JSON document</span>
+      <textarea class="paste" id="c25-input" rows="10" spellcheck="false" autocomplete="off" placeholder="{ &quot;schema&quot;: &quot;avd-benchmark-result/v2&quot;, ... }"></textarea>
     </label>
     <div class="actions">
       <button type="button" id="c25-validate-btn">Validate Benchmark Evidence<span class="dev-id"> (C25)</span> &amp; scan for leaks</button>

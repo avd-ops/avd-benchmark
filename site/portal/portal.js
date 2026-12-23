@@ -146,7 +146,7 @@
       card.appendChild(meta);
 
       const pill = document.createElement('span');
-      pill.className = `outcome o-${c.experienceGate === 'pass' ? 'pass' : c.experienceGate === 'warn' ? 'warn' : 'gap'}`;
+      pill.className = `outcome o-${c.experienceGate === 'pass' ? 'pass' : (c.experienceGate === 'warn' || c.experienceGate === 'insufficient') ? 'warn' : 'gap'}`;
       pill.textContent = `Experience gate: ${c.experienceGate}`;
       card.appendChild(pill);
 

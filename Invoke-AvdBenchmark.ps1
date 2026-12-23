@@ -2,7 +2,7 @@
 
 <#
 .SYNOPSIS
-    Runs an AVD Tier 1 benchmark profile and writes a redacted, validated C25 (avd-benchmark-result/v1) JSON file.
+    Runs an AVD Tier 1 benchmark profile and writes a redacted, validated C25 (avd-benchmark-result/v2) JSON file.
 .DESCRIPTION
     Supports the six Tier 1 profiles defined in avd-assess:
       - storage-fslogix-io
@@ -60,6 +60,12 @@
     Allow starting stopped hosts (requires -SandboxBatchApproval).
 .PARAMETER SandboxBatchApproval
     Owner approval string for costed modes ("go batch <id> $<total>").
+.PARAMETER BatchId
+    Optional provenance batch identifier for sandbox or lab runs (matches ^[a-z0-9][a-z0-9-]{2,63}$).
+.PARAMETER RunRecordRef
+    Optional run-record reference for sandbox or lab runs (<repo>@<40-hex>#<run-id>).
+.PARAMETER RawArtifactSha256
+    Optional 64-character lowercase SHA-256 hex digest of the raw artifact bundle for sandbox or lab runs.
 .PARAMETER DiskSpdPath
     Optional path to diskspd executable.
 .PARAMETER AllowedDiskSpdSha256
@@ -167,6 +173,15 @@ param(
     [string]$SandboxBatchApproval,
 
     [Parameter()]
+    [string]$BatchId,
+
+    [Parameter()]
+    [string]$RunRecordRef,
+
+    [Parameter()]
+    [string]$RawArtifactSha256,
+
+    [Parameter()]
     [string]$DiskSpdPath,
 
     [Parameter()]
@@ -240,6 +255,9 @@ $result = Invoke-AvdBenchmarkProfile `
     -Mode $Mode `
     -StartStoppedHosts:$StartStoppedHosts `
     -SandboxBatchApproval $SandboxBatchApproval `
+    -BatchId $BatchId `
+    -RunRecordRef $RunRecordRef `
+    -RawArtifactSha256 $RawArtifactSha256 `
     -DiskSpdPath $DiskSpdPath `
     -AllowedDiskSpdSha256 $AllowedDiskSpdSha256 `
     -StorageTestDirectory $StorageTestDirectory `

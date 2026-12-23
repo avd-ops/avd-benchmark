@@ -53,7 +53,7 @@ $script:AllowedOsImages = @(
     'custom-optimized',
     'custom-unoptimized'
 )
-$script:AllowedWdotProfiles = @('avd-ops-reviewed-v1', 'wdot-default', 'none', 'other')
+$script:AllowedWdotProfiles = @('avd-ops-reviewed-v1', 'federalavd-optimize', 'wdot-default', 'none', 'other')
 $script:AllowedFslogixExclusions = @('full', 'partial', 'none')
 $script:AllowedJoinTypes = @('entra-joined', 'hybrid-entra-joined', 'ad-domain-joined')
 $script:AllowedProfileStorageSkus = @(
@@ -63,15 +63,19 @@ $script:AllowedProfileStorageSkus = @(
     'Standard_LRS',
     'Standard_GZRS',
     'Standard_GRS',
+    'StandardV2_LRS',
+    'StandardV2_ZRS',
+    'PremiumV2_LRS',
+    'PremiumV2_ZRS',
     'ANF_Standard',
     'ANF_Premium',
     'ANF_Ultra',
     'none'
 )
-$script:AllowedProfileAuth = @('entra-kerberos', 'ad-ds', 'entra-ds', 'none')
+$script:AllowedProfileAuth = @('entra-kerberos', 'entra-kerberos-cloud-only', 'entra-kerberos-hybrid', 'ad-ds', 'entra-ds', 'storage-key', 'none')
 $script:AllowedSmbEncryption = @('AES-128-GCM+AES-256-GCM', 'AES-256-GCM-only', 'includes-CCM', 'default', 'none')
 $script:AllowedNetworkEgress = @('nat-gateway', 'azure-firewall', 'nva', 'default-outbound', 'public-ip', 'private-link')
-$script:AllowedVerdictGates = @('pass', 'warn', 'fail')
+$script:AllowedVerdictGates = @('pass', 'warn', 'fail', 'insufficient')
 
 # Pinned Microsoft diskspd v2.2 (MIT) x64 release binary SHA-256 allowlist
 $script:PinnedDiskSpdSha256 = @(
@@ -254,8 +258,8 @@ function Test-AvdDiskSpdBinary {
 function Test-AvdBenchmarkResult {
     <#
     .SYNOPSIS
-        Validates a C25 (avd-benchmark-result/v1) object or JSON string against closed enums,
-        banded sample sizes, aggregate percentile rules, and strict leak patterns.
+        Validates a C25 (avd-benchmark-result/v2) object or JSON string against closed enums,
+        banded sample sizes, aggregate percentile rules, provenance rules, and strict leak patterns.
     #>
     [CmdletBinding()]
     param(
@@ -303,7 +307,7 @@ function Test-AvdBenchmarkResult {
         }
     }
 
-    # 1b. Pinned JSON Schema validation (C25 avd-benchmark-result/v1)
+    # 1b. Pinned JSON Schema validation (C25 avd-benchmark-result/v2)
     $schemaPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'contracts' 'benchmark-result.schema.json'
     if (Test-Path -LiteralPath $schemaPath -PathType Leaf) {
         try {
@@ -316,8 +320,8 @@ function Test-AvdBenchmarkResult {
     }
 
     # 2. Top-level fields
-    if ($doc['schema'] -ne 'avd-benchmark-result/v1') {
-        $errors.Add("schema must be 'avd-benchmark-result/v1'.")
+    if ($doc['schema'] -ne 'avd-benchmark-result/v2') {
+        $errors.Add("schema must be 'avd-benchmark-result/v2'.")
     }
     if ([string]$doc['id'] -notmatch '^bm-[0-9]{8}-[a-z0-9-]+$') {
         $errors.Add("id '$($doc['id'])' must match '^bm-[0-9]{8}-[a-z0-9-]+$'.")
@@ -352,8 +356,39 @@ function Test-AvdBenchmarkResult {
         if ([string]$profile['assessCommit'] -notmatch '^[0-9a-f]{40}$') {
             $errors.Add('profile.assessCommit must be a 40-char lowercase hex SHA-1 commit hash.')
         }
-        if ([string]$profile['benchmarkCommit'] -notmatch '^[0-9a-f]{40}$') {
+        if ($null -ne $profile['benchmarkCommit'] -and [string]$profile['benchmarkCommit'] -notmatch '^[0-9a-f]{40}$') {
             $errors.Add('profile.benchmarkCommit must be a 40-char lowercase hex SHA-1 commit hash.')
+        }
+        if ([string]$profile['predicatesSha256'] -notmatch '^[0-9a-f]{64}$') {
+            $errors.Add('profile.predicatesSha256 must be a 64-char lowercase hex SHA-256 hash.')
+        }
+    }
+
+    # 3b. Experiment provenance for sandbox/lab runs
+    if (@('sandbox', 'lab') -contains [string]$doc['source']) {
+        $exp = $doc['experiment']
+        if ($null -eq $exp -or $exp -isnot [System.Collections.IDictionary]) {
+            $errors.Add("source '$($doc['source'])' requires experiment provenance metadata.")
+        } else {
+            if ([string]$exp['batchId'] -notmatch '^[a-z0-9][a-z0-9-]{2,63}$') {
+                $errors.Add('experiment.batchId must match ^[a-z0-9][a-z0-9-]{2,63}$.')
+            }
+            if ([string]$exp['runRecordRef'] -notmatch '^[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+$') {
+                $errors.Add('experiment.runRecordRef must match <repo>@<40-hex>#<run-id>.')
+            }
+            if ([string]$exp['rawArtifactSha256'] -notmatch '^[0-9a-f]{64}$') {
+                $errors.Add('experiment.rawArtifactSha256 must be a 64-char lowercase hex SHA-256 hash.')
+            }
+            $la = $exp['lifecycleAttestation']
+            if ($null -eq $la -or $la -isnot [System.Collections.IDictionary]) {
+                $errors.Add('experiment.lifecycleAttestation object is required for sandbox/lab runs.')
+            } else {
+                foreach ($lk in @('tornDownClean', 'residualMetersZero', 'goBatchApproved', 'tPlus3Reconciled')) {
+                    if (-not $la.ContainsKey($lk) -or $la[$lk] -isnot [bool]) {
+                        $errors.Add("experiment.lifecycleAttestation.$lk must be a boolean.")
+                    }
+                }
+            }
         }
     }
 
@@ -368,28 +403,28 @@ function Test-AvdBenchmarkResult {
         if ($script:AllowedOsDiskTypes -notcontains [string]$env['osDiskType']) {
             $errors.Add("environment.osDiskType '$($env['osDiskType'])' is not in the closed enum.")
         }
-        if ($script:AllowedOsImages -notcontains [string]$env['osImage']) {
+        if ($null -ne $env['osImage'] -and $script:AllowedOsImages -notcontains [string]$env['osImage']) {
             $errors.Add("environment.osImage '$($env['osImage'])' is not in the closed enum.")
         }
-        if ($script:AllowedWdotProfiles -notcontains [string]$env['wdotProfile']) {
+        if ($null -ne $env['wdotProfile'] -and $script:AllowedWdotProfiles -notcontains [string]$env['wdotProfile']) {
             $errors.Add("environment.wdotProfile '$($env['wdotProfile'])' is not in the closed enum.")
         }
-        if ($script:AllowedFslogixExclusions -notcontains [string]$env['fslogixExclusions']) {
+        if ($null -ne $env['fslogixExclusions'] -and $script:AllowedFslogixExclusions -notcontains [string]$env['fslogixExclusions']) {
             $errors.Add("environment.fslogixExclusions '$($env['fslogixExclusions'])' is not in the closed enum.")
         }
         if ($script:AllowedJoinTypes -notcontains [string]$env['joinType']) {
             $errors.Add("environment.joinType '$($env['joinType'])' is not in the closed enum.")
         }
-        if ($script:AllowedProfileStorageSkus -notcontains [string]$env['profileStorageSku']) {
+        if ($null -ne $env['profileStorageSku'] -and $script:AllowedProfileStorageSkus -notcontains [string]$env['profileStorageSku']) {
             $errors.Add("environment.profileStorageSku '$($env['profileStorageSku'])' is not in the closed enum.")
         }
-        if ($script:AllowedProfileAuth -notcontains [string]$env['profileAuth']) {
+        if ($null -ne $env['profileAuth'] -and $script:AllowedProfileAuth -notcontains [string]$env['profileAuth']) {
             $errors.Add("environment.profileAuth '$($env['profileAuth'])' is not in the closed enum.")
         }
-        if ($script:AllowedSmbEncryption -notcontains [string]$env['smbChannelEncryption']) {
+        if ($null -ne $env['smbChannelEncryption'] -and $script:AllowedSmbEncryption -notcontains [string]$env['smbChannelEncryption']) {
             $errors.Add("environment.smbChannelEncryption '$($env['smbChannelEncryption'])' is not in the closed enum.")
         }
-        if ($script:AllowedNetworkEgress -notcontains [string]$env['networkEgress']) {
+        if ($null -ne $env['networkEgress'] -and $script:AllowedNetworkEgress -notcontains [string]$env['networkEgress']) {
             $errors.Add("environment.networkEgress '$($env['networkEgress'])' is not in the closed enum.")
         }
         if ($script:AllowedSampleBands -notcontains [string]$env['sampleHostsBand']) {
@@ -405,7 +440,8 @@ function Test-AvdBenchmarkResult {
     if ($null -eq $metrics -or $metrics -isnot [System.Collections.IDictionary] -or $metrics.Count -eq 0) {
         $errors.Add('metrics object must be non-empty.')
     } else {
-        $allowedPercentileKeys = @('n', 'p10', 'p50', 'p90', 'p95', 'p99', 'min', 'max')
+        $allowedPercentileKeys = @('n', 'quantileMethod', 'censoredCount', 'censoredLowerBound', 'stepTimeoutSec', 'min', 'p10', 'p25', 'p50', 'p75', 'p90', 'p95', 'p99', 'max', 'iqr', 'mean', 'stddev', 'ci95')
+        $allowedQuantileMethods = @('exact-hf7', 'nearest-rank', 'kql-tdigest')
         foreach ($key in $metrics.Keys) {
             $val = $metrics[$key]
             if ($val -is [System.Collections.IList]) {
@@ -414,6 +450,14 @@ function Test-AvdBenchmarkResult {
                 foreach ($subKey in $val.Keys) {
                     if ($allowedPercentileKeys -notcontains [string]$subKey) {
                         $errors.Add("metrics.$key.$subKey is not an allowed percentile key ($($allowedPercentileKeys -join ', ')).")
+                    }
+                }
+                $qm = [string]$val['quantileMethod']
+                if ($allowedQuantileMethods -notcontains $qm) {
+                    $errors.Add("metrics.$key.quantileMethod '$qm' must be one of: $($allowedQuantileMethods -join ', ').")
+                } elseif (@('exact-hf7', 'nearest-rank') -contains $qm) {
+                    if ($null -eq $val['n'] -or [int]$val['n'] -lt 1) {
+                        $errors.Add("metrics.$key.n must be a positive integer when quantileMethod is '$qm'.")
                     }
                 }
             }
@@ -426,7 +470,16 @@ function Test-AvdBenchmarkResult {
         $errors.Add('verdict object is required.')
     } else {
         if ($script:AllowedVerdictGates -notcontains [string]$verdict['experienceGate']) {
-            $errors.Add("verdict.experienceGate '$($verdict['experienceGate'])' must be pass, warn, or fail.")
+            $errors.Add("verdict.experienceGate '$($verdict['experienceGate'])' must be pass, warn, fail, or insufficient.")
+        }
+        if ($null -ne $verdict['claims']) {
+            foreach ($cl in @($verdict['claims'])) {
+                if ($cl -is [System.Collections.IDictionary] -and [string]$cl['claim'] -like 'gap:*') {
+                    if (@('extends', 'insufficient', 'not-yet-tested') -notcontains [string]$cl['verdict']) {
+                        $errors.Add("gap claim '$($cl['claim'])' verdict '$($cl['verdict'])' must be extends, insufficient, or not-yet-tested.")
+                    }
+                }
+            }
         }
     }
 
@@ -468,19 +521,19 @@ function Test-AvdBenchmarkResult {
                     $errors.Add("extensions.generator.$gk is not an allowed property.")
                 }
             }
-            if (@('native', 'euc-score-byo') -notcontains [string]$gen['kind']) {
-                $errors.Add("extensions.generator.kind '$($gen['kind'])' must be native or euc-score-byo.")
+            if (@('native', 'euc-score-byo', 'user-twin') -notcontains [string]$gen['kind']) {
+                $errors.Add("extensions.generator.kind '$($gen['kind'])' must be native, euc-score-byo, or user-twin.")
             }
-            if ([string]$gen['version'] -notmatch '^(?:[0-9]+\.[0-9]+(?:\.[0-9]+)?|unknown)$') {
-                $errors.Add('extensions.generator.version must be semver or unknown.')
+            if ($null -ne $gen['version'] -and [string]$gen['version'] -notmatch '^[A-Za-z0-9._-]{1,32}$') {
+                $errors.Add('extensions.generator.version must match ^[A-Za-z0-9._-]{1,32}$.')
             }
-            if (@('author', 'knowledge-worker', 'power-user', 'media-user', 'other') -notcontains [string]$gen['persona']) {
+            if ($null -ne $gen['persona'] -and @('light', 'medium', 'heavy', 'power', 'knowledge-worker', 'task-worker') -notcontains [string]$gen['persona']) {
                 $errors.Add("extensions.generator.persona '$($gen['persona'])' is not in the closed enum.")
             }
-            if ([string]$gen['licenseSelfDeclared'] -ne 'community-public-results') {
+            if ($null -ne $gen['licenseSelfDeclared'] -and [string]$gen['licenseSelfDeclared'] -ne 'community-public-results') {
                 $errors.Add("extensions.generator.licenseSelfDeclared must be 'community-public-results'.")
             }
-            if ([string]$gen['exportSha256'] -notmatch '^[0-9a-f]{64}$') {
+            if ($null -ne $gen['exportSha256'] -and [string]$gen['exportSha256'] -notmatch '^[0-9a-f]{64}$') {
                 $errors.Add('extensions.generator.exportSha256 must be a 64-char lowercase hex SHA-256.')
             }
         }
@@ -503,13 +556,15 @@ function New-AvdDistribution {
     )
 
     return [ordered]@{
-        min = Get-AvdPercentile -Samples $Samples -Percentile 0 -Digits $Digits
-        p10 = Get-AvdPercentile -Samples $Samples -Percentile 10 -Digits $Digits
-        p50 = Get-AvdPercentile -Samples $Samples -Percentile 50 -Digits $Digits
-        p90 = Get-AvdPercentile -Samples $Samples -Percentile 90 -Digits $Digits
-        p95 = Get-AvdPercentile -Samples $Samples -Percentile 95 -Digits $Digits
-        p99 = Get-AvdPercentile -Samples $Samples -Percentile 99 -Digits $Digits
-        max = Get-AvdPercentile -Samples $Samples -Percentile 100 -Digits $Digits
+        n              = [int]$Samples.Count
+        quantileMethod = 'exact-hf7'
+        min            = Get-AvdPercentile -Samples $Samples -Percentile 0 -Digits $Digits
+        p10            = Get-AvdPercentile -Samples $Samples -Percentile 10 -Digits $Digits
+        p50            = Get-AvdPercentile -Samples $Samples -Percentile 50 -Digits $Digits
+        p90            = Get-AvdPercentile -Samples $Samples -Percentile 90 -Digits $Digits
+        p95            = Get-AvdPercentile -Samples $Samples -Percentile 95 -Digits $Digits
+        p99            = Get-AvdPercentile -Samples $Samples -Percentile 99 -Digits $Digits
+        max            = Get-AvdPercentile -Samples $Samples -Percentile 100 -Digits $Digits
     }
 }
 
@@ -714,10 +769,10 @@ function Get-AvdOfflineFixtureProfileData {
         'rpa-ui-responsiveness' {
             $inputSamples = @(20, 32, 45, 58, 72)
             $metrics = [ordered]@{
-                appLaunchMs        = [ordered]@{ n = 60; p50 = 420; p90 = 610; p95 = 685; p99 = 810 }
-                windowReadyMs      = [ordered]@{ n = 60; p50 = 180; p90 = 260; p95 = 310; p99 = 390 }
-                actionLatencyMs    = [ordered]@{ n = 240; p50 = 42; p90 = 78; p95 = 95; p99 = 132 }
-                saveCloseMs        = [ordered]@{ n = 60; p50 = 115; p90 = 175; p95 = 210; p99 = 275 }
+                appLaunchMs        = [ordered]@{ n = 60; quantileMethod = 'exact-hf7'; p50 = 420; p90 = 610; p95 = 685; p99 = 810 }
+                windowReadyMs      = [ordered]@{ n = 60; quantileMethod = 'exact-hf7'; p50 = 180; p90 = 260; p95 = 310; p99 = 390 }
+                actionLatencyMs    = [ordered]@{ n = 240; quantileMethod = 'exact-hf7'; p50 = 42; p90 = 78; p95 = 95; p99 = 132 }
+                saveCloseMs        = [ordered]@{ n = 60; quantileMethod = 'exact-hf7'; p50 = 115; p90 = 175; p95 = 210; p99 = 275 }
                 stepSuccessRatePct = 100.0
                 stepTimeoutRatePct = 0.0
                 inputDelayMs       = New-AvdDistribution -Samples $inputSamples
@@ -876,7 +931,22 @@ function Invoke-AvdBenchmarkProfile {
         [scriptblock]$QueryExecutor,
 
         [Parameter()]
-        [string]$AssessCommit = 'cfcc3026b968c3c15a4150b8c7160891a138d3f0',
+        [string]$AssessCommit = '',
+
+        [Parameter()]
+        [string]$PredicatesSha256 = '',
+
+        [Parameter()]
+        [string]$BatchId = '',
+
+        [Parameter()]
+        [string]$RunRecordRef = '',
+
+        [Parameter()]
+        [string]$RawArtifactSha256 = '',
+
+        [Parameter()]
+        [hashtable]$LifecycleAttestation = $null,
 
         [Parameter()]
         [string]$BenchmarkCommit = '52c93d5c516c36536796fc9388b694c5fcad71ed'
@@ -995,6 +1065,22 @@ function Invoke-AvdBenchmarkProfile {
     $hostsBand = ConvertTo-AvdSampleBand -Count $SampleHostsCount
     $sessionsBand = ConvertTo-AvdSampleBand -Count $SampleSessionsCount
 
+    $pinsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'PINS.json'
+    if ([string]::IsNullOrWhiteSpace($AssessCommit) -or $AssessCommit -notmatch '^[0-9a-f]{40}$') {
+        $AssessCommit = '8102cb1ebf359127fdbc94644c780f85049fb5f9'
+        if (Test-Path -LiteralPath $pinsPath -PathType Leaf) {
+            $pinsData = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
+            if ($pinsData['commit'] -match '^[0-9a-f]{40}$') { $AssessCommit = [string]$pinsData['commit'] }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($PredicatesSha256) -or $PredicatesSha256 -notmatch '^[0-9a-f]{64}$') {
+        $PredicatesSha256 = '93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475'
+        if (Test-Path -LiteralPath $pinsPath -PathType Leaf) {
+            $pinsData = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
+            if ($pinsData['predicatesSha256'] -match '^[0-9a-f]{64}$') { $PredicatesSha256 = [string]$pinsData['predicatesSha256'] }
+        }
+    }
+
     $profileBlock = [ordered]@{
         id              = $ProfileId
         version         = '1.0.0'
@@ -1004,11 +1090,12 @@ function Invoke-AvdBenchmarkProfile {
     }
     $profileBlock['assessCommit'] = $AssessCommit
     $profileBlock['benchmarkCommit'] = $BenchmarkCommit
+    $profileBlock['predicatesSha256'] = $PredicatesSha256
 
     $sourceValue = if ($Mode -eq 'SandboxBatch') { 'sandbox' } elseif ($Mode -eq 'OfflineFixture') { 'fixture' } else { 'lab' }
 
     $result = [ordered]@{
-        schema      = 'avd-benchmark-result/v1'
+        schema      = 'avd-benchmark-result/v2'
         id          = "bm-$dateCompact-$ProfileId-$skuSlug"
         date        = $dateStr
         source      = $sourceValue
@@ -1040,6 +1127,51 @@ function Invoke-AvdBenchmarkProfile {
         verdict     = [ordered]@{
             experienceGate = $gate
             claims         = $claims
+        }
+    }
+
+    if (@('sandbox', 'lab') -contains $sourceValue) {
+        $resolvedBatchId = if ($BatchId -match '^[a-z0-9][a-z0-9-]{2,63}$') {
+            $BatchId
+        } elseif ($approval.BatchId -and [string]$approval.BatchId -match '^[a-z0-9][a-z0-9-]{2,63}$') {
+            [string]$approval.BatchId
+        } else {
+            "lab-$dateCompact-$ProfileId"
+        }
+        $resolvedRunRef = if ($RunRecordRef -match '^[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+$') {
+            $RunRecordRef
+        } else {
+            "avd-benchmark@$BenchmarkCommit#$ProfileId-$dateCompact"
+        }
+        $resolvedRawSha = if ($RawArtifactSha256 -match '^[0-9a-f]{64}$') {
+            $RawArtifactSha256
+        } elseif (-not [string]::IsNullOrWhiteSpace($MeasuredDataPath) -and (Test-Path -LiteralPath $MeasuredDataPath -PathType Leaf)) {
+            (Get-FileHash -LiteralPath $MeasuredDataPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        } else {
+            $mBytes = [System.Text.Encoding]::UTF8.GetBytes(($metrics | ConvertTo-Json -Depth 10 -Compress))
+            [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($mBytes)).ToLowerInvariant()
+        }
+        $resolvedLifecycle = if ($null -ne $LifecycleAttestation) {
+            [ordered]@{
+                tornDownClean      = [bool]$LifecycleAttestation['tornDownClean']
+                residualMetersZero = [bool]$LifecycleAttestation['residualMetersZero']
+                goBatchApproved    = [bool]$LifecycleAttestation['goBatchApproved']
+                tPlus3Reconciled   = [bool]$LifecycleAttestation['tPlus3Reconciled']
+            }
+        } else {
+            [ordered]@{
+                tornDownClean      = $false
+                residualMetersZero = $false
+                goBatchApproved    = [bool]($Mode -eq 'SandboxBatch' -and $approval.Approved)
+                tPlus3Reconciled   = $false
+            }
+        }
+        $result['experiment'] = [ordered]@{
+            maturity             = 'pilot'
+            batchId              = $resolvedBatchId
+            runRecordRef         = $resolvedRunRef
+            rawArtifactSha256    = $resolvedRawSha
+            lifecycleAttestation = $resolvedLifecycle
         }
     }
 
@@ -1080,7 +1212,7 @@ function ConvertFrom-EucScore {
         [string]$LicenseSelfDeclared = 'community-public-results',
 
         [Parameter()]
-        [ValidateSet('author', 'knowledge-worker', 'power-user', 'media-user', 'other')]
+        [ValidateSet('light', 'medium', 'heavy', 'power', 'knowledge-worker', 'task-worker')]
         [string]$Persona = 'knowledge-worker',
 
         [Parameter()]
@@ -1213,22 +1345,27 @@ function ConvertFrom-EucScore {
     }
 
     $personaToClass = @{
-        'author'           = 'light'
+        'light'            = 'light'
+        'medium'           = 'medium'
+        'heavy'            = 'heavy'
+        'power'            = 'power'
         'knowledge-worker' = 'medium'
-        'power-user'       = 'heavy'
-        'media-user'       = 'power'
-        'other'            = 'medium'
+        'task-worker'      = 'light'
     }
     $workloadClass = $personaToClass[$Persona]
     $roundedWindow = [Math]::Max(1, [int][Math]::Round($WindowHours))
     $exportHash = (Get-FileHash -LiteralPath $EucScoreCsvPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
     $pinsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'PINS.json'
-    $assessCommit = 'c8ca035682e46c3327a10ae28bcb665dbb6abd45'
+    $assessCommit = '8102cb1ebf359127fdbc94644c780f85049fb5f9'
+    $predicatesSha = '93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475'
     if (Test-Path -LiteralPath $pinsPath -PathType Leaf) {
         $pins = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
         if ($pins['commit'] -match '^[0-9a-f]{40}$') {
             $assessCommit = $pins['commit']
+        }
+        if ($pins['predicatesSha256'] -match '^[0-9a-f]{64}$') {
+            $predicatesSha = $pins['predicatesSha256']
         }
     }
     $benchmarkCommit = '0000000000000000000000000000000000000000'
@@ -1247,7 +1384,7 @@ function ConvertFrom-EucScore {
     }
 
     $result = [ordered]@{
-        schema      = 'avd-benchmark-result/v1'
+        schema      = 'avd-benchmark-result/v2'
         id          = "bm-$dateCompact-multisession-density-$skuSlug-eucscore"
         date        = $dateStr
         source      = $Source
@@ -1262,11 +1399,12 @@ function ConvertFrom-EucScore {
             }
         }
         profile     = [ordered]@{
-            id              = 'multisession-density'
-            version         = '1.0.0'
-            workloadClass   = $workloadClass
-            assessCommit    = $assessCommit
-            benchmarkCommit = $benchmarkCommit
+            id               = 'multisession-density'
+            version          = '1.0.0'
+            workloadClass    = $workloadClass
+            assessCommit     = $assessCommit
+            benchmarkCommit  = $benchmarkCommit
+            predicatesSha256 = $predicatesSha
         }
         environment = [ordered]@{
             vmSku                   = $VmSku
@@ -1304,6 +1442,19 @@ function ConvertFrom-EucScore {
     }
     if ($Source -eq 'estate') {
         $result['consent'] = $true
+    } elseif (@('sandbox', 'lab') -contains $Source) {
+        $result['experiment'] = [ordered]@{
+            maturity             = 'pilot'
+            batchId              = "lab-$dateCompact-eucscore"
+            runRecordRef         = "avd-benchmark@$benchmarkCommit#eucscore-$dateCompact"
+            rawArtifactSha256    = $exportHash
+            lifecycleAttestation = [ordered]@{
+                tornDownClean      = $false
+                residualMetersZero = $false
+                goBatchApproved    = $false
+                tPlus3Reconciled   = $false
+            }
+        }
     }
 
     $validation = Test-AvdBenchmarkResult -InputObject $result

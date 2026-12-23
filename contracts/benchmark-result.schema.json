@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://assess.avd-ops.dev/schemas/avd-benchmark-result/v1.json",
-  "title": "avd-benchmark-result/v1: a redacted, reproducible AVD benchmark result",
-  "description": "Contract C25. Produced by avd-benchmark (Tier 1 active synthetic and control-plane profiles) or avd-current-state (Tier 2 read-only observational telemetry profiles) and checked by scripts/check_evidence.py. Every environment field is a closed enum, public Azure SKU, or banded sample size; metrics hold aggregate percentiles only, never per-user or per-timestamp series.",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-benchmark-result/v2.json",
+  "title": "avd-benchmark-result/v2: a redacted, reproducible AVD benchmark result",
+  "description": "Contract C25 v2. Produced by avd-benchmark (Tier 1 active synthetic and control-plane profiles) or avd-current-state (Tier 2 read-only observational telemetry profiles) and checked by scripts/check_evidence.py and tools/verify_math.py. Every environment field is a closed enum, public Azure SKU, banded sample size (or exact counts on sandbox/lab only); metrics hold aggregate percentiles with explicit n and quantileMethod, never per-user or per-timestamp series.",
   "type": "object",
   "required": [
     "schema",
@@ -16,13 +16,59 @@
     "verdict"
   ],
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": { "source": { "const": "estate" } },
+        "required": ["source"]
+      },
+      "then": {
+        "required": ["consent"],
+        "properties": {
+          "consent": { "const": true },
+          "environment": {
+            "not": {
+              "anyOf": [
+                { "required": ["sampleHostsCount"] },
+                { "required": ["sampleSessionsCount"] }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "source": { "enum": ["sandbox", "lab"] } },
+        "required": ["source"]
+      },
+      "then": {
+        "required": ["experiment"],
+        "properties": {
+          "experiment": {
+            "required": [
+              "runRecordRef",
+              "rawArtifactSha256",
+              "batchId",
+              "lifecycleAttestation"
+            ]
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "distribution": {
       "type": "object",
+      "required": ["n", "quantileMethod"],
       "additionalProperties": false,
-      "minProperties": 1,
+      "minProperties": 2,
       "properties": {
-        "n": { "type": "integer", "minimum": 1 },
+        "n": { "type": ["integer", "null"], "minimum": 1 },
+        "quantileMethod": { "enum": ["exact-hf7", "nearest-rank", "kql-tdigest"] },
+        "censoredCount": { "type": "integer", "minimum": 0 },
+        "censoredLowerBound": { "type": "number" },
+        "stepTimeoutSec": { "type": "number", "exclusiveMinimum": 0 },
         "min": { "type": "number" },
         "p10": { "type": "number" },
         "p25": { "type": "number" },
@@ -44,6 +90,17 @@
             "high": { "type": "number" }
           }
         }
+      },
+      "if": {
+        "properties": {
+          "quantileMethod": { "enum": ["exact-hf7", "nearest-rank"] }
+        },
+        "required": ["quantileMethod"]
+      },
+      "then": {
+        "properties": {
+          "n": { "type": "integer", "minimum": 1 }
+        }
       }
     },
     "sampleBand": {
@@ -56,7 +113,7 @@
       "type": "string"
     },
     "schema": {
-      "const": "avd-benchmark-result/v1"
+      "const": "avd-benchmark-result/v2"
     },
     "id": {
       "type": "string",
@@ -90,7 +147,7 @@
           "additionalProperties": false,
           "required": ["kind"],
           "properties": {
-            "kind": { "enum": ["native", "euc-score-byo"] },
+            "kind": { "enum": ["native", "euc-score-byo", "user-twin"] },
             "version": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$" },
             "persona": { "enum": ["light", "medium", "heavy", "power", "knowledge-worker", "task-worker"] },
             "licenseSelfDeclared": { "const": "community-public-results" },
@@ -139,12 +196,46 @@
         "runRecordRef": {
           "type": "string",
           "pattern": "^[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+        },
+        "lifecycleAttestation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tornDownClean",
+            "residualMetersZero",
+            "goBatchApproved",
+            "tPlus3Reconciled"
+          ],
+          "properties": {
+            "tornDownClean": { "type": "boolean" },
+            "residualMetersZero": { "type": "boolean" },
+            "goBatchApproved": { "type": "boolean" },
+            "tPlus3Reconciled": { "type": "boolean" }
+          }
         }
+      }
+    },
+    "telemetryIntegrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dailyCapTruncated",
+        "ingestionFlushComplete",
+        "allLogsUsed"
+      ],
+      "properties": {
+        "dailyCapTruncated": { "type": "boolean" },
+        "ingestionFlushComplete": { "type": "boolean" },
+        "allLogsUsed": { "type": "boolean" }
       }
     },
     "profile": {
       "type": "object",
-      "required": ["id", "version", "assessCommit"],
+      "required": ["id", "version", "assessCommit", "predicatesSha256"],
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -176,6 +267,11 @@
         "manifestCommit": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$"
+        },
+        "predicatesSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Raw SHA-256 hex digest of the immutable bundled predicates.json file bytes."
         }
       }
     },
@@ -339,6 +435,18 @@
         "sampleSessionsBand": {
           "$ref": "#/$defs/sampleBand"
         },
+        "sampleHostsCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "Exact host count permitted on source sandbox or lab only; forbidden on source estate."
+        },
+        "sampleSessionsCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "Exact session count permitted on source sandbox or lab only; forbidden on source estate."
+        },
         "windowHours": {
           "type": "number",
           "exclusiveMinimum": 0,
@@ -389,7 +497,7 @@
       "additionalProperties": false,
       "properties": {
         "experienceGate": {
-          "enum": ["pass", "warn", "fail"]
+          "enum": ["pass", "warn", "fail", "insufficient"]
         },
         "claims": {
           "type": "array",
@@ -408,7 +516,20 @@
                 "pattern": "^obs:[a-z0-9][a-z0-9-]{1,63}$"
               },
               "verdict": {
-                "enum": ["agrees", "extends", "disagrees", "not-yet-tested"]
+                "enum": ["agrees", "extends", "disagrees", "insufficient", "not-yet-tested"]
+              }
+            },
+            "if": {
+              "properties": {
+                "claim": { "pattern": "^gap:" }
+              },
+              "required": ["claim"]
+            },
+            "then": {
+              "properties": {
+                "verdict": {
+                  "enum": ["extends", "insufficient", "not-yet-tested"]
+                }
               }
             }
           }

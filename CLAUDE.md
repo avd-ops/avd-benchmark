@@ -18,4 +18,4 @@ node --test "tests/*.test.mjs"
 - Every `*.ps1`, `*.psm1`, and `site/portal/*` file stays strictly ASCII (U+0000-U+007F) for ARM embedding and portal parity.
 - Do not modify pinned `contracts/benchmark-result.schema.json` or `PINS.json` except when bumping to a tagged `avd-assess` release.
 - Never provision or start cloud resources without `-SandboxBatchApproval "go batch <id> $<total>"`.
-- Every `C25` (`avd-benchmark-result/v1`) output must pass `Test-AvdBenchmarkResult` (closed enums, banded sample sizes, aggregate percentiles only, zero GUIDs/emails/IPs/domains).
+- Every `C25` (`avd-benchmark-result/v2`) output must pass `Test-AvdBenchmarkResult` (closed enums, banded sample sizes, aggregate percentiles with `n` and `quantileMethod`, provenance metadata on `sandbox`/`lab`, zero GUIDs/emails/IPs/domains).

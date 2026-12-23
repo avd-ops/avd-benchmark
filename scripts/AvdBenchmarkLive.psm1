@@ -80,8 +80,9 @@ function New-LiveDistribution {
     }
     $sorted = @($Samples | Sort-Object)
     return [ordered]@{
-        n   = [int]$sorted.Count
-        p10 = Get-LivePercentile -Samples $sorted -Percentile 10 -Digits $Digits
+        n              = [int]$sorted.Count
+        quantileMethod = 'exact-hf7'
+        p10            = Get-LivePercentile -Samples $sorted -Percentile 10 -Digits $Digits
         p50 = Get-LivePercentile -Samples $sorted -Percentile 50 -Digits $Digits
         p90 = Get-LivePercentile -Samples $sorted -Percentile 90 -Digits $Digits
         p95 = Get-LivePercentile -Samples $sorted -Percentile 95 -Digits $Digits
@@ -220,7 +221,7 @@ function ConvertFrom-DiskSpdXml {
     $buildLatencyDist = {
         param($pctMap, $avgList, $count)
         if ($pctMap[50].Count -gt 0 -and $pctMap[95].Count -gt 0) {
-            $dist = [ordered]@{ n = [int]$count }
+            $dist = [ordered]@{ n = [int]$count; quantileMethod = 'exact-hf7' }
             foreach ($p in @(50, 90, 95, 99)) {
                 if ($pctMap[$p].Count -gt 0) {
                     $dist["p$p"] = Get-LivePercentile -Samples $pctMap[$p].ToArray() -Percentile 50 -Digits 2
@@ -731,17 +732,19 @@ function ConvertFrom-LinuxBrokerTelemetry {
 
         if ($null -ne $hostStarts -and $hostStarts -gt 0 -and $null -ne $startP50 -and $null -ne $startP95) {
             $coldBoot = [ordered]@{
-                n   = [int]$hostStarts
-                p50 = [Math]::Round($startP50, 0)
-                p95 = [Math]::Round($startP95, 0)
+                n              = [int]$hostStarts
+                quantileMethod = 'exact-hf7'
+                p50            = [Math]::Round($startP50, 0)
+                p95            = [Math]::Round($startP95, 0)
             }
             $sampleCount += [int]$hostStarts
         }
         if ($null -ne $waitsServed -and $waitsServed -gt 0 -and $null -ne $waitP50 -and $null -ne $waitP95) {
             $startWait = [ordered]@{
-                n   = [int]$waitsServed
-                p50 = [Math]::Round($waitP50, 0)
-                p95 = [Math]::Round($waitP95, 0)
+                n              = [int]$waitsServed
+                quantileMethod = 'exact-hf7'
+                p50            = [Math]::Round($waitP50, 0)
+                p95            = [Math]::Round($waitP95, 0)
             }
         }
         $servedCount = 0.0
@@ -749,9 +752,10 @@ function ConvertFrom-LinuxBrokerTelemetry {
         if ($null -ne $reused) { $servedCount += $reused }
         if ($servedCount -gt 0 -and $null -ne $p50Ms -and $null -ne $p95Ms) {
             $timeToConnect = [ordered]@{
-                n   = [int]$servedCount
-                p50 = [Math]::Round($p50Ms, 0)
-                p95 = [Math]::Round($p95Ms, 0)
+                n              = [int]$servedCount
+                quantileMethod = 'exact-hf7'
+                p50            = [Math]::Round($p50Ms, 0)
+                p95            = [Math]::Round($p95Ms, 0)
             }
             $sampleCount += [int]$servedCount
         }
@@ -944,9 +948,21 @@ function Import-AvdMeasuredData {
                 if ($script:AllowedMeasuredMetricKeys -notcontains $k) {
                     throw "Unsupported metric key '$k' in measured JSON input."
                 }
-                $cleanMetrics[$k] = $obj['metrics'][$k]
+                $mVal = $obj['metrics'][$k]
+                if ($mVal -is [System.Collections.IDictionary]) {
+                    $distCopy = [ordered]@{}
+                    foreach ($dk in $mVal.Keys) {
+                        $distCopy[$dk] = $mVal[$dk]
+                    }
+                    if (-not $distCopy.Contains('quantileMethod')) {
+                        $distCopy['quantileMethod'] = 'exact-hf7'
+                    }
+                    $cleanMetrics[$k] = $distCopy
+                } else {
+                    $cleanMetrics[$k] = $mVal
+                }
             }
-            $gate = if ($obj.ContainsKey('gate') -and @('pass', 'warn', 'fail') -contains $obj['gate']) { $obj['gate'] } else { 'pass' }
+            $gate = if ($obj.ContainsKey('gate') -and @('pass', 'warn', 'fail', 'insufficient') -contains $obj['gate']) { $obj['gate'] } else { 'pass' }
             $result = [ordered]@{
                 metrics = $cleanMetrics
                 gate    = $gate

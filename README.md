@@ -58,7 +58,7 @@ bash ./scripts/run-benchmark.sh --profile multisession-density --workload-class 
 `avd-benchmark` uses native PowerShell 7 workers, PerfMon counters, and pinned MIT [`diskspd`](https://github.com/microsoft/diskspd) -- it never bundles or redistributes proprietary load-testing agents. Operators running **public-result lab batches** (`-Mode SandboxBatch` or an isolated lab host pool) can optionally run [EUC Score](https://eucscore.com/freeware/) (`Simload Runner` to launch `Simloads` and configure `Telemetry.ini`, plus `Data Miner` for host-side PerfMon telemetry CSVs and SUT inventory) alongside `Invoke-AvdBenchmark.ps1` to cross-check `multisession-density` persona calibration and host-side counters:
 
 - **License boundary:** Under EUC Score's published terms, the free non-commercial Community Subscription applies to producing EUC benchmarking content and sharing it publicly at no cost; organizations with either more than 50 PCs or users, OR more than $1 million USD in annual revenues conducting tests for commercial or End-User Computing product-related purposes require a paid Enterprise Subscription. Keep EUC Score out of production hosts, golden images, and `avd-landing-zone` templates.
-- **Evidence format:** Only redacted `C25` (`avd-benchmark-result/v1`) outputs produced by `Invoke-AvdBenchmark.ps1` and validated by `Test-AvdBenchmarkResult` are submitted to `avd-assess`.
+- **Evidence format:** Only redacted `C25` (`avd-benchmark-result/v2`) outputs produced by `Invoke-AvdBenchmark.ps1` and validated by `Test-AvdBenchmarkResult` are submitted to `avd-assess`.
 
 ## Four-Cloud & `Azure/FederalAVD` Alignment (`avd-ops` Decision 0052)
 
@@ -69,7 +69,7 @@ bash ./scripts/run-benchmark.sh --profile multisession-density --workload-class 
 - **Air-gapped offline artifact & VM-App bundle (`packaging/federalavd/`):** Build a SHA-256-verified staging bundle with `New-AvdBenchmarkOfflineBundle.ps1` and install/verify/uninstall cleanly on lab hosts with `Install-AvdBenchmarkGuest.ps1` (Windows PowerShell 5.1+, strictly ASCII).
 - **Hardened driver VM (`infra/driver-vm/main.bicep`):** `TrustedLaunch`/`ConfidentialVM`, `encryptionAtHost`, accelerated networking, optional `diskEncryptionSetResourceId`, `availabilityZone`, and `galleryImageVersionResourceId` for air-gapped images.
 
-## Contract C25 (`avd-benchmark-result/v1`) and Redaction Guard
+## Contract C25 (`avd-benchmark-result/v2`) and Redaction Guard
 
 Every result written by `Invoke-AvdBenchmark.ps1` is validated by `scripts/AvdBenchmark.psm1` (`Test-AvdBenchmarkResult`) before it touches disk:
 
