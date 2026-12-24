@@ -5,7 +5,7 @@
   "name": "avd-ops/avd-benchmark",
   "documentNamespace": "https://github.com/avd-ops/avd-benchmark/sbom/spdx-2.3",
   "creationInfo": {
-    "created": "2026-12-22T18:34:39Z",
+    "created": "2026-12-24T19:34:59Z",
     "creators": [
       "Organization: avd-ops",
       "Tool: avd-ops-sbom-generator-1.1.0"
@@ -150,9 +150,9 @@
       ]
     },
     {
-      "SPDXID": "SPDXRef-Package-avd-ops-avd-ops-main--636583d80597",
+      "SPDXID": "SPDXRef-Package-avd-ops-avd-ops-main--579d561ab6e3",
       "name": "avd-ops/avd-ops",
-      "versionInfo": "main (636583d80597)",
+      "versionInfo": "main (579d561ab6e3)",
       "downloadLocation": "https://github.com/avd-ops/avd-ops",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
@@ -162,7 +162,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/avd-ops/avd-ops@636583d805976b950acbd2b28c88bcb159135a58"
+          "referenceLocator": "pkg:github/avd-ops/avd-ops@579d561ab6e31aa2ffb881c1b62384de6c42bfe9"
         }
       ]
     }
@@ -209,7 +209,7 @@
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     },
     {
-      "spdxElementId": "SPDXRef-Package-avd-ops-avd-ops-main--636583d80597",
+      "spdxElementId": "SPDXRef-Package-avd-ops-avd-ops-main--579d561ab6e3",
       "relationshipType": "BUILD_DEPENDENCY_OF",
       "relatedSpdxElement": "SPDXRef-Package-avd-benchmark"
     }
