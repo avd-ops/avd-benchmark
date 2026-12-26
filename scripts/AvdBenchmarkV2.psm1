@@ -38,6 +38,8 @@ function Test-AvdV2ScratchSubpath {
     <#
     .SYNOPSIS
         Verifies a relative scratch subpath stays strictly inside %SystemDrive%\AvdBmTmp without traversal.
+    .PARAMETER Subpath
+        Relative scratch subpath to validate against traversal, UNC, or drive-letter prefixes.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Subpath)
@@ -53,6 +55,8 @@ function Test-AvdV2ScenarioBundle {
     <#
     .SYNOPSIS
         Validates a declarative v2 scenario bundle against primary-endpoint, cap, and path-confinement rules.
+    .PARAMETER Scenario
+        Scenario bundle object or hashtable to validate.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Scenario)
@@ -124,6 +128,10 @@ function Test-AvdV2ManifestProvenance {
     <#
     .SYNOPSIS
         Verifies every file in manifest.sha256.json exists, is not a reparse point, and matches its SHA-256 digest.
+    .PARAMETER RootPath
+        Root directory containing the staged files referenced by the manifest.
+    .PARAMETER ManifestPath
+        Path to the manifest.sha256.json file.
     #>
     [CmdletBinding()]
     param(
@@ -176,6 +184,18 @@ function Test-AvdV2GpuSku {
     <#
     .SYNOPSIS
         Validates VM, GPU, driver, Ephemeral OS cache compatibility, and NVIDIA 25-session GRID cap rules.
+    .PARAMETER VmSku
+        Target session host Azure VM SKU.
+    .PARAMETER GpuSku
+        Target GPU SKU or 'none'.
+    .PARAMETER OsDiskType
+        Session host OS disk type.
+    .PARAMETER DriverVmSku
+        Driver VM SKU driving the remote sessions.
+    .PARAMETER SessionsPerHost
+        Number of sessions assigned per session host.
+    .PARAMETER MultiHostTopology
+        Indicates multi-host scale-out when total sessions exceed single-host GPU caps.
     #>
     [CmdletBinding()]
     param(
@@ -218,6 +238,22 @@ function Get-AvdV2LatencyDecomposition {
     <#
     .SYNOPSIS
         Computes intra-host L_glass/L_guest, remoting L_wire, and drift-rate/half-RTT validity flags.
+    .PARAMETER DriverInputMs
+        Monotonic driver timestamp (ms) when input was injected.
+    .PARAMETER DriverGlassMs
+        Monotonic driver timestamp (ms) when the keyed READY beacon was observed on glass.
+    .PARAMETER GuestRecvMs
+        Monotonic guest timestamp (ms) when input was received.
+    .PARAMETER GuestReadyMs
+        Monotonic guest timestamp (ms) when guest work completed.
+    .PARAMETER PreCalibrationOffsetMs
+        Clock offset (ms) measured before the run.
+    .PARAMETER PostCalibrationOffsetMs
+        Clock offset (ms) measured after the run.
+    .PARAMETER RunDurationMinutes
+        Duration of the measurement window in minutes.
+    .PARAMETER HalfRttUncertaintyMs
+        Bound on half-RTT network uncertainty in milliseconds.
     #>
     [CmdletBinding()]
     param(
@@ -262,6 +298,12 @@ function New-AvdV2KeyedBeaconTag {
     <#
     .SYNOPSIS
         Generates a keyed truncated HMAC tag over (stepSeq, phaseFlag) for 16x16 luma beacon encoding.
+    .PARAMETER SessionKey
+        Per-session secret key (minimum 16 bytes).
+    .PARAMETER StepSeq
+        Non-negative monotonic step sequence number.
+    .PARAMETER PhaseFlag
+        Beacon phase identifier (START, INPUT_RECV, READY, or EVAL_DONE).
     #>
     [CmdletBinding()]
     param(
@@ -300,6 +342,16 @@ function Test-AvdV2KeyedBeaconTag {
     <#
     .SYNOPSIS
         Verifies keyed beacon HMAC tag and strict monotonic stepSeq progression.
+    .PARAMETER SessionKey
+        Per-session secret key (minimum 16 bytes).
+    .PARAMETER StepSeq
+        Current step sequence number.
+    .PARAMETER PhaseFlag
+        Beacon phase identifier.
+    .PARAMETER KeyedMacTag
+        Observed 16-character hexadecimal HMAC tag.
+    .PARAMETER PreviousStepSeq
+        Previous observed step sequence number for monotonicity verification.
     #>
     [CmdletBinding()]
     param(
@@ -324,6 +376,42 @@ function Test-AvdV2RunValidity {
     <#
     .SYNOPSIS
         Evaluates driver saturation, clock drift, SUT throttling/downgrades, and retry circuit-breaker gates.
+    .PARAMETER ExperimentMode
+        Experiment mode (FixedDensityAB, RampToKnee, or PreFlight).
+    .PARAMETER DriverVmSku
+        Driver VM SKU used to enforce resource saturation caps.
+    .PARAMETER DriverCpuPct
+        Observed driver CPU utilization percentage.
+    .PARAMETER DriverGpuDecodePct
+        Observed driver GPU video decode utilization percentage.
+    .PARAMETER DriverAvailMemoryMiB
+        Observed driver available memory in MiB.
+    .PARAMETER DriverEgressMbps
+        Observed driver NIC egress throughput in Mbps.
+    .PARAMETER SustainedSeconds
+        Duration in seconds that threshold breaches persisted.
+    .PARAMETER DriftRateMsPerMin
+        Measured monotonic clock drift rate in ms/min.
+    .PARAMETER HalfRttUncertaintyMs
+        Measured half-RTT clock uncertainty in ms.
+    .PARAMETER SutDiskUtilPct
+        Observed SUT disk utilization percentage.
+    .PARAMETER TestingStorage
+        Indicates whether the run intentionally tests storage saturation.
+    .PARAMETER CpuCreditsDepleted
+        Indicates whether SUT burstable CPU credits were depleted.
+    .PARAMETER TransportDowngraded
+        Indicates whether an unexpected remoting transport downgrade occurred.
+    .PARAMETER IntentionalTurnArm
+        Indicates whether the run intentionally tests a TURN relay arm.
+    .PARAMETER EncoderDowngraded
+        Indicates whether hardware graphics encoding fell back to software.
+    .PARAMETER ScratchCleanVerified
+        Indicates whether scratch purge succeeded prior to compute stop.
+    .PARAMETER ConsecutiveInvalidations
+        Count of consecutive invalidated runs.
+    .PARAMETER RetryCount
+        Current retry attempt count.
     #>
     [CmdletBinding()]
     param(
@@ -387,6 +475,20 @@ function Invoke-AvdV2StatisticalComparison {
     <#
     .SYNOPSIS
         Computes exact paired permutation (N >= 6) or Welch's t / Hedges' g / Cliff's delta with censoring checks.
+    .PARAMETER BaselineRuns
+        Per-run primary metric values for the baseline arm.
+    .PARAMETER TreatmentRuns
+        Per-run primary metric values for the treatment arm.
+    .PARAMETER Design
+        Statistical test design (PairedPermutation or WelchT).
+    .PARAMETER BaselineTimeoutRatePct
+        Step timeout percentage observed on the baseline arm.
+    .PARAMETER TreatmentTimeoutRatePct
+        Step timeout percentage observed on the treatment arm.
+    .PARAMETER BaselineCompletionRatePct
+        Step completion percentage observed on the baseline arm.
+    .PARAMETER TreatmentCompletionRatePct
+        Step completion percentage observed on the treatment arm.
     #>
     [CmdletBinding()]
     param(
@@ -481,6 +583,8 @@ function Protect-AvdV2RunRedaction {
     <#
     .SYNOPSIS
         Fail-closed in-batch redaction scanner verifying zero PII, GUIDs, SIDs, UNC paths, or tokens leave the RG.
+    .PARAMETER RunObject
+        Run bundle object or JSON string to scan for sensitive patterns.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)]$RunObject)
@@ -516,6 +620,20 @@ function ConvertTo-AvdV2EstateProjection {
     <#
     .SYNOPSIS
         Projects a redacted AVD run into the 7-QI source: estate privacy envelope (Decision 0035 / 0039).
+    .PARAMETER VmSku
+        Session host VM SKU.
+    .PARAMETER OsImage
+        Session host OS image identifier.
+    .PARAMETER ProfileStorageSku
+        FSLogix profile storage SKU.
+    .PARAMETER ProfileAuth
+        Profile share authentication method.
+    .PARAMETER NetworkEgress
+        Network egress path.
+    .PARAMETER SampleHostsBand
+        Banded host count ('3-9' or higher).
+    .PARAMETER SampleSessionsBand
+        Banded session count ('10-25' or higher).
     #>
     [CmdletBinding()]
     param(
@@ -551,6 +669,10 @@ function Get-AvdV2CloudProfile {
     <#
     .SYNOPSIS
         Loads one of the four FederalAVD cloud profiles (commercial, usgov, ussec, usnat) from contracts/cloud-profiles.json.
+    .PARAMETER Cloud
+        Target Azure cloud profile identifier.
+    .PARAMETER HostPoolManagement
+        Host pool management mode (standard, automated, or external).
     #>
     [CmdletBinding()]
     param(
@@ -851,7 +973,41 @@ function ConvertFrom-FederalAvdHandoff {
 function New-AvdV2OfflineRunBundle {
     <#
     .SYNOPSIS
-        Builds a deterministic, redacted avd-benchmark-run/v2 fixture bundle aligned with cloud and FederalAVD posture.
+        Builds a deterministic, redacted euc-benchmark-run/v2 fixture bundle aligned with cloud and FederalAVD posture.
+    .PARAMETER ScenarioId
+        Canonical scenario identifier.
+    .PARAMETER Cloud
+        Target Azure cloud profile (commercial, usgov, ussec, or usnat).
+    .PARAMETER VmSku
+        Session host VM SKU.
+    .PARAMETER Vcpu
+        Session host vCPU count.
+    .PARAMETER MemoryGiB
+        Session host memory in GiB.
+    .PARAMETER OsDiskType
+        Session host OS disk type.
+    .PARAMETER Mode
+        Execution mode (OfflineFixture, SandboxBatch, or ExternalAttach).
+    .PARAMETER FederalAvdHandoff
+        Optional FederalAVD handoff JSON string, hashtable, or object.
+    .PARAMETER Platform
+        Hosting platform identifier (closed enum or x-* extension, excluding remoting protocols).
+    .PARAMETER RemotingProtocol
+        Remoting protocol identifier (rdp-shortpath, rdp-turn, rdp-tcp, hdx, blast, dcv, local-console, or x-*).
+    .PARAMETER ClientDescriptor
+        Optional clientDescriptor dictionary (product, version, osPlatform, decodePath).
+    .PARAMETER Capabilities
+        Optional capabilities dictionary of boolean observability flags.
+    .PARAMETER Covariates
+        Optional covariates dictionary (region, driverNetworkPlacement, sessionModel, billingModel, licensingBasis, priceAsOfUtc).
+    .PARAMETER BatchId
+        Batch identifier stamped on the bundle.
+    .PARAMETER TelemetryIntegrity
+        Optional telemetryIntegrity dictionary (dailyCapTruncated, ingestionFlushComplete, allLogsUsed).
+    .PARAMETER LifecycleAttestation
+        Optional lifecycleAttestation dictionary (tornDownClean, residualMetersZero, goBatchApproved, tPlus3Reconciled).
+    .PARAMETER RedactedArtifactSha256
+        64-character lowercase SHA-256 hex digest of the redacted in-batch artifact bundle.
     #>
     [CmdletBinding()]
     param(
@@ -879,7 +1035,38 @@ function New-AvdV2OfflineRunBundle {
         [string]$Mode = 'OfflineFixture',
 
         [Parameter()]
-        $FederalAvdHandoff = $null
+        $FederalAvdHandoff = $null,
+
+        [Parameter()]
+        [ValidatePattern('^(?:avd|windows365|citrix-daas|omnissa-horizon|parallels-ras|local|x-[a-z0-9][a-z0-9-]{1,46})$')]
+        [string]$Platform = 'avd',
+
+        [Parameter()]
+        [ValidatePattern('^(?:rdp-shortpath|rdp-turn|rdp-tcp|hdx|blast|dcv|local-console|x-[a-z0-9][a-z0-9-]{1,46})$')]
+        [string]$RemotingProtocol = 'rdp-shortpath',
+
+        [Parameter()]
+        [System.Collections.IDictionary]$ClientDescriptor = $null,
+
+        [Parameter()]
+        [System.Collections.IDictionary]$Capabilities = $null,
+
+        [Parameter()]
+        [System.Collections.IDictionary]$Covariates = $null,
+
+        [Parameter()]
+        [ValidatePattern('^[a-z0-9][a-z0-9._-]{2,63}$')]
+        [string]$BatchId = 'b20261226-0000-fixture',
+
+        [Parameter()]
+        [System.Collections.IDictionary]$TelemetryIntegrity = $null,
+
+        [Parameter()]
+        [System.Collections.IDictionary]$LifecycleAttestation = $null,
+
+        [Parameter()]
+        [ValidatePattern('^[0-9a-f]{64}$')]
+        [string]$RedactedArtifactSha256 = ('a' * 64)
     )
 
     $descriptor = if ($null -ne $FederalAvdHandoff) {
@@ -917,23 +1104,115 @@ function New-AvdV2OfflineRunBundle {
     $dateCompact = $dateStr.Replace('-', '')
     $cloudId = [string]$descriptor.CloudProfile.id
     $manifestHash = ('0' * 64)
-    $rawHash = ('a' * 64)
+
+    $resolvedClientDescriptor = if ($null -ne $ClientDescriptor) {
+        $cd = [ordered]@{}
+        foreach ($k in $ClientDescriptor.Keys) { $cd[[string]$k] = $ClientDescriptor[$k] }
+        $cd
+    } else {
+        [ordered]@{
+            product    = 'windows-app'
+            version    = '2.0.0'
+            osPlatform = 'windows'
+            decodePath = if ($ScenarioId -eq 'gpu-remoting-ux') { 'hardware' } else { 'software' }
+        }
+    }
+
+    $resolvedCapabilities = if ($null -ne $Capabilities) {
+        $cap = [ordered]@{}
+        foreach ($k in $Capabilities.Keys) { $cap[[string]$k] = [bool]$Capabilities[$k] }
+        $cap
+    } else {
+        [ordered]@{
+            guestPerfMon           = $true
+            guestEventLogs         = $true
+            controlPlaneTelemetry  = $true
+            clockCalibration       = $true
+            hostTenancyVisibility  = ($Platform -in @('avd', 'local'))
+            systemPrivilegeStaging = ([string]$descriptor.HostPoolManagement -ne 'external')
+        }
+    }
+
+    $defaultRegion = switch ($cloudId) {
+        'usgov' { 'usgovvirginia' }
+        'ussec' { 'ussecwest' }
+        'usnat' { 'usnateast' }
+        default { 'eastus2' }
+    }
+    $resolvedCovariates = if ($null -ne $Covariates) {
+        $cov = [ordered]@{}
+        foreach ($k in $Covariates.Keys) { $cov[[string]$k] = $Covariates[$k] }
+        $cov
+    } else {
+        [ordered]@{
+            region                 = $defaultRegion
+            driverNetworkPlacement = 'in-vnet-single-az'
+            sessionModel           = 'pooled-multisession'
+            billingModel           = 'payg-hourly'
+            licensingBasis         = 'avd-per-user-access'
+            priceAsOfUtc           = "${dateStr}T00:00:00Z"
+        }
+    }
+
+    $resolvedTelemetryIntegrity = if ($null -ne $TelemetryIntegrity) {
+        $ti = [ordered]@{}
+        foreach ($k in $TelemetryIntegrity.Keys) { $ti[[string]$k] = [bool]$TelemetryIntegrity[$k] }
+        $ti
+    } else {
+        [ordered]@{
+            dailyCapTruncated      = $false
+            ingestionFlushComplete = $true
+            allLogsUsed            = $false
+        }
+    }
+
+    $resolvedLifecycleAttestation = if ($null -ne $LifecycleAttestation) {
+        $la = [ordered]@{}
+        foreach ($k in $LifecycleAttestation.Keys) { $la[[string]$k] = [bool]$LifecycleAttestation[$k] }
+        $la
+    } else {
+        [ordered]@{
+            tornDownClean      = $true
+            residualMetersZero = $true
+            goBatchApproved    = ($Mode -ne 'OfflineFixture')
+            tPlus3Reconciled   = $false
+        }
+    }
+
+    $corr = [ordered]@{
+        driftRateMsPerMin    = 0.12
+        halfRttUncertaintyMs = 3.5
+        wireAttributionValid = $true
+        lGlassMs             = [ordered]@{ n = 60; p50 = 62; p90 = 84; p95 = 92; p99 = 110 }
+        lGuestMs             = [ordered]@{ n = 60; p50 = 28; p90 = 40; p95 = 46; p99 = 58 }
+        lWireMs              = [ordered]@{ n = 60; p50 = 34; p90 = 44; p95 = 46; p99 = 52 }
+        inputDelayMs         = [ordered]@{ n = 60; p50 = 22; p90 = 36; p95 = 44; p99 = 61 }
+    }
+    if ($ScenarioId -eq 'gpu-remoting-ux') {
+        $corr['clientDecodedFps'] = [ordered]@{ n = 60; p50 = 30.0; p90 = 30.0; p95 = 30.0; p99 = 30.0 }
+    }
 
     $bundle = [ordered]@{
-        schema             = 'avd-benchmark-run/v2'
-        runId              = "bmv2-$dateCompact-$ScenarioId-$cloudId"
-        date               = $dateStr
-        mode               = $Mode
-        source             = 'fixture'
-        platform           = 'avd'
-        cloud              = $cloudId
-        airGapped          = [bool]$descriptor.AirGapped
-        hostPoolManagement = [string]$descriptor.HostPoolManagement
-        topologyMode       = [string]$descriptor.TopologyMode
-        identitySolution   = [string]$descriptor.IdentitySolution
-        securityPosture    = $descriptor.SecurityPosture
-        remotingProtocol   = 'rdp-shortpath'
-        scenario           = [ordered]@{
+        schema               = 'euc-benchmark-run/v2'
+        runId                = "bmv2-$dateCompact-$ScenarioId-$cloudId"
+        date                 = $dateStr
+        mode                 = $Mode
+        source               = 'fixture'
+        platform             = $Platform
+        cloud                = $cloudId
+        airGapped            = [bool]$descriptor.AirGapped
+        hostPoolManagement   = [string]$descriptor.HostPoolManagement
+        topologyMode         = [string]$descriptor.TopologyMode
+        identitySolution     = [string]$descriptor.IdentitySolution
+        securityPosture      = $descriptor.SecurityPosture
+        remotingProtocol     = $RemotingProtocol
+        clientDescriptor     = $resolvedClientDescriptor
+        capabilities         = $resolvedCapabilities
+        covariates           = $resolvedCovariates
+        batchId              = $BatchId
+        telemetryIntegrity   = $resolvedTelemetryIntegrity
+        lifecycleAttestation = $resolvedLifecycleAttestation
+        scenario             = [ordered]@{
             scenarioId     = $ScenarioId
             version        = '1.0.0'
             workloadClass  = 'medium'
@@ -941,7 +1220,7 @@ function New-AvdV2OfflineRunBundle {
             arm            = 'single'
             manifestSha256 = $manifestHash
         }
-        hardwareDescriptor = [ordered]@{
+        hardwareDescriptor   = [ordered]@{
             vmSku                  = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.VmSku)) { [string]$descriptor.VmSku } else { $VmSku }
             vcpu                   = $Vcpu
             memoryGiB              = $MemoryGiB
@@ -951,24 +1230,16 @@ function New-AvdV2OfflineRunBundle {
             gpuDriverMode          = if ($ScenarioId -eq 'gpu-remoting-ux') { 'extension' } else { 'none' }
             graphicsEncodingPolicy = if ($ScenarioId -eq 'gpu-remoting-ux') { 'avc444-hw' } else { 'cpu-default' }
         }
-        middleware         = $descriptor.Middleware
-        driverTopology     = [ordered]@{
+        middleware           = $descriptor.Middleware
+        driverTopology       = [ordered]@{
             driverVmSku         = 'Standard_D4s_v5'
             driverCount         = 1
             sessionsPerDriverVm = 1
             singleAz            = $true
             mockSidecarVmSku    = 'Standard_D2s_v5'
         }
-        correlation        = [ordered]@{
-            driftRateMsPerMin    = 0.12
-            halfRttUncertaintyMs = 3.5
-            wireAttributionValid = $true
-            lGlassMs             = [ordered]@{ n = 60; p50 = 62; p90 = 84; p95 = 92; p99 = 110 }
-            lGuestMs             = [ordered]@{ n = 60; p50 = 28; p90 = 40; p95 = 46; p99 = 58 }
-            lWireMs              = [ordered]@{ n = 60; p50 = 34; p90 = 44; p95 = 46; p99 = 52 }
-            inputDelayMs         = [ordered]@{ n = 60; p50 = 22; p90 = 36; p95 = 44; p99 = 61 }
-        }
-        evaluator          = [ordered]@{
+        correlation          = $corr
+        evaluator            = [ordered]@{
             attemptedSteps        = 60
             completedSteps        = 60
             timedOutSteps         = 0
@@ -977,15 +1248,15 @@ function New-AvdV2OfflineRunBundle {
             partialScore          = 1.0
             censoringApplied      = $false
         }
-        validity           = [ordered]@{
+        validity             = [ordered]@{
             status                = 'valid'
             reasons               = @()
             retryCount            = 0
             circuitBreakerTripped = $false
         }
-        redaction          = [ordered]@{
-            inBatchScannerRan = $true
-            rawArtifactSha256 = $rawHash
+        redaction            = [ordered]@{
+            inBatchScannerRan      = $true
+            redactedArtifactSha256 = $RedactedArtifactSha256
         }
     }
 
@@ -994,6 +1265,132 @@ function New-AvdV2OfflineRunBundle {
         throw "v2 run bundle failed in-batch redaction scan: $($scan.Violations -join ', ')"
     }
     return $bundle
+}
+
+function Get-AvdV2BundleFieldInternal {
+    param(
+        [AllowNull()]$Object,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return $prop.Value }
+    return $null
+}
+
+function Test-AvdV2CapabilityComparability {
+    <#
+    .SYNOPSIS
+        Fail-closed gate verifying both baseline and treatment arms support and validly collected a metric.
+    .DESCRIPTION
+        Enforces the cross-platform capability comparability gate so comparative claims on any
+        metric fail closed unless both BaselineBundle and TreatmentBundle declare active
+        capabilities and valid collection state for that metric.
+    .PARAMETER BaselineBundle
+        Baseline euc-benchmark-run/v2 bundle dictionary or object.
+    .PARAMETER TreatmentBundle
+        Treatment euc-benchmark-run/v2 bundle dictionary or object.
+    .PARAMETER Metric
+        Metric identifier being compared (lGlassMs, lGuestMs, lWireMs, inputDelayMs, clientDecodedFps, or controlPlane).
+    .PARAMETER ThrowOnFailure
+        Throw an exception when the comparability gate fails.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$BaselineBundle,
+        [Parameter(Mandatory)]$TreatmentBundle,
+        [Parameter(Mandatory)]
+        [ValidateSet('lGlassMs', 'lGuestMs', 'lWireMs', 'inputDelayMs', 'clientDecodedFps', 'controlPlane')]
+        [string]$Metric,
+        [switch]$ThrowOnFailure
+    )
+
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $arms = @(
+        @{ Label = 'baseline'; Bundle = $BaselineBundle },
+        @{ Label = 'treatment'; Bundle = $TreatmentBundle }
+    )
+
+    foreach ($arm in $arms) {
+        $label = $arm.Label
+        $b = $arm.Bundle
+        $caps = Get-AvdV2BundleFieldInternal -Object $b -Name 'capabilities'
+        if ($null -eq $caps) {
+            $reasons.Add("${label}: missing capabilities block.")
+            continue
+        }
+
+        $validity = Get-AvdV2BundleFieldInternal -Object $b -Name 'validity'
+        if ($null -ne $validity) {
+            $status = [string](Get-AvdV2BundleFieldInternal -Object $validity -Name 'status')
+            if ($status -and $status -ne 'valid') {
+                $reasons.Add("${label}: validity.status is '$status' (expected 'valid').")
+            }
+        }
+
+        $corr = Get-AvdV2BundleFieldInternal -Object $b -Name 'correlation'
+        switch ($Metric) {
+            { $_ -in @('lGuestMs', 'inputDelayMs') } {
+                $hasGuest = [bool](Get-AvdV2BundleFieldInternal -Object $caps -Name 'guestPerfMon')
+                if (-not $hasGuest) {
+                    $reasons.Add("${label}: capabilities.guestPerfMon is false for '$Metric'.")
+                }
+                $mVal = Get-AvdV2BundleFieldInternal -Object $corr -Name $Metric
+                if ($null -eq $mVal) {
+                    $reasons.Add("${label}: correlation.$Metric is missing.")
+                }
+            }
+            'lWireMs' {
+                if (-not [bool](Get-AvdV2BundleFieldInternal -Object $caps -Name 'guestPerfMon')) {
+                    $reasons.Add("${label}: capabilities.guestPerfMon is false for 'lWireMs'.")
+                }
+                if (-not [bool](Get-AvdV2BundleFieldInternal -Object $caps -Name 'clockCalibration')) {
+                    $reasons.Add("${label}: capabilities.clockCalibration is false for 'lWireMs'.")
+                }
+                if (-not [bool](Get-AvdV2BundleFieldInternal -Object $corr -Name 'wireAttributionValid')) {
+                    $reasons.Add("${label}: correlation.wireAttributionValid is false for 'lWireMs'.")
+                }
+                $mVal = Get-AvdV2BundleFieldInternal -Object $corr -Name 'lWireMs'
+                if ($null -eq $mVal) {
+                    $reasons.Add("${label}: correlation.lWireMs is missing.")
+                }
+            }
+            'lGlassMs' {
+                if (-not [bool](Get-AvdV2BundleFieldInternal -Object $caps -Name 'clockCalibration')) {
+                    $reasons.Add("${label}: capabilities.clockCalibration is false for 'lGlassMs'.")
+                }
+                $mVal = Get-AvdV2BundleFieldInternal -Object $corr -Name 'lGlassMs'
+                if ($null -eq $mVal) {
+                    $reasons.Add("${label}: correlation.lGlassMs is missing.")
+                }
+            }
+            'clientDecodedFps' {
+                $mVal = Get-AvdV2BundleFieldInternal -Object $corr -Name 'clientDecodedFps'
+                if ($null -eq $mVal) {
+                    $reasons.Add("${label}: correlation.clientDecodedFps is missing.")
+                }
+            }
+            'controlPlane' {
+                if (-not [bool](Get-AvdV2BundleFieldInternal -Object $caps -Name 'controlPlaneTelemetry')) {
+                    $reasons.Add("${label}: capabilities.controlPlaneTelemetry is false for 'controlPlane'.")
+                }
+            }
+        }
+    }
+
+    $result = [pscustomobject]@{
+        Comparable = ($reasons.Count -eq 0)
+        Metric     = $Metric
+        Reasons    = @($reasons)
+    }
+    if (-not $result.Comparable -and $ThrowOnFailure) {
+        throw "Capability comparability gate failed for '$Metric': $($result.Reasons -join '; ')"
+    }
+    return $result
 }
 
 Export-ModuleMember -Function @(
@@ -1010,5 +1407,6 @@ Export-ModuleMember -Function @(
     'ConvertTo-AvdV2EstateProjection',
     'Get-AvdV2CloudProfile',
     'ConvertFrom-FederalAvdHandoff',
-    'New-AvdV2OfflineRunBundle'
+    'New-AvdV2OfflineRunBundle',
+    'Test-AvdV2CapabilityComparability'
 )

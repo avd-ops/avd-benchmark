@@ -262,7 +262,7 @@ Describe 'Invoke-AvdV2StatisticalComparison' {
 Describe 'Protect-AvdV2RunRedaction & ConvertTo-AvdV2EstateProjection' {
     It 'passes sanitized records and flags all sensitive pattern classes' {
         $cleanObj = [pscustomobject]@{
-            schema = 'avd-benchmark-run/v2'
+            schema = 'euc-benchmark-run/v2'
             target = @{ platform = 'avd'; vmSku = 'Standard_NV8ads_V710_v5' }
         }
         (Protect-AvdV2RunRedaction -RunObject $cleanObj).Passed | Should -BeTrue
@@ -535,13 +535,29 @@ Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
         (ConvertFrom-FederalAvdHandoff -Handoff $opsNoStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS').ProfileStorageSku | Should -Be 'none'
     }
 
-    It 'builds a redacted v2 offline run bundle and catches sovereign endpoints in redaction scan' {
+    It 'builds a redacted euc-benchmark-run/v2 offline run bundle and catches sovereign endpoints in redaction scan' {
         $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
-        $bundle.schema | Should -Be 'avd-benchmark-run/v2'
+        $bundle.schema | Should -Be 'euc-benchmark-run/v2'
         $bundle.cloud | Should -Be 'ussec'
         $bundle.airGapped | Should -BeTrue
         $bundle.source | Should -Be 'fixture'
+        $bundle.redaction.inBatchScannerRan | Should -BeTrue
+        $bundle.redaction.redactedArtifactSha256 | Should -Match '^[0-9a-f]{64}$'
+        $bundle.redaction.Contains('rawArtifactSha256') | Should -BeFalse
+        $bundle.clientDescriptor.product | Should -Not -BeNullOrEmpty
+        $bundle.clientDescriptor.decodePath | Should -Be 'hardware'
+        $bundle.capabilities.clockCalibration | Should -BeTrue
+        $bundle.capabilities.guestPerfMon | Should -BeTrue
+        $bundle.covariates.region | Should -Be 'ussecwest'
+        $bundle.covariates.driverNetworkPlacement | Should -Be 'in-vnet-single-az'
         (Protect-AvdV2RunRedaction -RunObject $bundle).Passed | Should -BeTrue
+
+        $arm2 = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
+        (Test-AvdV2CapabilityComparability -BaselineBundle $bundle -TreatmentBundle $arm2 -Metric 'lWireMs').Comparable | Should -BeTrue
+        $arm2.capabilities.clockCalibration = $false
+        $cmp = Test-AvdV2CapabilityComparability -BaselineBundle $bundle -TreatmentBundle $arm2 -Metric 'lWireMs'
+        $cmp.Comparable | Should -BeFalse
+        { Test-AvdV2CapabilityComparability -BaselineBundle $bundle -TreatmentBundle $arm2 -Metric 'lWireMs' -ThrowOnFailure } | Should -Throw
 
         foreach ($suffix in @(
             'acct.file.core.usgovcloudapi.net',

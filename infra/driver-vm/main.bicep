@@ -59,9 +59,107 @@ param enableBootDiagnostics bool = true
 @description('Resource tags applied to the driver VM and NIC.')
 param tags object = {}
 
+@description('Optional sandbox batch identifier (avd-bm-batch-*) for driver fleet tagging and KV correlation.')
+param batchId string = ''
+
+@allowed([1])
+@description('Interactive sessions per driver VM; strictly 1 per console desktop.')
+param sessionsPerDriverVm int = 1
+
+@minValue(1)
+@maxValue(100)
+@description('1-based index of this driver VM inside the batch fleet.')
+param driverIndex int = 1
+
+@description('Optional ephemeral batch Key Vault name used for driver auto-logon secret and mTLS CA.')
+param batchKeyVaultName string = ''
+
+@description('Optional Key Vault secret name holding the disposable bmdriver bootstrap password.')
+param batchKeyVaultSecretName string = ''
+
+@description('Deploy and attach a hardened batch NSG denying Internet inbound/outbound on the driver NIC.')
+param enableNsg bool = false
+
+@description('Private source CIDR prefixes (e.g., 10.x) permitted inbound when enableNsg is true.')
+param nsgAllowedSourcePrefixes array = []
+
 var useGalleryImage = !empty(galleryImageVersionResourceId)
 var useCmk = !empty(diskEncryptionSetResourceId)
 var useZone = !empty(availabilityZone)
+
+var keyVaultDnsSuffix = environment().suffixes.keyvaultDns
+var normalizedKvSuffix = startsWith(keyVaultDnsSuffix, '.') ? keyVaultDnsSuffix : '.${keyVaultDnsSuffix}'
+var keyVaultUri = !empty(batchKeyVaultName) ? 'https://${batchKeyVaultName}${normalizedKvSuffix}' : ''
+var keyVaultSecretUri = (!empty(batchKeyVaultName) && !empty(batchKeyVaultSecretName)) ? '${keyVaultUri}/secrets/${batchKeyVaultSecretName}' : ''
+
+var batchMetadataTags = !empty(batchId)
+  ? {
+      batchId: batchId
+      driverIndex: string(driverIndex)
+      sessionsPerDriverVm: string(sessionsPerDriverVm)
+    }
+  : {}
+var effectiveTags = union(tags, batchMetadataTags)
+
+var nsgAllowInboundRules = !empty(nsgAllowedSourcePrefixes)
+  ? [
+      {
+        name: 'AllowBatchPrivateInbound'
+        properties: {
+          priority: 100
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefixes: nsgAllowedSourcePrefixes
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRange: '*'
+        }
+      }
+    ]
+  : []
+
+var nsgBaseRules = [
+  {
+    name: 'DenyInternetInbound'
+    properties: {
+      priority: 4096
+      direction: 'Inbound'
+      access: 'Deny'
+      protocol: '*'
+      sourceAddressPrefix: 'Internet'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '*'
+      destinationPortRange: '*'
+    }
+  }
+  {
+    name: 'AllowVnetOutbound'
+    properties: {
+      priority: 200
+      direction: 'Outbound'
+      access: 'Allow'
+      protocol: '*'
+      sourceAddressPrefix: 'VirtualNetwork'
+      sourcePortRange: '*'
+      destinationAddressPrefix: 'VirtualNetwork'
+      destinationPortRange: '*'
+    }
+  }
+  {
+    name: 'DenyInternetOutbound'
+    properties: {
+      priority: 4096
+      direction: 'Outbound'
+      access: 'Deny'
+      protocol: '*'
+      sourceAddressPrefix: '*'
+      sourcePortRange: '*'
+      destinationAddressPrefix: 'Internet'
+      destinationPortRange: '*'
+    }
+  }
+]
 
 var imageRef = useGalleryImage
   ? {
@@ -98,12 +196,22 @@ var securityProfile = securityType == 'Standard'
       }
     }
 
+resource driverNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = if (enableNsg) {
+  name: '${vmName}-nsg'
+  location: location
+  tags: effectiveTags
+  properties: {
+    securityRules: concat(nsgAllowInboundRules, nsgBaseRules)
+  }
+}
+
 resource nic 'Microsoft.Network/networkInterfaces@2023-11-01' = {
   name: '${vmName}-nic'
   location: location
-  tags: tags
+  tags: effectiveTags
   properties: {
     enableAcceleratedNetworking: acceleratedNetworking
+    networkSecurityGroup: enableNsg ? { id: driverNsg.id } : null
     ipConfigurations: [
       {
         name: 'ipconfig1'
@@ -121,7 +229,7 @@ resource nic 'Microsoft.Network/networkInterfaces@2023-11-01' = {
 resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
   name: vmName
   location: location
-  tags: tags
+  tags: effectiveTags
   zones: useZone ? [availabilityZone] : null
   identity: {
     type: 'SystemAssigned'
@@ -165,5 +273,10 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
 
 output driverPrincipalId string = vm.identity.principalId
 output driverVmId string = vm.id
+output driverNicId string = nic.id
 output securityType string = securityType
 output encryptionAtHostEnabled bool = encryptionAtHost
+output sessionsPerDriverVm int = sessionsPerDriverVm
+output keyVaultUri string = keyVaultUri
+output keyVaultSecretUri string = keyVaultSecretUri
+output keyVaultDnsSuffix string = keyVaultDnsSuffix

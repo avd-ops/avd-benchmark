@@ -1475,7 +1475,7 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
         }
     }
 
-    It 'Leaves pinned and deferred files untouched (benchmark-run-v2, benchmark-result, PINS.json, sbom.spdx.json)' {
+    It 'Leaves pinned and deferred files untouched (benchmark-result, PINS.json, sbom.spdx.json)' {
         $pins = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'PINS.json')
         $pins['release'] | Should -Be 'v5.5.0'
         $schemaRel = $pins['artifacts']['schema']
@@ -1483,7 +1483,6 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
         $actualSchemaHash | Should -Be $pins['hashes'][$schemaRel]
 
         $protected = @(
-            'contracts/benchmark-run-v2.schema.json',
             'contracts/benchmark-result.schema.json',
             'PINS.json',
             'sbom.spdx.json'

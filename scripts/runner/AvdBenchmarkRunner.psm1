@@ -3190,6 +3190,379 @@ Optional repository root directory containing contracts/runner-assignable-roles.
     }
 }
 
+function New-RunnerEucBenchmarkRunBundle {
+
+<#
+.SYNOPSIS
+Runs allowlist-first archive redaction and emits a schema-validated euc-benchmark-run/v2 bundle.
+
+.DESCRIPTION
+Invokes Invoke-RunnerArchiveRedaction over SourceDirectory into OutputDirectory, stamps
+redactedArtifactSha256 alongside batchId, telemetryIntegrity, and lifecycleAttestation,
+verifies final UTF-8 bytes without mutating serialized hashes or fields (failing closed on
+any unredacted secret, Bearer token, raw-media key, or identifier), validates against
+contracts/benchmark-run-v2.schema.json with Test-RunnerJsonSchema -ThrowOnError, and writes
+<RunId>.euc-v2.json inside OutputDirectory.
+
+.PARAMETER SourceDirectory
+Input directory containing raw run artifacts and/or nested archives.
+
+.PARAMETER OutputDirectory
+Target directory where redacted files and <RunId>.euc-v2.json are written.
+
+.PARAMETER RunId
+Run bundle identifier matching ^bmv2-[0-9]{8}-[a-z0-9-]{3,64}$.
+
+.PARAMETER BatchId
+Immutable batch identifier matching ^[a-z0-9][a-z0-9._-]{2,63}$.
+
+.PARAMETER Mode
+Run execution mode (OfflineFixture, SandboxBatch, or ExternalAttach).
+
+.PARAMETER Source
+Origin source classification (sandbox, lab, estate, or fixture).
+
+.PARAMETER Platform
+Target platform identifier (closed enum or x-* extension, excluding remoting protocols).
+
+.PARAMETER RemotingProtocol
+Remoting protocol identifier (rdp-shortpath, rdp-turn, rdp-tcp, hdx, blast, dcv, local-console, or x-*).
+
+.PARAMETER ClientDescriptor
+Dictionary describing the client product, version, osPlatform, and decodePath.
+
+.PARAMETER Capabilities
+Dictionary of six boolean capability flags declaring observable telemetry channels.
+
+.PARAMETER Covariates
+Dictionary of experimental covariates (region, driverNetworkPlacement, sessionModel, billingModel, licensingBasis, priceAsOfUtc).
+
+.PARAMETER Scenario
+Scenario descriptor dictionary (scenarioId, version, workloadClass, experimentMode, manifestSha256).
+
+.PARAMETER HardwareDescriptor
+Hardware descriptor dictionary (vmSku, vcpu, memoryGiB, osDiskType, gpuSku, gpuVendor, gpuDriverMode, graphicsEncodingPolicy).
+
+.PARAMETER Middleware
+Middleware descriptor dictionary (profileManager, appDelivery, osOptimizer, securityStack, exclusionScope).
+
+.PARAMETER DriverTopology
+Driver topology dictionary (driverVmSku, driverCount, sessionsPerDriverVm, singleAz, mockSidecarVmSku).
+
+.PARAMETER Correlation
+Dual-ended correlation metrics dictionary (driftRateMsPerMin, halfRttUncertaintyMs, wireAttributionValid, and optional distributions).
+
+.PARAMETER Evaluator
+Execution-based state evaluator summary dictionary.
+
+.PARAMETER Validity
+Run validity summary dictionary (status, reasons, retryCount).
+
+.PARAMETER TelemetryIntegrity
+Telemetry integrity attestation dictionary (dailyCapTruncated, ingestionFlushComplete, allLogsUsed).
+
+.PARAMETER LifecycleAttestation
+Batch lifecycle attestation dictionary (tornDownClean, residualMetersZero, goBatchApproved, tPlus3Reconciled).
+
+.PARAMETER Cloud
+Optional cloud profile identifier (commercial, usgov, ussec, or usnat).
+
+.PARAMETER AirGapped
+Optional boolean indicating air-gapped cloud execution.
+
+.PARAMETER HostPoolManagement
+Optional host pool management model (standard, automated, or external).
+
+.PARAMETER TopologyMode
+Optional subscription topology mode (single-subscription or multi-subscription).
+
+.PARAMETER IdentitySolution
+Optional identity solution identifier.
+
+.PARAMETER SecurityPosture
+Optional security posture dictionary.
+
+.PARAMETER ExtraKnownValues
+Optional list of additional sensitive literal strings to fail closed on if present.
+
+.PARAMETER RepoRoot
+Optional repository root directory containing contracts/benchmark-run-v2.schema.json.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SourceDirectory,
+
+        [Parameter(Mandatory)]
+        [string]$OutputDirectory,
+
+        [Parameter(Mandatory)]
+        [string]$RunId,
+
+        [Parameter(Mandatory)]
+        [string]$BatchId,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('OfflineFixture', 'SandboxBatch', 'ExternalAttach')]
+        [string]$Mode,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('sandbox', 'lab', 'estate', 'fixture')]
+        [string]$Source,
+
+        [Parameter(Mandatory)]
+        [string]$Platform,
+
+        [Parameter(Mandatory)]
+        [string]$RemotingProtocol,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$ClientDescriptor,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Capabilities,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Covariates,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Scenario,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$HardwareDescriptor,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Middleware,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$DriverTopology,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Correlation,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Evaluator,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Validity,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$TelemetryIntegrity,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$LifecycleAttestation,
+
+        [string]$Cloud = '',
+
+        [Nullable[bool]]$AirGapped = $null,
+
+        [string]$HostPoolManagement = '',
+
+        [string]$TopologyMode = '',
+
+        [string]$IdentitySolution = '',
+
+        [System.Collections.IDictionary]$SecurityPosture = $null,
+
+        [string[]]$ExtraKnownValues = @(),
+
+        [string]$RepoRoot = ''
+    )
+
+    if ($RunId -notmatch '\A[A-Za-z0-9._-]{3,128}\z') {
+        throw "Invalid RunId '$RunId' (expected safe filename token)."
+    }
+
+    $archiveRes = Invoke-RunnerArchiveRedaction `
+        -SourceDirectory $SourceDirectory `
+        -OutputDirectory $OutputDirectory `
+        -ExtraKnownValues $ExtraKnownValues
+
+    $redaction = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $redaction['inBatchScannerRan'] = $true
+    $redaction['redactedArtifactSha256'] = [string]$archiveRes.BundleSha256
+
+    $dateStr = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    $bundle = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $bundle['schema'] = 'euc-benchmark-run/v2'
+    $bundle['runId'] = $RunId
+    $bundle['date'] = $dateStr
+    $bundle['mode'] = $Mode
+    $bundle['source'] = $Source
+    $bundle['platform'] = $Platform
+    if (-not [string]::IsNullOrWhiteSpace($Cloud)) {
+        $bundle['cloud'] = $Cloud
+    }
+    if ($null -ne $AirGapped) {
+        $bundle['airGapped'] = [bool]$AirGapped
+    }
+    if (-not [string]::IsNullOrWhiteSpace($HostPoolManagement)) {
+        $bundle['hostPoolManagement'] = $HostPoolManagement
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TopologyMode)) {
+        $bundle['topologyMode'] = $TopologyMode
+    }
+    if (-not [string]::IsNullOrWhiteSpace($IdentitySolution)) {
+        $bundle['identitySolution'] = $IdentitySolution
+    }
+    if ($null -ne $SecurityPosture) {
+        $bundle['securityPosture'] = Copy-RunnerJsonValueInternal -Value $SecurityPosture
+    }
+    $bundle['remotingProtocol'] = $RemotingProtocol
+    $bundle['clientDescriptor'] = Copy-RunnerJsonValueInternal -Value $ClientDescriptor
+    $bundle['capabilities'] = Copy-RunnerJsonValueInternal -Value $Capabilities
+    $bundle['covariates'] = Copy-RunnerJsonValueInternal -Value $Covariates
+    $bundle['batchId'] = $BatchId
+    $bundle['telemetryIntegrity'] = Copy-RunnerJsonValueInternal -Value $TelemetryIntegrity
+    $bundle['lifecycleAttestation'] = Copy-RunnerJsonValueInternal -Value $LifecycleAttestation
+    $bundle['scenario'] = Copy-RunnerJsonValueInternal -Value $Scenario
+    $bundle['hardwareDescriptor'] = Copy-RunnerJsonValueInternal -Value $HardwareDescriptor
+    $bundle['middleware'] = Copy-RunnerJsonValueInternal -Value $Middleware
+    $bundle['driverTopology'] = Copy-RunnerJsonValueInternal -Value $DriverTopology
+    $bundle['correlation'] = Copy-RunnerJsonValueInternal -Value $Correlation
+    $bundle['evaluator'] = Copy-RunnerJsonValueInternal -Value $Evaluator
+    $bundle['validity'] = Copy-RunnerJsonValueInternal -Value $Validity
+    $bundle['redaction'] = $redaction
+
+    $bundleJson = $bundle | ConvertTo-Json -Depth 16
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false, $true)
+    $bundleBytes = $utf8NoBom.GetBytes($bundleJson)
+
+    $rxCulture = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $rxIgnoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor $rxCulture
+
+    [void](Test-RunnerRedactedBytes -Bytes $bundleBytes -KnownValues $ExtraKnownValues -ContextLabel "$RunId.euc-v2")
+    if ([regex]::IsMatch($bundleJson, '\bBearer\s+[A-Za-z0-9._~+/=-]{8,}', $rxIgnoreCase, $script:RegexTimeout)) {
+        throw "Fail-closed bundle redaction check failed for '$RunId': Bearer token detected."
+    }
+    if ([regex]::IsMatch($bundleJson, '"(?:screenshot|screenshotBase64|windowTitle)"\s*:', $rxIgnoreCase, $script:RegexTimeout)) {
+        throw "Fail-closed bundle redaction check failed for '$RunId': disallowed raw-media field detected."
+    }
+
+    $preserveTokens = [System.Collections.Generic.List[string]]::new()
+    if ($Scenario.Contains('manifestSha256') -and -not [string]::IsNullOrWhiteSpace([string]$Scenario['manifestSha256'])) {
+        $preserveTokens.Add([string]$Scenario['manifestSha256'])
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$archiveRes.BundleSha256)) {
+        $preserveTokens.Add([string]$archiveRes.BundleSha256)
+    }
+    $scrubCheck = Protect-RunnerRedactedText `
+        -Text $bundleJson `
+        -ExtraKnownValues $ExtraKnownValues `
+        -PreserveHexTokens $preserveTokens.ToArray() `
+        -RepoRoot $RepoRoot
+    if ($scrubCheck -cne $bundleJson) {
+        throw "Fail-closed bundle redaction check failed for '$RunId': unredacted pattern detected in serialized bundle."
+    }
+
+    $root = Get-RunnerRepoRootInternal -RepoRoot $RepoRoot
+    $schemaPath = Join-Path $root 'contracts/benchmark-run-v2.schema.json'
+    $schema = Read-RunnerJsonSafe -Path $schemaPath
+    $parsedBundle = Read-RunnerJsonSafe -RawText $bundleJson
+    [void](Test-RunnerJsonSchema -Data $parsedBundle -Schema $schema -RootSchema $schema -ThrowOnError)
+
+    $outDirFull = Assert-RunnerSafeLocalPathInternal -Path $archiveRes.OutputDirectory -Purpose 'BundleOutputDirectory'
+    $bundlePath = Join-Path $outDirFull "$RunId.euc-v2.json"
+    Assert-RunnerNoReparsePointInSubtreeInternal -BasePath $outDirFull -TargetPath $bundlePath
+    [System.IO.File]::WriteAllBytes($bundlePath, $bundleBytes)
+
+    return [pscustomobject]@{
+        BundlePath             = $bundlePath
+        Bundle                 = $parsedBundle
+        RedactedArtifactSha256 = [string]$archiveRes.BundleSha256
+        ArchiveResult          = $archiveRes
+    }
+}
+
+function Test-RunnerC25PinGate {
+
+<#
+.SYNOPSIS
+Verifies PINS.json integrity against contracts/benchmark-result.schema.json and gates C25 v2 profile exports.
+
+.DESCRIPTION
+Reads PINS.json and contracts/benchmark-result.schema.json without modifying either file,
+confirms the schema SHA-256 digest matches PINS.json, and verifies whether TargetProfileId
+is present in the pinned C25 profile.id enum. Unpinned profiles are refused until PINS.json
+advances to an avd-assess release containing them.
+
+.PARAMETER RepoRoot
+Optional repository root directory containing PINS.json and contracts/benchmark-result.schema.json.
+
+.PARAMETER TargetProfileId
+Optional profile identifier to test against the pinned C25 profile.id enum.
+#>
+    [CmdletBinding()]
+    param(
+        [string]$RepoRoot = '',
+
+        [string]$TargetProfileId = ''
+    )
+
+    $root = Get-RunnerRepoRootInternal -RepoRoot $RepoRoot
+    $pinsPath = Join-Path $root 'PINS.json'
+    $pins = Read-RunnerJsonSafe -Path $pinsPath
+    $release = if ($pins.Contains('release')) { [string]$pins['release'] } else { '' }
+
+    $schemaRel = 'contracts/benchmark-result.schema.json'
+    if (-not $pins.Contains('hashes') -or -not $pins['hashes'].Contains($schemaRel)) {
+        return [pscustomobject]@{
+            PinValid            = $false
+            Release             = $release
+            ProfileAllowedInC25 = $false
+            Reason              = "PINS.json missing hash entry for '$schemaRel'."
+        }
+    }
+
+    $expectedHash = ([string]$pins['hashes'][$schemaRel]).ToLowerInvariant()
+    $schemaPath = Join-Path $root $schemaRel
+    if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
+        return [pscustomobject]@{
+            PinValid            = $false
+            Release             = $release
+            ProfileAllowedInC25 = $false
+            Reason              = "Pinned schema file missing: '$schemaRel'."
+        }
+    }
+
+    $actualHash = Get-RunnerSha256Hex -Path $schemaPath
+    $pinValid = ($actualHash -ceq $expectedHash)
+    if (-not $pinValid) {
+        return [pscustomobject]@{
+            PinValid            = $false
+            Release             = $release
+            ProfileAllowedInC25 = $false
+            Reason              = "SHA-256 mismatch for '$schemaRel': expected '$expectedHash', got '$actualHash'."
+        }
+    }
+
+    $resultSchema = Read-RunnerJsonSafe -Path $schemaPath
+    $allowedProfiles = @($resultSchema['properties']['profile']['properties']['id']['enum'])
+    if ([string]::IsNullOrWhiteSpace($TargetProfileId)) {
+        return [pscustomobject]@{
+            PinValid            = $true
+            Release             = $release
+            ProfileAllowedInC25 = $true
+            Reason              = "PINS.json ($release) verified against '$schemaRel'."
+        }
+    }
+
+    $allowed = ($allowedProfiles -contains $TargetProfileId)
+    $reason = if ($allowed) {
+        "Profile '$TargetProfileId' is allowed in pinned C25 schema ($release)."
+    }
+    else {
+        "Profile '$TargetProfileId' is not in pinned C25 profile.id enum for release '$release'; keep in euc-benchmark-run/v2 until PINS.json advances."
+    }
+
+    return [pscustomobject]@{
+        PinValid            = $true
+        Release             = $release
+        ProfileAllowedInC25 = $allowed
+        Reason              = $reason
+    }
+}
+
 #endregion
 
 Export-ModuleMember -Function @(
@@ -3207,5 +3580,7 @@ Export-ModuleMember -Function @(
     'Test-RunnerRedactedBytes',
     'Invoke-RunnerArchiveRedaction',
     'Get-RunnerCloudProfile',
-    'Test-RunnerAssignableRolePolicy'
+    'Test-RunnerAssignableRolePolicy',
+    'New-RunnerEucBenchmarkRunBundle',
+    'Test-RunnerC25PinGate'
 )

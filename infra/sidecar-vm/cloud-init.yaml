@@ -1,0 +1,81 @@
+#cloud-config
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
+# Offline-only bootstrap for the on-demand Linux mock sidecar VM (< 64 KiB, zero package downloads).
+
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/avdbm/verify_offline_boot.sh
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/sh
+      set -eu
+
+      mkdir -p /etc/avdbm/secrets /var/lib/avdbm
+      chown root:root /etc/avdbm/secrets
+      chmod 0700 /etc/avdbm/secrets
+
+      for secret_file in /etc/avdbm/secrets/*; do
+        if [ -e "$secret_file" ]; then
+          chown root:root "$secret_file"
+          chmod 0600 "$secret_file"
+        fi
+      done
+
+      if [ ! -f /opt/avdbm/manifest.sha256 ]; then
+        echo "Missing staged payload manifest: /opt/avdbm/manifest.sha256" >&2
+        exit 1
+      fi
+      (cd /opt/avdbm && sha256sum -c manifest.sha256)
+
+      # Negative external-reachability probe: fail boot if outbound Internet succeeds.
+      python3 - <<'PY'
+      import socket
+      import sys
+
+      sock = None
+      try:
+          sock = socket.create_connection(("example.com", 443), timeout=3.0)
+      except OSError:
+          sys.exit(0)
+      finally:
+          if sock is not None:
+              sock.close()
+      sys.stderr.write("External reachability probe unexpectedly succeeded; defaultOutboundAccess=false violated.\n")
+      sys.exit(1)
+      PY
+
+  - path: /etc/systemd/system/avdbm-mock-responder.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=AVD Benchmark mTLS Mock Sidecar Responder
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=root
+      Group=root
+      ExecStart=/usr/bin/python3 /opt/avdbm/mock_responder.py --host 0.0.0.0 --port 8443 --ca-cert /etc/avdbm/secrets/ca.crt --server-cert /etc/avdbm/secrets/sidecar.crt --server-key /etc/avdbm/secrets/sidecar.key
+      Restart=on-failure
+      RestartSec=3
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectSystem=strict
+      ReadWritePaths=/var/lib/avdbm
+      ReadOnlyPaths=/etc/avdbm/secrets /opt/avdbm
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [mkdir, -p, /etc/avdbm/secrets]
+  - [chown, root:root, /etc/avdbm/secrets]
+  - [chmod, '0700', /etc/avdbm/secrets]
+  - [/opt/avdbm/verify_offline_boot.sh]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, avdbm-mock-responder.service]
