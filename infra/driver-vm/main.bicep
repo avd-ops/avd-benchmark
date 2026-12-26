@@ -10,7 +10,15 @@ param location string = resourceGroup().location
 @description('VM name inside the sandbox batch resource group.')
 param vmName string = 'vm-bm-driver-01'
 
-@description('Active C32 VM size sized for 1 interactive session per driver VM.')
+@allowed([
+  'Standard_D4s_v5'
+  'Standard_D8s_v5'
+  'Standard_D4as_v6'
+  'Standard_D8as_v6'
+  'Standard_NV4ads_V710_v5'
+  'Standard_NV6ads_A10_v5'
+])
+@description('Approved driver VM size sized for 1 interactive session per driver VM (*_v6 SKUs require NVMe and Accelerated Networking).')
 param vmSize string = 'Standard_D4s_v5'
 
 @description('Subnet resource ID in the sandbox lab VNet.')
@@ -41,8 +49,8 @@ param acceleratedNetworking bool = true
   'SCSI'
   'NVMe'
 ])
-@description('OS disk controller type (confirm VM SKU and image compatibility).')
-param diskControllerType string = 'SCSI'
+@description('OS disk controller type (*_v6 SKUs are NVMe-only and enforce NVMe; confirm custom image NVMe capability).')
+param diskControllerType string = endsWith(vmSize, '_v6') ? 'NVMe' : 'SCSI'
 
 @description('Optional Disk Encryption Set resource ID for CMK-HSM encryption.')
 param diskEncryptionSetResourceId string = ''
@@ -86,6 +94,9 @@ param nsgAllowedSourcePrefixes array = []
 var useGalleryImage = !empty(galleryImageVersionResourceId)
 var useCmk = !empty(diskEncryptionSetResourceId)
 var useZone = !empty(availabilityZone)
+var isV6Sku = endsWith(vmSize, '_v6')
+var effectiveDiskControllerType = isV6Sku ? 'NVMe' : diskControllerType
+var effectiveAcceleratedNetworking = isV6Sku ? true : acceleratedNetworking
 
 var keyVaultDnsSuffix = environment().suffixes.keyvaultDns
 var normalizedKvSuffix = startsWith(keyVaultDnsSuffix, '.') ? keyVaultDnsSuffix : '.${keyVaultDnsSuffix}'
@@ -210,7 +221,7 @@ resource nic 'Microsoft.Network/networkInterfaces@2023-11-01' = {
   location: location
   tags: effectiveTags
   properties: {
-    enableAcceleratedNetworking: acceleratedNetworking
+    enableAcceleratedNetworking: effectiveAcceleratedNetworking
     networkSecurityGroup: enableNsg ? { id: driverNsg.id } : null
     ipConfigurations: [
       {
@@ -244,7 +255,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
       adminPassword: adminPassword
     }
     storageProfile: {
-      diskControllerType: diskControllerType
+      diskControllerType: effectiveDiskControllerType
       imageReference: imageRef
       osDisk: {
         createOption: 'FromImage'

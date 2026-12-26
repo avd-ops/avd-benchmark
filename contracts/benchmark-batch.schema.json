@@ -184,6 +184,8 @@
           "enum": [
             "Standard_D4s_v5",
             "Standard_D8s_v5",
+            "Standard_D4as_v6",
+            "Standard_D8as_v6",
             "Standard_NV4ads_V710_v5",
             "Standard_NV6ads_A10_v5"
           ]
@@ -198,7 +200,7 @@
         },
         "sidecarVmSku": {
           "type": "string",
-          "enum": ["Standard_B2s", "Standard_B2ats_v2", "Standard_D2s_v5"]
+          "enum": ["Standard_B2s", "Standard_B2ats_v2", "Standard_D2s_v5", "Standard_D2as_v6"]
         },
         "workloadClass": {
           "type": "string",

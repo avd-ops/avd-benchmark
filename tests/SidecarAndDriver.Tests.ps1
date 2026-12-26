@@ -147,15 +147,63 @@ BeforeAll {
 }
 
 Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
-    It 'Compiles infra/driver-vm/main.bicep cleanly with Wave 2 KV/NSG params and zero commercial endpoints' {
+    function script:Get-CompiledArmTemplate {
+        param([Parameter(Mandatory)][string]$BicepPath)
+
+        $cmd = Get-Command bicep -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $out = & $cmd.Source build $BicepPath --stdout
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE) -and (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.azure' 'bin' 'bicep.exe') -PathType Leaf)) {
+            $out = & (Join-Path $env:USERPROFILE '.azure' 'bin' 'bicep.exe') build $BicepPath --stdout
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($HOME) -and (Test-Path -LiteralPath (Join-Path $HOME '.azure' 'bin' 'bicep') -PathType Leaf)) {
+            $out = & (Join-Path $HOME '.azure' 'bin' 'bicep') build $BicepPath --stdout
+        }
+        else {
+            $azCmd = Get-Command az -ErrorAction SilentlyContinue
+            if (-not $azCmd) { throw 'Neither bicep nor az bicep is available.' }
+            $out = & $azCmd.Source bicep build --file $BicepPath --stdout
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "bicep build failed ($LASTEXITCODE) for $BicepPath"
+        }
+        return ($out -join "`n") | ConvertFrom-Json
+    }
+
+    It 'Compiles infra/driver-vm/main.bicep cleanly with Wave 2 KV/NSG params, Dasv6 NVMe/AccNet guards, and zero commercial endpoints' {
         $bicepPath = Join-Path $script:RepoRoot 'infra' 'driver-vm' 'main.bicep'
-        (Invoke-BicepBuildCheck -BicepPath $bicepPath) | Should -Be 0
+        $arm = Get-CompiledArmTemplate -BicepPath $bicepPath
+        $arm.parameters.vmSize.allowedValues | Should -Contain 'Standard_D4as_v6'
+        $arm.parameters.vmSize.allowedValues | Should -Contain 'Standard_D8as_v6'
+        $arm.parameters.diskControllerType.defaultValue | Should -Match "endsWith.*'_v6'.*'NVMe'.*'SCSI'"
+        $arm.variables.effectiveDiskControllerType | Should -Match "isV6Sku.*'NVMe'"
+        $arm.variables.effectiveAcceleratedNetworking | Should -Match 'isV6Sku.*true'
 
         $raw = Get-Content -LiteralPath $bicepPath -Raw
         $raw | Should -Not -Match 'core\.windows\.net|vault\.azure\.net|management\.azure\.com|opinsights\.azure\.com|wvd\.microsoft\.com|azurecr\.io|azurewebsites\.net|database\.windows\.net|servicebus\.windows\.net|cloudapp\.azure\.com'
         foreach ($token in @('batchId', 'sessionsPerDriverVm', '@allowed([1])', 'driverIndex', 'batchKeyVaultName', 'batchKeyVaultSecretName', 'enableNsg', 'nsgAllowedSourcePrefixes', 'environment().suffixes.keyvaultDns')) {
             $raw | Should -Match ([regex]::Escape($token))
         }
+    }
+
+    It 'Keeps driver SKU catalogs synchronized across schemas, AvdBenchmarkV2.psm1, and driver-bootstrap.ps1' {
+        $runSchema = Get-Content -Raw -LiteralPath (Join-Path $script:RepoRoot 'contracts' 'benchmark-run-v2.schema.json') | ConvertFrom-Json
+        $batchSchema = Get-Content -Raw -LiteralPath (Join-Path $script:RepoRoot 'contracts' 'benchmark-batch.schema.json') | ConvertFrom-Json
+        $runDriverSkus = @($runSchema.properties.driverTopology.properties.driverVmSku.enum | Sort-Object)
+        $batchDriverSkus = @($batchSchema.'$defs'.trialParams.properties.driverVmSku.enum | Sort-Object)
+        $v2Text = Get-Content -Raw -LiteralPath (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkV2.psm1')
+        $bootText = Get-Content -Raw -LiteralPath (Join-Path $script:RepoRoot 'infra' 'driver-vm' 'driver-bootstrap.ps1')
+        $v2Block = [regex]::Match($v2Text, '(?s)\$script:AllowedDriverSkus\s*=\s*@\{(.*?)\r?\n\}').Groups[1].Value
+        $v2DriverSkus = @([regex]::Matches($v2Block, "'(Standard_[A-Za-z0-9_]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+        $bootBlock = [regex]::Match($bootText, '(?s)\$script:DriverSkuCatalog\s*=\s*@\{(.*?)\r?\n\}').Groups[1].Value
+        $bootCatalogSkus = @([regex]::Matches($bootBlock, "'(Standard_[A-Za-z0-9_]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+
+        ($batchDriverSkus -join ',') | Should -Be ($runDriverSkus -join ',')
+        ($v2DriverSkus -join ',') | Should -Be ($runDriverSkus -join ',')
+        ($bootCatalogSkus -join ',') | Should -Be ($runDriverSkus -join ',')
+        $runDriverSkus | Should -Contain 'Standard_D4as_v6'
+        $runDriverSkus | Should -Contain 'Standard_D8as_v6'
     }
 
     It 'Enforces Winlogon + LsaStorePrivateData, reparse-point refusal, interactive session, and >=30s saturation guard' {
@@ -232,6 +280,18 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
             -SampleCpuPct 85 -SampleGpuDecodePct 90 -SampleAvailMemoryMiB 1024 -SampleEgressMbps 3500 -SustainedBreachSeconds 30 -TelemetryOutputPath $telemPath
         $over30.driverSaturated | Should -BeTrue
         Test-Path -LiteralPath $telemPath -PathType Leaf | Should -BeTrue
+
+        $d4v6Ok = & $bootstrapPath -Action CheckSaturation -DriverVmSku 'Standard_D4as_v6' `
+            -SampleCpuPct 40 -SampleAvailMemoryMiB 2458 -SampleEgressMbps 9999 -SustainedBreachSeconds 30
+        $d4v6Ok.driverSaturated | Should -BeFalse
+
+        $d4v6Sat = & $bootstrapPath -Action CheckSaturation -DriverVmSku 'Standard_D4as_v6' `
+            -SampleCpuPct 40 -SampleAvailMemoryMiB 2458 -SampleEgressMbps 10000 -SustainedBreachSeconds 30
+        $d4v6Sat.driverSaturated | Should -BeTrue
+
+        $d8v6MemSat = & $bootstrapPath -Action CheckSaturation -DriverVmSku 'Standard_D8as_v6' `
+            -SampleCpuPct 40 -SampleAvailMemoryMiB 4915 -SampleEgressMbps 100 -SustainedBreachSeconds 30
+        $d8v6MemSat.driverSaturated | Should -BeTrue
     }
 
     It 'Forwards -ScenarioRunnerPath in RegisterTask, runs Start->Poll->Collect happy path, and refuses dangling or nested junctions' {
@@ -304,10 +364,16 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
 }
 
 Describe '2. Sidecar VM Bicep, cloud-init.yaml & mock_responder.py' {
-    It 'Compiles infra/sidecar-vm/main.bicep cleanly with zero commercial endpoints and strict network isolation' {
+    It 'Compiles infra/sidecar-vm/main.bicep cleanly with zero commercial endpoints, Dasv6 NVMe/AccNet derivation, and strict network isolation' {
         $bicepPath = Join-Path $script:RepoRoot 'infra' 'sidecar-vm' 'main.bicep'
         Test-Path -LiteralPath $bicepPath -PathType Leaf | Should -BeTrue
-        (Invoke-BicepBuildCheck -BicepPath $bicepPath) | Should -Be 0
+        $arm = Get-CompiledArmTemplate -BicepPath $bicepPath
+        $arm.parameters.vmSize.allowedValues | Should -Contain 'Standard_D2as_v6'
+        $arm.variables.isV6Sku | Should -Match "endsWith.*'_v6'"
+        $arm.variables.storageProfile | Should -Match "diskControllerType.*'NVMe'"
+        $arm.variables.storageProfile | Should -Match 'baseStorageProfile'
+        $nicRes = @($arm.resources | Where-Object { $_.type -eq 'Microsoft.Network/networkInterfaces' })[0]
+        $nicRes.properties.enableAcceleratedNetworking | Should -Match 'isV6Sku'
 
         $raw = Get-Content -LiteralPath $bicepPath -Raw
         $raw | Should -Not -Match 'core\.windows\.net|vault\.azure\.net|management\.azure\.com|opinsights\.azure\.com|wvd\.microsoft\.com|azurecr\.io|azurewebsites\.net|database\.windows\.net|servicebus\.windows\.net|cloudapp\.azure\.com'
@@ -316,6 +382,7 @@ Describe '2. Sidecar VM Bicep, cloud-init.yaml & mock_responder.py' {
         $raw | Should -Match 'DenyInternetOutbound'
         $raw | Should -Match 'disablePasswordAuthentication:\s*true'
         $raw | Should -Not -Match 'defaultOutboundAccess\s*:'
+        $raw | Should -Not -Match 'param\s+diskControllerType'
     }
 
     It 'Enforces cloud-init.yaml <64 KiB, zero package manager downloads, 0600 secrets, and neutral hostname egress check' {

@@ -1,7 +1,8 @@
 // Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 // Conditional on-demand Linux mock sidecar VM aligned with FederalAVD Zero Trust and four-cloud standards.
-// Caller subnet constraint: the VNet subnet referenced by subnetId MUST disable default outbound internet access
-// and associate sidecarRouteTableId (never set subnet-only outbound properties on the NIC resource).
+// Caller subnet constraint: the VNet subnet referenced by subnetId MUST disable default outbound internet access,
+// associate sidecarRouteTableId (never set subnet-only outbound properties on the NIC resource), and reside inside
+// the batch resource group (or dissociate before RG deletion) so route table deletion never fails with InUseRouteTableCannotBeDeleted.
 // Zero hardcoded commercial endpoints: storage suffixes resolve automatically from environment().suffixes.storage.
 
 targetScope = 'resourceGroup'
@@ -16,8 +17,9 @@ param vmName string = 'vm-bm-sidecar-01'
   'Standard_B2s'
   'Standard_B2ats_v2'
   'Standard_D2s_v5'
+  'Standard_D2as_v6'
 ])
-@description('Small Linux VM size for the on-demand mock sidecar.')
+@description('Small Linux VM size for the on-demand mock sidecar (Standard_D2as_v6 requires NVMe and Accelerated Networking).')
 param vmSize string = 'Standard_B2s'
 
 @allowed([
@@ -88,6 +90,7 @@ param tags object = {}
 var useZone = !empty(availabilityZone)
 var useGalleryImage = !empty(galleryImageVersionResourceId)
 var useCmk = !empty(diskEncryptionSetResourceId)
+var isV6Sku = endsWith(vmSize, '_v6')
 var allowedClientPrefixes = concat(driverPrivateIpPrefixes, sutPrivateIpPrefixes)
 
 var imageRef = useGalleryImage
@@ -118,6 +121,21 @@ var managedDiskProps = useCmk
   : {
       storageAccountType: 'StandardSSD_LRS'
     }
+
+var baseStorageProfile = {
+  imageReference: imageRef
+  osDisk: {
+    createOption: 'FromImage'
+    deleteOption: 'Delete'
+    managedDisk: managedDiskProps
+  }
+}
+
+var storageProfile = isV6Sku
+  ? union(baseStorageProfile, {
+      diskControllerType: 'NVMe'
+    })
+  : baseStorageProfile
 
 var securityProfile = securityType == 'Standard'
   ? {
@@ -231,6 +249,7 @@ resource nic 'Microsoft.Network/networkInterfaces@2023-11-01' = if (deploySideca
   location: location
   tags: tags
   properties: {
+    enableAcceleratedNetworking: isV6Sku
     networkSecurityGroup: {
       id: nsg.id
     }
@@ -276,14 +295,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = if (deploySidecar) 
       }
       customData: !empty(customDataBase64) ? customDataBase64 : null
     }
-    storageProfile: {
-      imageReference: imageRef
-      osDisk: {
-        createOption: 'FromImage'
-        deleteOption: 'Delete'
-        managedDisk: managedDiskProps
-      }
-    }
+    storageProfile: storageProfile
     securityProfile: securityProfile
     networkProfile: {
       networkInterfaces: [

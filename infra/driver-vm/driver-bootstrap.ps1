@@ -125,7 +125,7 @@ param(
     [int]$SessionsPerDriverVm = 1,
 
     [Parameter()]
-    [ValidateSet('Standard_D4s_v5', 'Standard_D8s_v5', 'Standard_NV4ads_V710_v5', 'Standard_NV6ads_A10_v5')]
+    [ValidateSet('Standard_D4s_v5', 'Standard_D8s_v5', 'Standard_D4as_v6', 'Standard_D8as_v6', 'Standard_NV4ads_V710_v5', 'Standard_NV6ads_A10_v5')]
     [string]$DriverVmSku = 'Standard_D4s_v5',
 
     [Parameter()]
@@ -209,6 +209,8 @@ $ErrorActionPreference = 'Stop'
 $script:DriverSkuCatalog = @{
     'Standard_D4s_v5'         = @{ vcpu = 4; memoryGiB = 16; egressMbps = 12500; gpuDecode = $false }
     'Standard_D8s_v5'         = @{ vcpu = 8; memoryGiB = 32; egressMbps = 12500; gpuDecode = $false }
+    'Standard_D4as_v6'        = @{ vcpu = 4; memoryGiB = 16; egressMbps = 12500; gpuDecode = $false }
+    'Standard_D8as_v6'        = @{ vcpu = 8; memoryGiB = 32; egressMbps = 12500; gpuDecode = $false }
     'Standard_NV4ads_V710_v5' = @{ vcpu = 4; memoryGiB = 16; egressMbps = 4000;  gpuDecode = $true }
     'Standard_NV6ads_A10_v5'  = @{ vcpu = 6; memoryGiB = 55; egressMbps = 4000;  gpuDecode = $true }
 }

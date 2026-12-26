@@ -1380,6 +1380,47 @@ Estimated workload execution duration in hours (> 0).
     }
 }
 
+$script:RunnerLinuxSidecarSkus = @('Standard_B2s', 'Standard_B2ats_v2', 'Standard_D2s_v5', 'Standard_D2as_v6')
+
+function Select-RunnerLiveVmPriceItem {
+<#
+.SYNOPSIS
+Selects the matching primary-region USD Consumption retail price item for a VM SKU by OS.
+
+.PARAMETER Items
+Array of item dictionaries returned by the Azure Retail Prices API.
+
+.PARAMETER IsLinux
+When set, selects a non-Windows (Linux) PAYG meter; otherwise selects a Windows PAYG meter.
+#>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]
+        [object[]]$Items = @(),
+
+        [switch]$IsLinux
+    )
+
+    if ($null -eq $Items -or $Items.Count -eq 0) {
+        return $null
+    }
+
+    return @($Items | Where-Object {
+        if ($null -eq $_) { return $false }
+        $currency = [string]$_['currencyCode']
+        $isPrimary = [bool]$_['isPrimaryMeterRegion']
+        $skuName = [string]$_['skuName']
+        $productName = [string]$_['productName']
+        $osMatch = if ($IsLinux) {
+            $productName -notmatch '(?i)\bWindows\b'
+        }
+        else {
+            $productName -match '(?i)\bWindows\b'
+        }
+        return ($currency -ceq 'USD' -and $isPrimary -and $skuName -notmatch '(?i)\b(?:Spot|Low Priority)\b' -and $osMatch)
+    }) | Select-Object -First 1
+}
+
 function Get-RunnerPrices {
 
 <#
@@ -1422,6 +1463,7 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
         [string]$CloudProfile,
 
         [Parameter(Mandatory)]
+        [ValidatePattern('^[a-z0-9]{2,32}$')]
         [string]$Region,
 
         [string[]]$RequiredMeters = @(),
@@ -1462,6 +1504,7 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
 
     $liveLookup = @{}
     $usedLive = $false
+    $liveFallbackReason = $null
     $priceSource = [string]$snapshot['priceSource']
     $pricedAtUtc = [string]$snapshot['pricedAtUtc']
 
@@ -1496,18 +1539,15 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
                     if ($liveLookup.ContainsKey($mk)) { continue }
                     if ($mk -match '\Avm:(Standard_[A-Za-z0-9_]{2,40})\z') {
                         $sku = $Matches[1]
-                        $filter = "priceType eq 'Consumption' and serviceName eq 'Virtual Machines' and armSkuName eq '$sku' and armRegionName eq '$Region'"
+                        $safeRegion = $Region.Replace("'", "''")
+                        $filter = "priceType eq 'Consumption' and serviceName eq 'Virtual Machines' and armSkuName eq '$sku' and armRegionName eq '$safeRegion'"
                         $url = "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview&currencyCode='USD'&meterRegion='primary'&`$filter=$([Uri]::EscapeDataString($filter))"
                         $respMsg = $client.GetAsync($url).GetAwaiter().GetResult()
                         if ([int]$respMsg.StatusCode -eq 200) {
                             $body = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                             $parsed = Read-RunnerJsonSafe -RawText $body
-                            $hit = @($parsed['Items'] | Where-Object {
-                                [string]$_['currencyCode'] -ceq 'USD' -and
-                                [bool]$_['isPrimaryMeterRegion'] -and
-                                [string]$_['skuName'] -notmatch '(?i)\b(?:Spot|Low Priority)\b' -and
-                                [string]$_['productName'] -match '(?i)\bWindows\b'
-                            }) | Select-Object -First 1
+                            $isLinuxSku = ($sku -in $script:RunnerLinuxSidecarSkus)
+                            $hit = Select-RunnerLiveVmPriceItem -Items @($parsed['Items']) -IsLinux:$isLinuxSku
                             if ($null -ne $hit) {
                                 $liveLookup[$mk] = [ordered]@{
                                     meterKey    = $mk
@@ -1517,6 +1557,14 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
                                 }
                                 $usedLive = $true
                             }
+                            else {
+                                $liveFallbackReason = "No matching live price item returned for '$mk' (os=$(if ($isLinuxSku) { 'linux' } else { 'windows' }))."
+                                Write-Warning "Get-RunnerPrices: $liveFallbackReason Falling back to snapshot."
+                            }
+                        }
+                        else {
+                            $liveFallbackReason = "Live retail pricing returned HTTP $([int]$respMsg.StatusCode) for '$mk'."
+                            Write-Warning "Get-RunnerPrices: $liveFallbackReason Falling back to snapshot."
                         }
                     }
                 }
@@ -1529,6 +1577,8 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
                 # Fail over to snapshot only on commercial if live query unavailable
                 $liveLookup.Clear()
                 $usedLive = $false
+                $liveFallbackReason = "Live retail pricing request failed: $($_.Exception.Message)"
+                Write-Warning "Get-RunnerPrices: $liveFallbackReason Falling back to snapshot."
             }
             finally {
                 $client.Dispose()
@@ -1622,14 +1672,15 @@ Reference UTC timestamp used to evaluate snapshot staleness warnings.
     }
 
     return [pscustomobject]@{
-        CloudProfile = $CloudProfile
-        Region       = $Region
-        PriceSource  = $priceSource
-        PricedAtUtc  = $pricedAtUtc
-        AgeDays      = $ageDays
-        StaleWarning = $staleWarning
-        UsedLive     = $usedLive
-        Items        = $resolved
+        CloudProfile       = $CloudProfile
+        Region             = $Region
+        PriceSource        = $priceSource
+        PricedAtUtc        = $pricedAtUtc
+        AgeDays            = $ageDays
+        StaleWarning       = $staleWarning
+        UsedLive           = $usedLive
+        LiveFallbackReason = $liveFallbackReason
+        Items              = $resolved
     }
 }
 
@@ -3572,6 +3623,7 @@ Export-ModuleMember -Function @(
     'Get-RunnerSha256Hex',
     'Get-RunnerBatchDigests',
     'Get-RunnerCascadeSchedule',
+    'Select-RunnerLiveVmPriceItem',
     'Get-RunnerPrices',
     'Get-RunnerBatchCostEstimate',
     'New-RunnerApprovalRecord',

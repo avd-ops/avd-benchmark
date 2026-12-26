@@ -281,12 +281,12 @@
       "required": ["driverVmSku", "driverCount", "sessionsPerDriverVm", "singleAz", "mockSidecarVmSku"],
       "properties": {
         "driverVmSku": {
-          "enum": ["Standard_D4s_v5", "Standard_D8s_v5", "Standard_NV4ads_V710_v5", "Standard_NV6ads_A10_v5"]
+          "enum": ["Standard_D4s_v5", "Standard_D8s_v5", "Standard_D4as_v6", "Standard_D8as_v6", "Standard_NV4ads_V710_v5", "Standard_NV6ads_A10_v5"]
         },
         "driverCount": { "type": "integer", "minimum": 1 },
         "sessionsPerDriverVm": { "const": 1 },
         "singleAz": { "type": "boolean" },
-        "mockSidecarVmSku": { "enum": ["Standard_B2s", "Standard_B2ats_v2", "Standard_D2s_v5", "none"] }
+        "mockSidecarVmSku": { "enum": ["Standard_B2s", "Standard_B2ats_v2", "Standard_D2s_v5", "Standard_D2as_v6", "none"] }
       }
     },
     "correlation": {
