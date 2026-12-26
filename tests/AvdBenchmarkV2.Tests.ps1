@@ -513,6 +513,28 @@ Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
         { ConvertFrom-FederalAvdHandoff -Handoff $badRef } | Should -Throw '*federalAvdRef*'
     }
 
+    It 'honors -ProfileStorageSku fallback on federalavd-handoff/v1 only when AzureFiles storage is present without extensions' {
+        $opsWithStorage = @{
+            schema                 = 'federalavd-handoff/v1'
+            exportMode             = 'public-redacted'
+            federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+            path                   = 'poc'
+            cloud                  = 'commercial'
+            identitySolution       = 'EntraKerberos-CloudOnly'
+            isLab                  = $true
+            externalAttachEligible = $true
+            outputs                = @{
+                fslogixLocalProfileStorageAccountResourceIds = @('/subscriptions/<guid-1>/resourceGroups/<name-1>/providers/Microsoft.Storage/storageAccounts/<name-2>')
+            }
+        }
+        (ConvertFrom-FederalAvdHandoff -Handoff $opsWithStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS').ProfileStorageSku | Should -Be 'PremiumV2_LRS'
+        (ConvertFrom-FederalAvdHandoff -Handoff $opsWithStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS').ProfileStorageSku | Should -Be 'Premium_ZRS'
+
+        $opsNoStorage = $opsWithStorage.Clone()
+        $opsNoStorage.outputs = @{ fslogixLocalProfileStorageAccountResourceIds = @() }
+        (ConvertFrom-FederalAvdHandoff -Handoff $opsNoStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS').ProfileStorageSku | Should -Be 'none'
+    }
+
     It 'builds a redacted v2 offline run bundle and catches sovereign endpoints in redaction scan' {
         $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
         $bundle.schema | Should -Be 'avd-benchmark-run/v2'

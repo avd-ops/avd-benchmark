@@ -41,7 +41,7 @@
 .PARAMETER JoinType
     Session host identity join type (entra-joined, hybrid-entra-joined, or ad-domain-joined).
 .PARAMETER ProfileAuth
-    FSLogix profile share authentication method (entra-kerberos, ad-ds, entra-ds, or none).
+    FSLogix profile share authentication method (entra-kerberos, entra-kerberos-cloud-only, entra-kerberos-hybrid, ad-ds, entra-ds, storage-key, or none).
 .PARAMETER NetworkEgress
     Session host outbound egress path (nat-gateway, azure-firewall, nva, default-outbound, public-ip, or private-link).
 .PARAMETER SmbChannelEncryption
@@ -106,7 +106,7 @@ param(
     [string]$VmSku = 'Standard_E4s_v5',
 
     [Parameter()]
-    [ValidateSet('Premium_LRS', 'Premium_ZRS', 'Ephemeral', 'StandardSSD_LRS', 'Standard_LRS')]
+    [ValidateSet('Premium_LRS', 'Premium_ZRS', 'PremiumV2_LRS', 'StandardSSD_LRS', 'StandardSSD_ZRS', 'Standard_LRS', 'Ephemeral')]
     [string]$OsDiskType = 'Premium_LRS',
 
     [Parameter()]
@@ -124,7 +124,7 @@ param(
     [string]$FslogixExclusions = 'full',
 
     [Parameter()]
-    [ValidateSet('Premium_ZRS', 'Premium_LRS', 'Standard_ZRS', 'Standard_LRS', 'Standard_GZRS', 'Standard_GRS', 'ANF_Standard', 'ANF_Premium', 'ANF_Ultra', 'none')]
+    [ValidateSet('Premium_ZRS', 'Premium_LRS', 'Standard_ZRS', 'Standard_LRS', 'Standard_GZRS', 'Standard_GRS', 'StandardV2_LRS', 'StandardV2_ZRS', 'PremiumV2_LRS', 'PremiumV2_ZRS', 'ANF_Standard', 'ANF_Premium', 'ANF_Ultra', 'none')]
     [string]$ProfileStorageSku = 'Premium_ZRS',
 
     [Parameter()]
@@ -140,7 +140,7 @@ param(
     [string]$JoinType = 'entra-joined',
 
     [Parameter()]
-    [ValidateSet('entra-kerberos', 'ad-ds', 'entra-ds', 'none')]
+    [ValidateSet('entra-kerberos', 'entra-kerberos-cloud-only', 'entra-kerberos-hybrid', 'ad-ds', 'entra-ds', 'storage-key', 'none')]
     [string]$ProfileAuth = 'entra-kerberos',
 
     [Parameter()]
