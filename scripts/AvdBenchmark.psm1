@@ -958,7 +958,7 @@ function Invoke-AvdBenchmarkProfile {
         [hashtable]$LifecycleAttestation = $null,
 
         [Parameter()]
-        [string]$BenchmarkCommit = '52c93d5c516c36536796fc9388b694c5fcad71ed'
+        [string]$BenchmarkCommit = ''
     )
 
     $approval = Test-AvdSandboxApproval -Mode $Mode -StartStoppedHosts:$StartStoppedHosts -SandboxBatchApproval $SandboxBatchApproval
@@ -1088,6 +1088,34 @@ function Invoke-AvdBenchmarkProfile {
             $pinsData = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
             if ($pinsData['predicatesSha256'] -match '^[0-9a-f]{64}$') { $PredicatesSha256 = [string]$pinsData['predicatesSha256'] }
         }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($BenchmarkCommit)) {
+        $candidateCommit = $BenchmarkCommit.Trim()
+        if ($candidateCommit -cnotmatch '^[0-9a-f]{40}$') {
+            throw "BenchmarkCommit must be a 40-character lowercase hexadecimal SHA, got '$BenchmarkCommit'."
+        }
+        $BenchmarkCommit = $candidateCommit
+    } else {
+        $resolvedCommit = ''
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        if (Get-Command git -ErrorAction SilentlyContinue) {
+            $gitHead = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim().ToLowerInvariant()
+            if ($LASTEXITCODE -eq 0 -and $gitHead -cmatch '^[0-9a-f]{40}$') {
+                $resolvedCommit = $gitHead
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedCommit) -and $RunRecordRef -cmatch '^avd-benchmark@([0-9a-f]{40})#') {
+            $resolvedCommit = $Matches[1]
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedCommit)) {
+            if ($Mode -eq 'OfflineFixture') {
+                $resolvedCommit = '69449705d6fdeb9be32fedb1aeb8d46cf9dab479'
+            } else {
+                throw 'Unable to resolve BenchmarkCommit from git HEAD; pass -BenchmarkCommit <40-hex-sha> explicitly.'
+            }
+        }
+        $BenchmarkCommit = $resolvedCommit
     }
 
     $profileBlock = [ordered]@{

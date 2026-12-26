@@ -66,6 +66,8 @@
     Optional run-record reference for sandbox or lab runs (<repo>@<40-hex>#<run-id>).
 .PARAMETER RawArtifactSha256
     Optional 64-character lowercase SHA-256 hex digest of the raw artifact bundle for sandbox or lab runs.
+.PARAMETER BenchmarkCommit
+    Optional 40-character lowercase SHA-1 commit of avd-benchmark stamped in profile.benchmarkCommit. Auto-detected from git HEAD when omitted.
 .PARAMETER DiskSpdPath
     Optional path to diskspd executable.
 .PARAMETER AllowedDiskSpdSha256
@@ -182,6 +184,9 @@ param(
     [string]$RawArtifactSha256,
 
     [Parameter()]
+    [string]$BenchmarkCommit,
+
+    [Parameter()]
     [string]$DiskSpdPath,
 
     [Parameter()]
@@ -258,6 +263,7 @@ $result = Invoke-AvdBenchmarkProfile `
     -BatchId $BatchId `
     -RunRecordRef $RunRecordRef `
     -RawArtifactSha256 $RawArtifactSha256 `
+    -BenchmarkCommit $BenchmarkCommit `
     -DiskSpdPath $DiskSpdPath `
     -AllowedDiskSpdSha256 $AllowedDiskSpdSha256 `
     -StorageTestDirectory $StorageTestDirectory `

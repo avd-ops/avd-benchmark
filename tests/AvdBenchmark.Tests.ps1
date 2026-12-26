@@ -364,3 +364,32 @@ Describe 'AvdBenchmark.psm1 - v6 D/E-Series VM SKU Support' {
         $check.IsValid | Should -BeTrue -Because ($check.Errors -join '; ')
     }
 }
+
+Describe 'AvdBenchmark.psm1 - Dynamic BenchmarkCommit Resolution' {
+    It 'Auto-detects git HEAD when BenchmarkCommit is omitted instead of emitting stale default' {
+        $expectedHead = (& git -C $script:RepoRoot rev-parse HEAD).Trim().ToLowerInvariant()
+        $res = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture'
+        $res['profile']['benchmarkCommit'] | Should -Be $expectedHead
+        $res['profile']['benchmarkCommit'] | Should -Not -Be '52c93d5c516c36536796fc9388b694c5fcad71ed'
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+
+    It 'Stamps an explicit BenchmarkCommit passed via Invoke-AvdBenchmark.ps1' {
+        $overrideSha = '0123456789abcdef0123456789abcdef01234567'
+        $outDir = Join-Path ([IO.Path]::GetTempPath()) "avd-bm-commit-$([Guid]::NewGuid().ToString('N'))"
+        try {
+            $res = & $script:RunnerPath -ProfileId 'multisession-density' -WorkloadClass 'medium' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture' -BenchmarkCommit $overrideSha -OutputPath $outDir -PassThru
+            $res['profile']['benchmarkCommit'] | Should -Be $overrideSha
+            $raw = Get-Content -LiteralPath (Join-Path $outDir "$($res.id).json") -Raw | ConvertFrom-Json -AsHashtable
+            $raw['profile']['benchmarkCommit'] | Should -Be $overrideSha
+            (Test-AvdBenchmarkResult -InputObject $raw).IsValid | Should -BeTrue
+        } finally {
+            if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+        }
+    }
+
+    It 'Rejects a malformed BenchmarkCommit value' {
+        { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture' -BenchmarkCommit 'main' } | Should -Throw '*40-character lowercase hexadecimal SHA*'
+        { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture' -BenchmarkCommit '0123456789ABCDEF0123456789ABCDEF01234567' } | Should -Throw '*40-character lowercase hexadecimal SHA*'
+    }
+}
