@@ -535,6 +535,53 @@ Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
         (ConvertFrom-FederalAvdHandoff -Handoff $opsNoStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS').ProfileStorageSku | Should -Be 'none'
     }
 
+    It 'honors explicit -ProfileAuth override on federalavd-handoff/v1 only when storage is present and preserves default mapping when omitted' {
+        $opsWithStorage = @{
+            schema                 = 'federalavd-handoff/v1'
+            exportMode             = 'public-redacted'
+            federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+            path                   = 'poc'
+            cloud                  = 'commercial'
+            identitySolution       = 'EntraKerberos-CloudOnly'
+            isLab                  = $true
+            externalAttachEligible = $true
+            outputs                = @{
+                fslogixLocalProfileStorageAccountResourceIds = @('/subscriptions/<guid-1>/resourceGroups/<name-1>/providers/Microsoft.Storage/storageAccounts/<name-2>')
+            }
+        }
+        $overrideRes = ConvertFrom-FederalAvdHandoff -Handoff $opsWithStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS' -ProfileAuth 'storage-key'
+        $overrideRes.ProfileAuth | Should -Be 'storage-key'
+        $overrideRes.ProfileAuthDetail | Should -Be 'storage-key'
+
+        $defaultRes = ConvertFrom-FederalAvdHandoff -Handoff $opsWithStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS'
+        $defaultRes.ProfileAuth | Should -Be 'entra-kerberos'
+        $defaultRes.ProfileAuthDetail | Should -Be 'entra-kerberos-cloud-only'
+
+        $opsNoStorage = $opsWithStorage.Clone()
+        $opsNoStorage.outputs = @{ fslogixLocalProfileStorageAccountResourceIds = @() }
+        $noStorageRes = ConvertFrom-FederalAvdHandoff -Handoff $opsNoStorage -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS' -ProfileAuth 'storage-key'
+        $noStorageRes.ProfileAuth | Should -Be 'none'
+        $noStorageRes.ProfileAuthDetail | Should -Be 'none'
+
+        { ConvertFrom-FederalAvdHandoff -Handoff $opsWithStorage -ProfileAuth 'bogus' } | Should -Throw '*ProfileAuth*'
+
+        $handoffPath = Join-Path $TestDrive 'ops-handoff-auth.json'
+        $opsWithStorage | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $handoffPath -Encoding utf8
+        $bmScript = Join-Path $script:RepoRoot 'Invoke-AvdBenchmark.ps1'
+        $outDefault = Join-Path $TestDrive 'out-default'
+        $outOverride = Join-Path $TestDrive 'out-override'
+
+        & pwsh -NoProfile -File $bmScript -ProfileId 'storage-fslogix-io' -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS' -FederalAvdHandoffPath $handoffPath -Mode 'OfflineFixture' -OutputPath $outDefault | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $defaultDoc = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $outDefault -Filter '*.json' | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+        $defaultDoc.environment.profileAuth | Should -Be 'entra-kerberos'
+
+        & pwsh -NoProfile -File $bmScript -ProfileId 'storage-fslogix-io' -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -ProfileStorageSku 'PremiumV2_LRS' -ProfileAuth 'storage-key' -FederalAvdHandoffPath $handoffPath -Mode 'OfflineFixture' -OutputPath $outOverride | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $overrideDoc = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $outOverride -Filter '*.json' | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+        $overrideDoc.environment.profileAuth | Should -Be 'storage-key'
+    }
+
     It 'builds a redacted euc-benchmark-run/v2 offline run bundle and catches sovereign endpoints in redaction scan' {
         $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
         $bundle.schema | Should -Be 'euc-benchmark-run/v2'

@@ -238,39 +238,43 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     }
 }
 
-$result = Invoke-AvdBenchmarkProfile `
-    -ProfileId $ProfileId `
-    -WorkloadClass $WorkloadClass `
-    -VmSku $VmSku `
-    -OsDiskType $OsDiskType `
-    -EncryptionAtHost $EncryptionAtHost `
-    -WdotProfile $WdotProfile `
-    -DefenderCachePresealed $DefenderCachePresealed `
-    -FslogixExclusions $FslogixExclusions `
-    -ProfileStorageSku $ProfileStorageSku `
-    -RecoveryTier $RecoveryTier `
-    -Cloud $Cloud `
-    -JoinType $JoinType `
-    -ProfileAuth $ProfileAuth `
-    -NetworkEgress $NetworkEgress `
-    -SmbChannelEncryption $SmbChannelEncryption `
-    -OsImage $OsImage `
-    -IntuneEnrolled $IntuneEnrolled `
-    -FederalAvdHandoffPath $FederalAvdHandoffPath `
-    -Mode $Mode `
-    -StartStoppedHosts:$StartStoppedHosts `
-    -SandboxBatchApproval $SandboxBatchApproval `
-    -BatchId $BatchId `
-    -RunRecordRef $RunRecordRef `
-    -RawArtifactSha256 $RawArtifactSha256 `
-    -BenchmarkCommit $BenchmarkCommit `
-    -DiskSpdPath $DiskSpdPath `
-    -AllowedDiskSpdSha256 $AllowedDiskSpdSha256 `
-    -StorageTestDirectory $StorageTestDirectory `
-    -MeasuredDataPath $MeasuredDataPath `
-    -WorkspaceId $WorkspaceId `
-    -HostPoolName $HostPoolName `
-    -WindowHours $WindowHours
+$invokeParams = @{
+    ProfileId              = $ProfileId
+    WorkloadClass          = $WorkloadClass
+    VmSku                  = $VmSku
+    OsDiskType             = $OsDiskType
+    EncryptionAtHost       = $EncryptionAtHost
+    WdotProfile            = $WdotProfile
+    DefenderCachePresealed = $DefenderCachePresealed
+    FslogixExclusions      = $FslogixExclusions
+    ProfileStorageSku      = $ProfileStorageSku
+    RecoveryTier           = $RecoveryTier
+    Cloud                  = $Cloud
+    JoinType               = $JoinType
+    NetworkEgress          = $NetworkEgress
+    SmbChannelEncryption   = $SmbChannelEncryption
+    OsImage                = $OsImage
+    IntuneEnrolled         = $IntuneEnrolled
+    FederalAvdHandoffPath  = $FederalAvdHandoffPath
+    Mode                   = $Mode
+    StartStoppedHosts      = [bool]$StartStoppedHosts
+    SandboxBatchApproval   = $SandboxBatchApproval
+    BatchId                = $BatchId
+    RunRecordRef           = $RunRecordRef
+    RawArtifactSha256      = $RawArtifactSha256
+    BenchmarkCommit        = $BenchmarkCommit
+    DiskSpdPath            = $DiskSpdPath
+    AllowedDiskSpdSha256   = $AllowedDiskSpdSha256
+    StorageTestDirectory   = $StorageTestDirectory
+    MeasuredDataPath       = $MeasuredDataPath
+    WorkspaceId            = $WorkspaceId
+    HostPoolName           = $HostPoolName
+    WindowHours            = $WindowHours
+}
+if ($PSBoundParameters.ContainsKey('ProfileAuth')) {
+    $invokeParams['ProfileAuth'] = $ProfileAuth
+}
+$result = Invoke-AvdBenchmarkProfile @invokeParams
 
 if ($PSCmdlet.ShouldProcess($OutputPath, "Write C25 benchmark result $($result.id).json")) {
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Container)) {

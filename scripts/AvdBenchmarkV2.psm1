@@ -716,14 +716,22 @@ function ConvertFrom-FederalAvdHandoff {
         Optional fallback OS disk type used when federalavd-handoff/v1 omits extensions.osDiskType.
     .PARAMETER ProfileStorageSku
         Optional fallback profile storage SKU used when federalavd-handoff/v1 reports AzureFiles without storage tier/billing/redundancy extensions.
+    .PARAMETER ProfileAuth
+        Optional explicit profile share authentication override for federalavd-handoff/v1 when AzureFiles storage is present (for example storage-key when a PoC template uses shared-key SMB despite a top-level EntraKerberos identitySolution).
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Handoff,
         [Parameter()][string]$VmSku = '',
         [Parameter()][string]$OsDiskType = '',
-        [Parameter()][string]$ProfileStorageSku = ''
+        [Parameter()][string]$ProfileStorageSku = '',
+        [Parameter()][string]$ProfileAuth = ''
     )
+
+    $allowedProfileAuth = @('entra-kerberos', 'entra-kerberos-cloud-only', 'entra-kerberos-hybrid', 'ad-ds', 'entra-ds', 'storage-key', 'none')
+    if (-not [string]::IsNullOrWhiteSpace($ProfileAuth) -and $allowedProfileAuth -notcontains $ProfileAuth) {
+        throw "Unsupported ProfileAuth override '$ProfileAuth'."
+    }
 
     $doc = if ($Handoff -is [string]) {
         $Handoff | ConvertFrom-Json -AsHashtable
@@ -932,14 +940,27 @@ function ConvertFrom-FederalAvdHandoff {
         }
     }
 
-    $resolvedProfileAuth = if ($isAvdOpsHandoff -and $storageSvc -eq 'none') { 'none' } else { $authMap[$idSolution] }
+    $resolvedProfileAuth = if ($isAvdOpsHandoff -and $storageSvc -eq 'none') {
+        'none'
+    } elseif ($isAvdOpsHandoff -and -not [string]::IsNullOrWhiteSpace($ProfileAuth) -and $ProfileAuth -ne 'none') {
+        $ProfileAuth
+    } else {
+        $authMap[$idSolution]
+    }
+    $resolvedProfileAuthDetail = if ($isAvdOpsHandoff -and $storageSvc -eq 'none') {
+        'none'
+    } elseif ($isAvdOpsHandoff -and -not [string]::IsNullOrWhiteSpace($ProfileAuth) -and $ProfileAuth -ne 'none') {
+        $ProfileAuth
+    } else {
+        $authDetailMap[$idSolution]
+    }
 
     return [pscustomobject]@{
         CloudProfile      = $cloudProfile
         TargetAdapter     = $targetAdapter
         JoinType          = $joinMap[$idSolution]
         ProfileAuth       = $resolvedProfileAuth
-        ProfileAuthDetail = $authDetailMap[$idSolution]
+        ProfileAuthDetail = $resolvedProfileAuthDetail
         ProfileStorageSku = $profileStorageSku
         NetworkEgress     = $networkEgress
         OsDiskType        = [string]$doc['osDiskType']
