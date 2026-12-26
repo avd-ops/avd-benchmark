@@ -392,4 +392,65 @@ Describe 'AvdBenchmark.psm1 - Dynamic BenchmarkCommit Resolution' {
         { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture' -BenchmarkCommit 'main' } | Should -Throw '*40-character lowercase hexadecimal SHA*'
         { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture' -BenchmarkCommit '0123456789ABCDEF0123456789ABCDEF01234567' } | Should -Throw '*40-character lowercase hexadecimal SHA*'
     }
+
+    It 'Accepts PremiumV2_LRS via Invoke-AvdBenchmark.ps1 CLI with federalavd-handoff/v1 storage output' {
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) "avd-bm-v2sku-$([Guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $handoffPath = Join-Path $tmpDir 'handoff.json'
+            @{
+                schema                 = 'federalavd-handoff/v1'
+                exportMode             = 'public-redacted'
+                federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+                path                   = 'poc'
+                cloud                  = 'commercial'
+                identitySolution       = 'EntraKerberos-CloudOnly'
+                isLab                  = $true
+                externalAttachEligible = $true
+                outputs                = @{
+                    fslogixLocalProfileStorageAccountResourceIds = @('/subscriptions/<guid-1>/resourceGroups/<name-1>/providers/Microsoft.Storage/storageAccounts/<name-2>')
+                }
+            } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $handoffPath -Encoding utf8NoBOM
+
+            $dist = @{ n = 6; quantileMethod = 'exact-hf7'; p10 = 100.0; p50 = 120.0; p90 = 140.0; p95 = 145.0; p99 = 149.0; min = 95.0; max = 150.0 }
+            $mPath = Join-Path $tmpDir 'measured.json'
+            @{
+                schema              = 'avd-benchmark-measured/v1'
+                profileId           = 'storage-fslogix-io'
+                source              = 'sandbox'
+                gate                = 'insufficient'
+                sampleHostsCount    = 2
+                sampleSessionsCount = 1
+                windowHours         = 0.25
+                metrics             = @{
+                    readIops       = $dist
+                    writeIops      = $dist
+                    readLatencyMs  = @{ n = 6; quantileMethod = 'exact-hf7'; p10 = 1.0; p50 = 1.2; p90 = 1.4; p95 = 1.45; p99 = 1.49; min = 0.9; max = 1.5 }
+                    writeLatencyMs = @{ n = 6; quantileMethod = 'exact-hf7'; p10 = 2.0; p50 = 2.2; p90 = 2.4; p95 = 2.45; p99 = 2.49; min = 1.9; max = 2.5 }
+                }
+            } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $mPath -Encoding utf8NoBOM
+            $mSha = (Get-FileHash -Path $mPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+            $outDir = Join-Path $tmpDir 'out'
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            $res = & $script:RunnerPath `
+                -ProfileId 'storage-fslogix-io' `
+                -VmSku 'Standard_D2as_v6' `
+                -OsDiskType 'Premium_LRS' `
+                -ProfileStorageSku 'PremiumV2_LRS' `
+                -FederalAvdHandoffPath $handoffPath `
+                -Mode 'ExistingHostPool' `
+                -BatchId 'b20261226-test' `
+                -RunRecordRef 'avd-benchmark@26c0d42551da0c42d3a43cd9b27406d5620d9496#test' `
+                -RawArtifactSha256 $mSha `
+                -MeasuredDataPath $mPath `
+                -OutputPath $outDir `
+                -PassThru
+            $res['environment']['profileStorageSku'] | Should -Be 'PremiumV2_LRS'
+            $res['environment']['profileAuth'] | Should -Be 'entra-kerberos'
+            (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+        } finally {
+            if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
+        }
+    }
 }

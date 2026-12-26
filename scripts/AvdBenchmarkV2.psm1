@@ -592,12 +592,15 @@ function ConvertFrom-FederalAvdHandoff {
         Optional fallback session host VM SKU used when federalavd-handoff/v1 omits extensions.vmSku.
     .PARAMETER OsDiskType
         Optional fallback OS disk type used when federalavd-handoff/v1 omits extensions.osDiskType.
+    .PARAMETER ProfileStorageSku
+        Optional fallback profile storage SKU used when federalavd-handoff/v1 reports AzureFiles without storage tier/billing/redundancy extensions.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Handoff,
         [Parameter()][string]$VmSku = '',
-        [Parameter()][string]$OsDiskType = ''
+        [Parameter()][string]$OsDiskType = '',
+        [Parameter()][string]$ProfileStorageSku = ''
     )
 
     $doc = if ($Handoff -is [string]) {
@@ -728,14 +731,24 @@ function ConvertFrom-FederalAvdHandoff {
         'EntraId'                       = 'storage-key'
     }
 
+    $fallbackProfileStorageSku = $ProfileStorageSku
     $storageSvc = [string]$doc['fslogixStorageService']
     $profileStorageSku = 'none'
     if ($storageSvc -eq 'AzureFiles') {
-        $tier = if ($doc.ContainsKey('fslogixProfileStorageTier') -and $doc['fslogixProfileStorageTier'] -ne 'none') { [string]$doc['fslogixProfileStorageTier'] } else { 'Premium' }
-        $billing = if ($doc.ContainsKey('fslogixProfileBillingModel') -and $doc['fslogixProfileBillingModel'] -ne 'none') { [string]$doc['fslogixProfileBillingModel'] } else { 'Legacy' }
-        $red = if ($doc.ContainsKey('fslogixProfileStorageRedundancy') -and $doc['fslogixProfileStorageRedundancy'] -ne 'none') { [string]$doc['fslogixProfileStorageRedundancy'] } else { 'ZRS' }
-        $prefix = if ($billing -eq 'ProvisionedV2') { "${tier}V2" } else { $tier }
-        $profileStorageSku = "${prefix}_${red}"
+        $hasStorageExt = (
+            ($doc.ContainsKey('fslogixProfileStorageTier') -and $doc['fslogixProfileStorageTier'] -ne 'none') -or
+            ($doc.ContainsKey('fslogixProfileBillingModel') -and $doc['fslogixProfileBillingModel'] -ne 'none') -or
+            ($doc.ContainsKey('fslogixProfileStorageRedundancy') -and $doc['fslogixProfileStorageRedundancy'] -ne 'none')
+        )
+        if ($isAvdOpsHandoff -and -not $hasStorageExt -and -not [string]::IsNullOrWhiteSpace($fallbackProfileStorageSku) -and $fallbackProfileStorageSku -ne 'none') {
+            $profileStorageSku = $fallbackProfileStorageSku
+        } else {
+            $tier = if ($doc.ContainsKey('fslogixProfileStorageTier') -and $doc['fslogixProfileStorageTier'] -ne 'none') { [string]$doc['fslogixProfileStorageTier'] } else { 'Premium' }
+            $billing = if ($doc.ContainsKey('fslogixProfileBillingModel') -and $doc['fslogixProfileBillingModel'] -ne 'none') { [string]$doc['fslogixProfileBillingModel'] } else { 'Legacy' }
+            $red = if ($doc.ContainsKey('fslogixProfileStorageRedundancy') -and $doc['fslogixProfileStorageRedundancy'] -ne 'none') { [string]$doc['fslogixProfileStorageRedundancy'] } else { 'ZRS' }
+            $prefix = if ($billing -eq 'ProvisionedV2') { "${tier}V2" } else { $tier }
+            $profileStorageSku = "${prefix}_${red}"
+        }
     } elseif ($storageSvc -eq 'AzureNetAppFiles') {
         $lvl = if ($doc.ContainsKey('fslogixNetAppServiceLevel') -and $doc['fslogixNetAppServiceLevel'] -ne 'none') { [string]$doc['fslogixNetAppServiceLevel'] } else { 'Standard' }
         $profileStorageSku = "ANF_${lvl}"
