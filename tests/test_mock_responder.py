@@ -1,0 +1,591 @@
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
+
+import ast
+import http.client
+import inspect
+import json
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SIDECAR_DIR = REPO_ROOT / "infra" / "sidecar-vm"
+MOCK_RESPONDER_PATH = SIDECAR_DIR / "mock_responder.py"
+TEST_SELF_PATH = Path(__file__).resolve()
+
+
+def find_openssl() -> str:
+    direct = shutil.which("openssl")
+    if direct:
+        return direct
+    git_bin = shutil.which("git")
+    if git_bin:
+        git_root = Path(git_bin).resolve().parent.parent
+        for candidate in (
+            git_root / "usr" / "bin" / "openssl.exe",
+            git_root / "mingw64" / "bin" / "openssl.exe",
+            git_root / "bin" / "openssl.exe",
+            git_root / "usr" / "bin" / "openssl",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    raise RuntimeError("Portable openssl executable not found on PATH or alongside git.")
+
+
+def run_openssl(openssl_bin: str, args: list[str], cwd: Path) -> None:
+    proc = subprocess.run(
+        [openssl_bin, *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"openssl {' '.join(args)} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+
+
+def create_ca(openssl_bin: str, out_dir: Path, prefix: str, cn: str) -> tuple[Path, Path]:
+    key_path = out_dir / f"{prefix}.key"
+    crt_path = out_dir / f"{prefix}.crt"
+    cnf_path = out_dir / f"{prefix}.cnf"
+    cnf_path.write_text(
+        "\n".join(
+            [
+                "[req]",
+                "distinguished_name = dn",
+                "x509_extensions = v3_ca",
+                "prompt = no",
+                "",
+                "[dn]",
+                f"CN = {cn}",
+                "",
+                "[v3_ca]",
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid:always,issuer",
+                "basicConstraints = critical, CA:true",
+                "keyUsage = critical, keyCertSign, cRLSign",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    run_openssl(
+        openssl_bin,
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(crt_path),
+            "-config",
+            str(cnf_path),
+        ],
+        out_dir,
+    )
+    return key_path, crt_path
+
+
+def create_leaf_cert(
+    openssl_bin: str,
+    out_dir: str | Path,
+    name: str,
+    ca_key: Path,
+    ca_crt: Path,
+    cn: str,
+    eku_list: list[str],
+    san_list: list[str],
+) -> tuple[Path, Path]:
+    work = Path(out_dir)
+    key_path = work / f"{name}.key"
+    csr_path = work / f"{name}.csr"
+    crt_path = work / f"{name}.crt"
+    cnf_path = work / f"{name}.cnf"
+
+    ext_lines = [
+        "[v3_leaf]",
+        "basicConstraints = critical, CA:false",
+        "keyUsage = critical, digitalSignature, keyEncipherment",
+        f"extendedKeyUsage = {', '.join(eku_list)}",
+        f"subjectAltName = {', '.join(san_list)}",
+    ]
+    cnf_path.write_text(
+        "\n".join(
+            [
+                "[req]",
+                "distinguished_name = dn",
+                "req_extensions = v3_leaf",
+                "prompt = no",
+                "",
+                "[dn]",
+                f"CN = {cn}",
+                "",
+                *ext_lines,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    run_openssl(
+        openssl_bin,
+        [
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(csr_path),
+            "-config",
+            str(cnf_path),
+        ],
+        work,
+    )
+    run_openssl(
+        openssl_bin,
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(csr_path),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(crt_path),
+            "-days",
+            "2",
+            "-extensions",
+            "v3_leaf",
+            "-extfile",
+            str(cnf_path),
+        ],
+        work,
+    )
+    return key_path, crt_path
+
+
+def _extract_top_level_imports(py_path: Path) -> set[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported.add(node.module.split(".", 1)[0])
+    return imported
+
+
+def _start_responder_server(
+    module: object, certfile: Path, keyfile: Path, cafile: Path
+) -> tuple[object, threading.Thread, int]:
+    factory = getattr(module, "create_server", None) or getattr(
+        module, "MockResponderServer", None
+    )
+    if factory is None:
+        raise AssertionError(
+            "mock_responder.py must export create_server(...) or MockResponderServer"
+        )
+
+    sig = inspect.signature(factory)
+    kwargs: dict[str, object] = {}
+    param_names = set(sig.parameters.keys())
+
+    if "host" in param_names:
+        kwargs["host"] = "127.0.0.1"
+    elif "bind_host" in param_names:
+        kwargs["bind_host"] = "127.0.0.1"
+    if "port" in param_names:
+        kwargs["port"] = 0
+    elif "bind_port" in param_names:
+        kwargs["bind_port"] = 0
+
+    for cand, val in (
+        ("certfile", str(certfile)),
+        ("cert_file", str(certfile)),
+        ("server_cert", str(certfile)),
+        ("keyfile", str(keyfile)),
+        ("key_file", str(keyfile)),
+        ("server_key", str(keyfile)),
+        ("cafile", str(cafile)),
+        ("ca_file", str(cafile)),
+        ("ca_cert", str(cafile)),
+    ):
+        if cand in param_names:
+            kwargs[cand] = val
+
+    if "server_address" in param_names:
+        kwargs["server_address"] = ("127.0.0.1", 0)
+
+    server = factory(**kwargs)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, port
+
+
+class TestMockResponder(unittest.TestCase):
+    temp_dir: tempfile.TemporaryDirectory[str]
+    ca_crt: Path
+    driver_key: Path
+    driver_crt: Path
+    sut_key: Path
+    sut_crt: Path
+    wrong_missing_eku_key: Path
+    wrong_missing_eku_crt: Path
+    wrong_mismatch_san_key: Path
+    wrong_mismatch_san_crt: Path
+    sidecar_client_key: Path
+    sidecar_client_crt: Path
+    forged_dns_san_key: Path
+    forged_dns_san_crt: Path
+    empty_batch_san_key: Path
+    empty_batch_san_crt: Path
+    mismatched_batch_san_key: Path
+    mismatched_batch_san_crt: Path
+    untrusted_driver_key: Path
+    untrusted_driver_crt: Path
+    server: object
+    server_thread: threading.Thread
+    port: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not MOCK_RESPONDER_PATH.is_file():
+            raise FileNotFoundError(f"Missing responder module: {MOCK_RESPONDER_PATH}")
+
+        if str(SIDECAR_DIR) not in sys.path:
+            sys.path.insert(0, str(SIDECAR_DIR))
+        import mock_responder  # type: ignore[import-not-found]
+
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix="avdbm-mock-test-")
+        work = Path(cls.temp_dir.name)
+        openssl_bin = find_openssl()
+        batch_id = "b20261226-0900"
+
+        ca_key, cls.ca_crt = create_ca(openssl_bin, work, "batch-ca", f"avdbm-ca-{batch_id}")
+        bad_ca_key, bad_ca_crt = create_ca(openssl_bin, work, "rogue-ca", "rogue-ca")
+
+        server_key, server_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "sidecar",
+            ca_key,
+            cls.ca_crt,
+            f"sidecar-01.{batch_id}",
+            ["serverAuth", "1.3.6.1.4.1.61111.1.3"],
+            [
+                f"DNS:sidecar.{batch_id}.avdbm.local",
+                "DNS:localhost",
+                "IP:127.0.0.1",
+                f"URI:urn:avdbm:role:sidecar:{batch_id}",
+            ],
+        )
+        cls.driver_key, cls.driver_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "driver",
+            ca_key,
+            cls.ca_crt,
+            f"driver-01.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                f"DNS:driver.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:driver:{batch_id}",
+            ],
+        )
+        cls.sut_key, cls.sut_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "sut",
+            ca_key,
+            cls.ca_crt,
+            f"sut-01.{batch_id}",
+            ["serverAuth", "clientAuth", "1.3.6.1.4.1.61111.1.2"],
+            [
+                f"DNS:sut.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:sut:{batch_id}",
+            ],
+        )
+        cls.wrong_missing_eku_key, cls.wrong_missing_eku_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "wrong-missing-eku",
+            ca_key,
+            cls.ca_crt,
+            f"wrong-01.{batch_id}",
+            ["clientAuth"],
+            [
+                f"DNS:driver.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:driver:{batch_id}",
+            ],
+        )
+        cls.wrong_mismatch_san_key, cls.wrong_mismatch_san_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "wrong-mismatch-san",
+            ca_key,
+            cls.ca_crt,
+            f"wrong-02.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                f"DNS:sut.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:sut:{batch_id}",
+            ],
+        )
+        cls.sidecar_client_key, cls.sidecar_client_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "sidecar-client",
+            ca_key,
+            cls.ca_crt,
+            f"sidecar-client.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.3"],
+            [
+                f"DNS:sidecar.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:sidecar:{batch_id}",
+            ],
+        )
+        cls.forged_dns_san_key, cls.forged_dns_san_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "forged-dns-san",
+            ca_key,
+            cls.ca_crt,
+            f"forged-dns.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                "DNS:driver.evil.com",
+                f"URI:urn:avdbm:role:driver:{batch_id}",
+            ],
+        )
+        cls.empty_batch_san_key, cls.empty_batch_san_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "empty-batch-san",
+            ca_key,
+            cls.ca_crt,
+            f"empty-batch.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                f"DNS:driver.{batch_id}.avdbm.local",
+                "URI:urn:avdbm:role:driver:",
+            ],
+        )
+        cls.mismatched_batch_san_key, cls.mismatched_batch_san_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "mismatched-batch-san",
+            ca_key,
+            cls.ca_crt,
+            "mismatched-batch",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                "DNS:driver.batch1.avdbm.local",
+                "URI:urn:avdbm:role:driver:batch2",
+            ],
+        )
+        cls.untrusted_driver_key, cls.untrusted_driver_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "untrusted-driver",
+            bad_ca_key,
+            bad_ca_crt,
+            f"driver-rogue.{batch_id}",
+            ["clientAuth", "1.3.6.1.4.1.61111.1.1"],
+            [
+                f"DNS:driver.{batch_id}.avdbm.local",
+                f"URI:urn:avdbm:role:driver:{batch_id}",
+            ],
+        )
+
+        cls.server, cls.server_thread, cls.port = _start_responder_server(
+            mock_responder, server_crt, server_key, cls.ca_crt
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "server") and cls.server is not None:
+            cls.server.shutdown()
+            cls.server.server_close()
+        if hasattr(cls, "temp_dir") and cls.temp_dir is not None:
+            cls.temp_dir.cleanup()
+
+    def _client_context(self, cert_path: Path | None, key_path: Path | None) -> ssl.SSLContext:
+        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(self.ca_crt))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if cert_path is not None and key_path is not None:
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        return ctx
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        cert_path: Path | None,
+        key_path: Path | None,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        ctx = self._client_context(cert_path, key_path)
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def test_stdlib_only_imports(self) -> None:
+        stdlib = set(sys.stdlib_module_names)
+        for path in (MOCK_RESPONDER_PATH, TEST_SELF_PATH):
+            imports = _extract_top_level_imports(path)
+            allowed = stdlib | {"mock_responder"}
+            unexpected = sorted(imports - allowed)
+            self.assertEqual(
+                unexpected,
+                [],
+                f"Non-stdlib third-party imports disallowed in {path.name}: {unexpected}",
+            )
+
+    def test_driver_mtls_healthz_clock_and_mock_doc(self) -> None:
+        status, _, raw = self._request("GET", "/healthz", self.driver_crt, self.driver_key)
+        self.assertEqual(status, 200)
+        health = json.loads(raw.decode("utf-8"))
+        self.assertEqual(health.get("status"), "ok")
+        self.assertEqual(health.get("serverRole"), "sidecar")
+        self.assertEqual(health.get("clientRole"), "driver")
+        self.assertTrue(health.get("mtlsVerified"))
+
+        status, _, raw = self._request("GET", "/clock", self.driver_crt, self.driver_key)
+        self.assertEqual(status, 200)
+        clock = json.loads(raw.decode("utf-8"))
+        self.assertEqual(clock.get("schema"), "avdbm-clock-sample/v1")
+        self.assertEqual(clock.get("serverRole"), "sidecar")
+        self.assertEqual(clock.get("clientRole"), "driver")
+        self.assertGreater(clock.get("monotonicNs", 0), 0)
+        self.assertGreater(clock.get("monotonicMs", 0.0), 0.0)
+        self.assertLessEqual(clock.get("serverRecvNs", 1), clock.get("serverSendNs", 0))
+
+        status, _, raw = self._request(
+            "GET", "/mock/doc/sample.txt", self.driver_crt, self.driver_key
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(len(raw) > 0)
+
+    def test_sut_mtls_clock_and_mock_state_roundtrip(self) -> None:
+        status, _, raw = self._request("GET", "/clock", self.sut_crt, self.sut_key)
+        self.assertEqual(status, 200)
+        clock = json.loads(raw.decode("utf-8"))
+        self.assertEqual(clock.get("clientRole"), "sut")
+        self.assertEqual(clock.get("serverRole"), "sidecar")
+
+        payload = json.dumps({"state": "Saved", "doc": "fixture"}).encode("utf-8")
+        status, _, _ = self._request(
+            "POST",
+            "/mock/doc/fixture",
+            self.sut_crt,
+            self.sut_key,
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertIn(status, (200, 201))
+
+        status, _, raw = self._request("GET", "/mock/state", self.sut_crt, self.sut_key)
+        self.assertEqual(status, 200)
+        state = json.loads(raw.decode("utf-8"))
+        self.assertEqual(state.get("state"), "Saved")
+
+    def test_missing_client_cert_rejected_at_tls_handshake(self) -> None:
+        with self.assertRaises((ssl.SSLError, ConnectionResetError, EOFError, OSError)):
+            self._request("GET", "/healthz", None, None)
+
+    def test_untrusted_ca_client_cert_rejected_at_tls_handshake(self) -> None:
+        with self.assertRaises((ssl.SSLError, ConnectionResetError, EOFError, OSError)):
+            self._request(
+                "GET", "/healthz", self.untrusted_driver_crt, self.untrusted_driver_key
+            )
+
+    def test_wrong_role_certs_rejected_with_http_403(self) -> None:
+        for label, cert, key in (
+            ("missing_custom_role_eku", self.wrong_missing_eku_crt, self.wrong_missing_eku_key),
+            ("mismatched_role_san", self.wrong_mismatch_san_crt, self.wrong_mismatch_san_key),
+            ("sidecar_role_disallowed_as_client", self.sidecar_client_crt, self.sidecar_client_key),
+            ("forged_dns_san", self.forged_dns_san_crt, self.forged_dns_san_key),
+            ("empty_batch_id_san", self.empty_batch_san_crt, self.empty_batch_san_key),
+            ("mismatched_batch_id_sans", self.mismatched_batch_san_crt, self.mismatched_batch_san_key),
+        ):
+            with self.subTest(case=label):
+                status, _, _ = self._request("GET", "/healthz", cert, key)
+                self.assertEqual(status, 403, f"Expected HTTP 403 for {label}, got {status}")
+
+    def test_path_traversal_rejected(self) -> None:
+        for bad_path in (
+            "/mock/doc/../../etc/passwd",
+            "/mock/doc/%2e%2e/secret.txt",
+            "/mock/doc/sub%5cfile.txt",
+        ):
+            with self.subTest(path=bad_path):
+                status, _, _ = self._request(
+                    "GET", bad_path, self.driver_crt, self.driver_key
+                )
+                self.assertIn(status, (400, 403, 404))
+
+    def test_post_content_length_bounds(self) -> None:
+        oversized = b"x" * 65537
+        status, _, _ = self._request(
+            "POST",
+            "/mock/doc/oversize",
+            self.driver_crt,
+            self.driver_key,
+            body=oversized,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 413)
+
+        # Raw socket check for missing/invalid Content-Length on POST (including Python underscore int '1_0')
+        for bad_header, expected_rx in (
+            ("Content-Length: -1\r\n", r"^HTTP/1\.[01] 400\b"),
+            ("Content-Length: notanint\r\n", r"^HTTP/1\.[01] 400\b"),
+            ("Content-Length: 1_0\r\n", r"^HTTP/1\.[01] 400\b"),
+            ("", r"^HTTP/1\.[01] (400|411)\b"),
+        ):
+            with self.subTest(header=bad_header.strip() or "missing"):
+                ctx = self._client_context(self.driver_crt, self.driver_key)
+                with (
+                    socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw_sock,
+                    ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as tls_sock,
+                ):
+                        req = (
+                            "POST /mock/doc/fixture HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"{bad_header}"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        tls_sock.sendall(req)
+                        resp_line = tls_sock.recv(1024).decode("ascii", errors="replace")
+                        self.assertRegex(resp_line, expected_rx)
+
+
+if __name__ == "__main__":
+    unittest.main()

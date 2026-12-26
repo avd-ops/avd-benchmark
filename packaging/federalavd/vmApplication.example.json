@@ -1,12 +1,26 @@
 {
-  "$comment": "Sample Azure/FederalAVD vmApplications.json entry for policy-compliant Automated Host Pool lab benchmarking (non-production only).",
+  "$comment": "Sample Azure/FederalAVD vmApplications.json and sessionHostConfigurations entry for policy-compliant Commercial Automated Host Pool lab benchmarking (non-production only; zero Run Command, zero baked-in secrets).",
   "name": "AvdBenchmarkGuest",
   "version": "1.0.0",
-  "description": "Transient, SHA-256-verified avd-benchmark lab guest bundle (uninstall after benchmark run).",
+  "cloud": "commercial",
+  "description": "Transient, SHA-256-verified avd-benchmark lab guest bundle with Managed Identity mTLS enrollment (uninstall after benchmark run).",
   "packageFileName": "AvdBenchmarkGuest.zip",
-  "installCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Install",
+  "installCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& .\\Install-AvdBenchmarkGuest.ps1 -Action Install; & .\\Enroll-AvdAutomatedHostMtls.ps1 -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'\"",
   "removeCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Uninstall",
-  "updateCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Install",
+  "updateCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& .\\Install-AvdBenchmarkGuest.ps1 -Action Install; & .\\Enroll-AvdAutomatedHostMtls.ps1 -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'\"",
   "supportedOperatingSystem": "Windows",
-  "configurationReferenceRequired": false
+  "configurationReferenceRequired": false,
+  "runCommandAllowed": false,
+  "bakedInSecrets": false,
+  "sessionHostConfigurations": {
+    "verificationStatus": "[verify in cloud]",
+    "customConfigurationScriptUrl": "https://<storage-account>.blob.<storage-suffix>/vmapp/Install-AvdBenchmarkGuest.ps1 [verify in cloud]",
+    "imageInfo": {
+      "type": "MarketplaceWithPlan [verify in cloud]",
+      "publisher": "microsoftwindowsdesktop",
+      "offer": "windows-11",
+      "sku": "win11-24h2-avd-m365",
+      "verificationStatus": "[verify in cloud]"
+    }
+  }
 }
