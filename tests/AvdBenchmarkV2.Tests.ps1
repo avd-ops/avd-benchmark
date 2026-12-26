@@ -429,6 +429,90 @@ Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
         (ConvertFrom-FederalAvdHandoff -Handoff $keyHandoff).ProfileAuthDetail | Should -Be 'storage-key'
     }
 
+    It 'converts avd-ops federalavd-handoff/v1 payloads without leaking outputs and enforces lab guards' {
+        $pubPoc = @{
+            schema                 = 'federalavd-handoff/v1'
+            exportMode             = 'public-redacted'
+            federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+            path                   = 'poc'
+            cloud                  = 'commercial'
+            identitySolution       = 'EntraKerberos-CloudOnly'
+            isLab                  = $true
+            deployedAtUtc          = '2026-12-26T00:00:00Z'
+            externalAttachEligible = $true
+            automatedHostPool      = $false
+            outputs                = @{
+                hostPoolResourceId                         = '/subscriptions/<sub-id>/resourceGroups/rg-lab/providers/Microsoft.DesktopVirtualization/hostPools/hp-lab'
+                fslogixLocalProfileStorageAccountResourceIds = @()
+                subscriptionIds                            = @('<sub-1>')
+                labRunId                                   = 'sentinel-lab-run-id'
+            }
+        }
+        $pocRes = ConvertFrom-FederalAvdHandoff -Handoff $pubPoc -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS'
+        $pocRes.JoinType | Should -Be 'entra-joined'
+        $pocRes.ProfileStorageSku | Should -Be 'none'
+        $pocRes.ProfileAuth | Should -Be 'none'
+        $pocRes.VmSku | Should -Be 'Standard_D2as_v6'
+        $pocRes.OsDiskType | Should -Be 'Premium_LRS'
+        $pocRes.TargetAdapter.mode | Should -Be 'ExternalAttach'
+        $pocRes.TopologyMode | Should -Be 'single-subscription'
+        ($pocRes | ConvertTo-Json -Depth 8) | Should -Not -Match 'sentinel-lab-run-id'
+
+        $localMulti = @{
+            schema                 = 'federalavd-handoff/v1'
+            exportMode             = 'local-attach'
+            federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+            path                   = 'standard'
+            cloud                  = 'commercial'
+            identitySolution       = 'EntraKerberos-CloudOnly'
+            isLab                  = $true
+            deployedAtUtc          = '2026-12-26T00:00:00Z'
+            externalAttachEligible = $true
+            automatedHostPool      = $false
+            outputs                = @{
+                hostPoolResourceId                         = '/subscriptions/<sub-id>/resourceGroups/rg-lab/providers/Microsoft.DesktopVirtualization/hostPools/hp-lab'
+                fslogixLocalProfileStorageAccountResourceIds = @('/subscriptions/<sub-id>/resourceGroups/rg-lab/providers/Microsoft.Storage/storageAccounts/stlab01')
+                subscriptionIds                            = @('<sub-1>', '<sub-2>')
+                labRunId                                   = 'sentinel-multi-id'
+            }
+        }
+        $multiRes = ConvertFrom-FederalAvdHandoff -Handoff $localMulti -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS'
+        $multiRes.ProfileStorageSku | Should -Be 'Premium_ZRS'
+        $multiRes.ProfileAuth | Should -Be 'entra-kerberos'
+        $multiRes.TopologyMode | Should -Be 'multi-subscription'
+        $multiRes.TargetAdapter.multiSubscription.monitoringSeparate | Should -BeTrue
+        $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'storage-micro-io' -Cloud 'commercial' -VmSku 'Standard_D2as_v6' -Vcpu 2 -MemoryGiB 8 -FederalAvdHandoff $localMulti
+        (Protect-AvdV2RunRedaction -RunObject $bundle).Passed | Should -BeTrue
+
+        $autoOps = $pubPoc.Clone()
+        $autoOps.path = 'automated'
+        $autoOps.automatedHostPool = $true
+        $autoRes = ConvertFrom-FederalAvdHandoff -Handoff $autoOps
+        $autoRes.HostPoolManagement | Should -Be 'automated'
+        $autoRes.AutomatedPoolPolicySafe | Should -BeTrue
+        $autoRes.AllowDirectRunCommand | Should -BeFalse
+
+        $govAuto = $autoOps.Clone()
+        $govAuto.cloud = 'usgov'
+        { ConvertFrom-FederalAvdHandoff -Handoff $govAuto } | Should -Throw '*Commercial*'
+
+        $notLab = $pubPoc.Clone()
+        $notLab.isLab = $false
+        { ConvertFrom-FederalAvdHandoff -Handoff $notLab } | Should -Throw '*isLab=false*'
+
+        $notEligible = $pubPoc.Clone()
+        $notEligible.externalAttachEligible = $false
+        { ConvertFrom-FederalAvdHandoff -Handoff $notEligible } | Should -Throw '*externalAttachEligible=false*'
+
+        $badMode = $pubPoc.Clone()
+        $badMode.exportMode = 'raw'
+        { ConvertFrom-FederalAvdHandoff -Handoff $badMode } | Should -Throw '*exportMode*'
+
+        $badRef = $pubPoc.Clone()
+        $badRef.federalAvdRef = 'main'
+        { ConvertFrom-FederalAvdHandoff -Handoff $badRef } | Should -Throw '*federalAvdRef*'
+    }
+
     It 'builds a redacted v2 offline run bundle and catches sovereign endpoints in redaction scan' {
         $bundle = New-AvdV2OfflineRunBundle -ScenarioId 'gpu-remoting-ux' -Cloud 'ussec' -VmSku 'Standard_NV8ads_A10_v5' -Vcpu 8 -MemoryGiB 88
         $bundle.schema | Should -Be 'avd-benchmark-run/v2'

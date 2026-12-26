@@ -581,11 +581,23 @@ function Get-AvdV2CloudProfile {
 function ConvertFrom-FederalAvdHandoff {
     <#
     .SYNOPSIS
-        Converts a sanitized avd-federalavd-handoff/v1 payload into an aligned TargetAdapter and RunDescriptor.
+        Converts a sanitized avd-federalavd-handoff/v1 or avd-ops federalavd-handoff/v1 payload into an aligned TargetAdapter and RunDescriptor.
+    .DESCRIPTION
+        Accepts both avd-federalavd-handoff/v1 and avd-ops federalavd-handoff/v1 handoff schemas.
+        For federalavd-handoff/v1, validates eligibility flags (isLab and externalAttachEligible) and
+        never copies outputs.* resource IDs, GUIDs, or labRunId into TargetAdapter or the returned descriptor.
+    .PARAMETER Handoff
+        Handoff payload as a JSON string, dictionary, or PowerShell object.
+    .PARAMETER VmSku
+        Optional fallback session host VM SKU used when federalavd-handoff/v1 omits extensions.vmSku.
+    .PARAMETER OsDiskType
+        Optional fallback OS disk type used when federalavd-handoff/v1 omits extensions.osDiskType.
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]$Handoff
+        [Parameter(Mandatory)]$Handoff,
+        [Parameter()][string]$VmSku = '',
+        [Parameter()][string]$OsDiskType = ''
     )
 
     $doc = if ($Handoff -is [string]) {
@@ -596,8 +608,86 @@ function ConvertFrom-FederalAvdHandoff {
         $Handoff | ConvertTo-Json -Depth 12 | ConvertFrom-Json -AsHashtable
     }
 
-    if ($doc['schema'] -ne 'avd-federalavd-handoff/v1') {
-        throw "Unsupported handoff schema: '$($doc['schema'])'. Expected 'avd-federalavd-handoff/v1'."
+    $isAvdOpsHandoff = ($doc['schema'] -eq 'federalavd-handoff/v1')
+    if ($doc['schema'] -eq 'federalavd-handoff/v1') {
+        $opsRequiredKeys = @('exportMode', 'federalAvdRef', 'path', 'cloud', 'identitySolution', 'isLab', 'outputs')
+        foreach ($rk in $opsRequiredKeys) {
+            if (-not $doc.ContainsKey($rk)) {
+                throw "Missing required FederalAVD handoff property '$rk'."
+            }
+        }
+        $exportMode = [string]$doc['exportMode']
+        if (@('local-attach', 'public-redacted') -notcontains $exportMode) {
+            throw "Unsupported federalavd-handoff/v1 exportMode '$exportMode'."
+        }
+        $fedRef = [string]$doc['federalAvdRef']
+        if ($fedRef -notmatch '^[0-9a-f]{40}$') {
+            throw "Invalid federalavd-handoff/v1 federalAvdRef '$fedRef'. Expected 40-char lowercase hex SHA."
+        }
+        $fedPath = [string]$doc['path']
+        if (@('poc', 'standard', 'automated') -notcontains $fedPath) {
+            throw "Unsupported federalavd-handoff/v1 path '$fedPath'."
+        }
+        if (-not [bool]$doc['isLab']) {
+            throw "Refusing ExternalAttach on federalavd-handoff/v1 with isLab=false."
+        }
+        if ($doc.ContainsKey('externalAttachEligible') -and -not [bool]$doc['externalAttachEligible']) {
+            throw "Refusing ExternalAttach on federalavd-handoff/v1 with externalAttachEligible=false."
+        }
+
+        $mgmtPreview = if ($fedPath -eq 'automated' -or ($doc.ContainsKey('automatedHostPool') -and [bool]$doc['automatedHostPool'])) { 'automated' } else { 'standard' }
+        $cpPreview = Get-AvdV2CloudProfile -Cloud ([string]$doc['cloud']) -HostPoolManagement $mgmtPreview
+
+        $outputs = if ($doc['outputs'] -is [System.Collections.IDictionary]) { $doc['outputs'] } else { @{} }
+        $fsStorageIds = @(if ($outputs.ContainsKey('fslogixLocalProfileStorageAccountResourceIds') -and $null -ne $outputs['fslogixLocalProfileStorageAccountResourceIds']) {
+            @($outputs['fslogixLocalProfileStorageAccountResourceIds']) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+        })
+        $hasFslogix = ($fsStorageIds.Count -gt 0)
+        $subIds = @(if ($outputs.ContainsKey('subscriptionIds') -and $null -ne $outputs['subscriptionIds']) {
+            @($outputs['subscriptionIds']) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+        })
+        $ext = if ($doc.ContainsKey('extensions') -and $doc['extensions'] -is [System.Collections.IDictionary]) { $doc['extensions'] } else { @{} }
+
+        $resolvedVmSku = if ($ext.ContainsKey('vmSku') -and -not [string]::IsNullOrWhiteSpace([string]$ext['vmSku'])) { [string]$ext['vmSku'] } elseif (-not [string]::IsNullOrWhiteSpace($VmSku)) { $VmSku } else { '' }
+        $resolvedOsDisk = if ($ext.ContainsKey('osDiskType') -and -not [string]::IsNullOrWhiteSpace([string]$ext['osDiskType'])) { [string]$ext['osDiskType'] } elseif (-not [string]::IsNullOrWhiteSpace($OsDiskType)) { $OsDiskType } else { '' }
+        $resolvedStorageSvc = if ($ext.ContainsKey('fslogixStorageService') -and -not [string]::IsNullOrWhiteSpace([string]$ext['fslogixStorageService'])) { [string]$ext['fslogixStorageService'] } elseif ($hasFslogix) { 'AzureFiles' } else { 'none' }
+        $resolvedContainerType = if ($ext.ContainsKey('fslogixContainerType') -and -not [string]::IsNullOrWhiteSpace([string]$ext['fslogixContainerType'])) { [string]$ext['fslogixContainerType'] } elseif ($hasFslogix) { 'ProfileContainer' } else { 'none' }
+        $resolvedSecurityType = if ($ext.ContainsKey('securityType') -and -not [string]::IsNullOrWhiteSpace([string]$ext['securityType'])) { [string]$ext['securityType'] } else { 'TrustedLaunch' }
+        $resolvedDiskEnc = if ($ext.ContainsKey('diskEncryption') -and -not [string]::IsNullOrWhiteSpace([string]$ext['diskEncryption'])) { [string]$ext['diskEncryption'] } else { 'pmk' }
+        $resolvedAvdAccess = if ($ext.ContainsKey('avdPublicNetworkAccess') -and -not [string]::IsNullOrWhiteSpace([string]$ext['avdPublicNetworkAccess'])) { [string]$ext['avdPublicNetworkAccess'] } elseif ([bool]$cpPreview.airGapped) { 'Disabled' } else { 'Enabled' }
+        $resolvedMonTopo = if ($ext.ContainsKey('monitoringTopology') -and -not [string]::IsNullOrWhiteSpace([string]$ext['monitoringTopology'])) { [string]$ext['monitoringTopology'] } elseif ($subIds.Count -gt 1) { 'multi-subscription' } else { 'single-subscription' }
+        $resolvedAmpls = if ($ext.ContainsKey('amplsPrivateMonitoring')) { [bool]$ext['amplsPrivateMonitoring'] } else { [bool]$cpPreview.airGapped }
+        $resolvedStig = if ($ext.ContainsKey('stigBaseline') -and -not [string]::IsNullOrWhiteSpace([string]$ext['stigBaseline'])) { [string]$ext['stigBaseline'] } else { 'none' }
+        $resolvedOptimizer = if ($ext.ContainsKey('osOptimizer') -and -not [string]::IsNullOrWhiteSpace([string]$ext['osOptimizer'])) { [string]$ext['osOptimizer'] } else { 'none' }
+        $resolvedAirGapped = if ($ext.ContainsKey('airGapped')) { [bool]$ext['airGapped'] } else { [bool]$cpPreview.airGapped }
+
+        $normalized = @{
+            schema                 = 'avd-federalavd-handoff/v1'
+            cloud                  = [string]$doc['cloud']
+            hostPoolManagement     = $mgmtPreview
+            poolType               = if ($ext.ContainsKey('poolType') -and -not [string]::IsNullOrWhiteSpace([string]$ext['poolType'])) { [string]$ext['poolType'] } else { 'pooled' }
+            identitySolution       = [string]$doc['identitySolution']
+            fslogixContainerType   = $resolvedContainerType
+            fslogixStorageService  = $resolvedStorageSvc
+            securityType           = $resolvedSecurityType
+            diskEncryption         = $resolvedDiskEnc
+            avdPublicNetworkAccess = $resolvedAvdAccess
+            monitoringTopology     = $resolvedMonTopo
+            amplsPrivateMonitoring = $resolvedAmpls
+            stigBaseline           = $resolvedStig
+            osOptimizer            = $resolvedOptimizer
+            vmSku                  = $resolvedVmSku
+            osDiskType             = $resolvedOsDisk
+            airGapped              = $resolvedAirGapped
+        }
+        foreach ($optKey in @('fslogixProfileStorageTier', 'fslogixProfileBillingModel', 'fslogixProfileStorageRedundancy', 'fslogixNetAppServiceLevel', 'appDelivery', 'controlPlaneSeparateSubscription', 'monitoringSeparateSubscription')) {
+            if ($ext.ContainsKey($optKey) -and $null -ne $ext[$optKey]) {
+                $normalized[$optKey] = $ext[$optKey]
+            }
+        }
+        $doc = $normalized
+    } elseif ($doc['schema'] -ne 'avd-federalavd-handoff/v1') {
+        throw "Unsupported handoff schema: '$($doc['schema'])'. Expected 'avd-federalavd-handoff/v1' or 'federalavd-handoff/v1'."
     }
     $requiredKeys = @(
         'cloud', 'hostPoolManagement', 'poolType', 'identitySolution',
@@ -707,11 +797,13 @@ function ConvertFrom-FederalAvdHandoff {
         }
     }
 
+    $resolvedProfileAuth = if ($isAvdOpsHandoff -and $storageSvc -eq 'none') { 'none' } else { $authMap[$idSolution] }
+
     return [pscustomobject]@{
         CloudProfile      = $cloudProfile
         TargetAdapter     = $targetAdapter
         JoinType          = $joinMap[$idSolution]
-        ProfileAuth       = $authMap[$idSolution]
+        ProfileAuth       = $resolvedProfileAuth
         ProfileAuthDetail = $authDetailMap[$idSolution]
         ProfileStorageSku = $profileStorageSku
         NetworkEgress     = $networkEgress
@@ -778,7 +870,7 @@ function New-AvdV2OfflineRunBundle {
     )
 
     $descriptor = if ($null -ne $FederalAvdHandoff) {
-        ConvertFrom-FederalAvdHandoff -Handoff $FederalAvdHandoff
+        ConvertFrom-FederalAvdHandoff -Handoff $FederalAvdHandoff -VmSku $VmSku -OsDiskType $OsDiskType
     } else {
         $cp = Get-AvdV2CloudProfile -Cloud $Cloud
         [pscustomobject]@{
@@ -837,10 +929,10 @@ function New-AvdV2OfflineRunBundle {
             manifestSha256 = $manifestHash
         }
         hardwareDescriptor = [ordered]@{
-            vmSku                  = [string]$descriptor.VmSku
+            vmSku                  = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.VmSku)) { [string]$descriptor.VmSku } else { $VmSku }
             vcpu                   = $Vcpu
             memoryGiB              = $MemoryGiB
-            osDiskType             = [string]$descriptor.OsDiskType
+            osDiskType             = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.OsDiskType)) { [string]$descriptor.OsDiskType } else { $OsDiskType }
             gpuSku                 = if ($ScenarioId -eq 'gpu-remoting-ux') { 'Standard_NV8ads_A10_v5' } else { 'none' }
             gpuVendor              = if ($ScenarioId -eq 'gpu-remoting-ux') { 'nvidia' } else { 'none' }
             gpuDriverMode          = if ($ScenarioId -eq 'gpu-remoting-ux') { 'extension' } else { 'none' }
