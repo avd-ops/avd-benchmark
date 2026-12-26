@@ -1076,7 +1076,7 @@ function Invoke-AvdBenchmarkProfile {
 
     $pinsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'PINS.json'
     if ([string]::IsNullOrWhiteSpace($AssessCommit) -or $AssessCommit -notmatch '^[0-9a-f]{40}$') {
-        $AssessCommit = '8102cb1ebf359127fdbc94644c780f85049fb5f9'
+        $AssessCommit = 'f8bb90a7852847f1366da1997096773056efa541'
         if (Test-Path -LiteralPath $pinsPath -PathType Leaf) {
             $pinsData = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
             if ($pinsData['commit'] -match '^[0-9a-f]{40}$') { $AssessCommit = [string]$pinsData['commit'] }
@@ -1366,7 +1366,7 @@ function ConvertFrom-EucScore {
     $exportHash = (Get-FileHash -LiteralPath $EucScoreCsvPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
     $pinsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'PINS.json'
-    $assessCommit = '8102cb1ebf359127fdbc94644c780f85049fb5f9'
+    $assessCommit = 'f8bb90a7852847f1366da1997096773056efa541'
     $predicatesSha = '93473a90380531bb5762beb4d05ab4db8178bbe08853388d869193e2845a5475'
     if (Test-Path -LiteralPath $pinsPath -PathType Leaf) {
         $pins = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json -AsHashtable
