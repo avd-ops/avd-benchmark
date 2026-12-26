@@ -877,7 +877,7 @@ function Invoke-AvdBenchmarkProfile {
         [string]$JoinType = 'entra-joined',
 
         [Parameter()]
-        [ValidateSet('entra-kerberos', 'ad-ds', 'entra-ds', 'none')]
+        [ValidateSet('entra-kerberos', 'entra-kerberos-cloud-only', 'entra-kerberos-hybrid', 'ad-ds', 'entra-ds', 'storage-key', 'none')]
         [string]$ProfileAuth = 'entra-kerberos',
 
         [Parameter()]
@@ -978,7 +978,16 @@ function Invoke-AvdBenchmarkProfile {
                 throw "FederalAVD handoff file not found: $FederalAvdHandoffPath"
             }
             $handoffJson = Get-Content -LiteralPath $FederalAvdHandoffPath -Raw
-            $handoff = ConvertFrom-FederalAvdHandoff -Handoff $handoffJson -VmSku $VmSku -OsDiskType $OsDiskType -ProfileStorageSku $ProfileStorageSku
+            $handoffParams = @{
+                Handoff           = $handoffJson
+                VmSku             = $VmSku
+                OsDiskType        = $OsDiskType
+                ProfileStorageSku = $ProfileStorageSku
+            }
+            if ($PSBoundParameters.ContainsKey('ProfileAuth')) {
+                $handoffParams['ProfileAuth'] = $ProfileAuth
+            }
+            $handoff = ConvertFrom-FederalAvdHandoff @handoffParams
             $Cloud = [string]$handoff.CloudProfile.id
             if (-not [string]::IsNullOrWhiteSpace([string]$handoff.VmSku)) { $VmSku = [string]$handoff.VmSku }
             if (-not [string]::IsNullOrWhiteSpace([string]$handoff.OsDiskType)) { $OsDiskType = [string]$handoff.OsDiskType }
