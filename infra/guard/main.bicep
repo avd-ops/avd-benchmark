@@ -8,6 +8,9 @@ targetScope = 'resourceGroup'
 @description('Azure region for standing guard and recorder resources.')
 param location string = resourceGroup().location
 
+@description('Azure region for Layer 3 and Layer 4 Automation Accounts (defaults to location; override when regional Automation Account quota is already consumed by another standing workload).')
+param automationLocation string = location
+
 @minLength(3)
 @maxLength(24)
 @description('Globally unique name for the guard and recorder Storage account.')
@@ -60,8 +63,10 @@ param tags object = {
 var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 var storageBlobDataReaderRoleId = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 
-// ABAC condition denying blob deletion, permanent deletion, and version deletion while permitting read/write/append.
-var noBlobDeleteCondition = '(!(ActionMatches{\'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete\'}) AND !(ActionMatches{\'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/permanentDelete/action\'}) AND !(ActionMatches{\'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/deleteBlobVersion/action\'}))'
+// ABAC condition denying blob deletion while permitting read/write/append on Storage Blob Data Contributor.
+// Storage Blob Data Contributor does not grant permanentDelete/action or deleteBlobVersion/action (ARM rejects
+// ActionMatches clauses referencing actions outside the assigned role); blobService also sets allowPermanentDelete: false.
+var noBlobDeleteCondition = '(!(ActionMatches{\'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete\'}))'
 
 var virtualNetworkRules = [
   for subnetId in allowedSubnetIds: {
@@ -248,7 +253,7 @@ resource runnerDetachedLogsAbacRbac 'Microsoft.Authorization/roleAssignments@202
 
 resource runsAutomationAccount 'Microsoft.Automation/automationAccounts@2023-11-01' = {
   name: runsAutomationAccountName
-  location: location
+  location: automationLocation
   tags: tags
   identity: {
     type: 'SystemAssigned'
@@ -264,7 +269,7 @@ resource runsAutomationAccount 'Microsoft.Automation/automationAccounts@2023-11-
 
 resource guardAutomationAccount 'Microsoft.Automation/automationAccounts@2023-11-01' = {
   name: guardAutomationAccountName
-  location: location
+  location: automationLocation
   tags: tags
   identity: {
     type: 'SystemAssigned'

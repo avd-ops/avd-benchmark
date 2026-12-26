@@ -1380,6 +1380,35 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
         }
     }
 
+    It 'Constrains main.bicep ABAC noBlobDeleteCondition to Storage Blob Data Contributor dataActions and supports automationLocation' {
+        $mainPath = Join-Path $script:RepoRoot 'infra/guard/main.bicep'
+        $raw = Get-Content -LiteralPath $mainPath -Raw
+
+        $condMatch = [regex]::Match($raw, "(?m)^var\s+noBlobDeleteCondition\s*=\s*'(.+)'\s*$")
+        $condMatch.Success | Should -BeTrue -Because 'main.bicep must declare var noBlobDeleteCondition'
+        $condExpr = $condMatch.Groups[1].Value
+
+        $allowedDataActions = @(
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/move/action',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'
+        )
+        $actionMatches = @([regex]::Matches($condExpr, "ActionMatches\{\\'([^']+)\\'\}") | ForEach-Object { $_.Groups[1].Value })
+        $actionMatches.Count | Should -BeGreaterOrEqual 1
+        foreach ($act in $actionMatches) {
+            ($allowedDataActions -contains $act) | Should -BeTrue -Because "Action '$act' is not in Storage Blob Data Contributor dataActions"
+        }
+        $actionMatches | Should -Contain 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete'
+        $condExpr | Should -Not -Match 'permanentDelete/action'
+        $condExpr | Should -Not -Match 'deleteBlobVersion/action'
+
+        $raw | Should -Match '(?m)^param\s+automationLocation\s+string\s*=\s*location\s*$'
+        $raw | Should -Match '(?s)resource\s+runsAutomationAccount\s+.*?location:\s*automationLocation'
+        $raw | Should -Match '(?s)resource\s+guardAutomationAccount\s+.*?location:\s*automationLocation'
+    }
+
     It 'Passes bash -n, strictly LF line endings, and hardened contract checks on scripts/runner/entrypoint.sh' {
         $entryPath = Join-Path $script:RunnerDir 'entrypoint.sh'
         Test-Path -LiteralPath $entryPath | Should -BeTrue
