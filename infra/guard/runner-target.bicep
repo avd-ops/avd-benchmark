@@ -102,8 +102,8 @@ var chainedFederalAvdTeardownActions = [
 
 var deadlineRoleActions = includeChainedFederalAvdTeardown ? concat(baseDeadlineActions, chainedFederalAvdTeardownActions) : baseDeadlineActions
 
-var batchRgId = subscriptionResourceId('Microsoft.Resources/subscriptions/resourceGroups', batchResourceGroupName)
-var sutRgId = !empty(sutResourceGroupName) ? subscriptionResourceId('Microsoft.Resources/subscriptions/resourceGroups', sutResourceGroupName) : ''
+var batchRgId = subscriptionResourceId('Microsoft.Resources/resourceGroups', batchResourceGroupName)
+var sutRgId = !empty(sutResourceGroupName) ? subscriptionResourceId('Microsoft.Resources/resourceGroups', sutResourceGroupName) : ''
 var deadlineAssignableScopes = (!empty(sutResourceGroupName) && includeChainedFederalAvdTeardown) ? [
   batchRgId
   sutRgId
@@ -112,7 +112,7 @@ var deadlineAssignableScopes = (!empty(sutResourceGroupName) && includeChainedFe
 ]
 
 var guardStopAssignableScopes = !empty(runnerResourceGroupName) ? [
-  subscriptionResourceId('Microsoft.Resources/subscriptions/resourceGroups', runnerResourceGroupName)
+  subscriptionResourceId('Microsoft.Resources/resourceGroups', runnerResourceGroupName)
 ] : [
   subscription().id
 ]
@@ -163,135 +163,65 @@ resource guardStopOnlyRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' 
 }
 
 // RG-scoped ExternalAttach RBAC for avd-bm-batch-* (Contributor for runner + Layer 3 Deadline role for aa-avdbm-runs).
-#disable-next-line no-deployments-resources
-resource batchRgRbacDeployment 'Microsoft.Resources/deployments@2022-09-01' = if (batchSafe) {
-  name: 'avdbm-batch-rbac-${uniqueString(subscription().id, batchResourceGroupName)}'
-  resourceGroup: batchResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(batchRgId, runnerPrincipalId, contributorRoleId)
-          properties: {
-            roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
-            principalId: runnerPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(batchRgId, runsAutomationPrincipalId, deadlineTeardownRole.name)
-          properties: {
-            roleDefinitionId: deadlineTeardownRole.id
-            principalId: runsAutomationPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-      ]
-    }
+module batchRgRunnerContributorRbac './modules/rg-role-assignment.bicep' = if (batchSafe) {
+  name: 'avdbm-batch-contrib-${uniqueString(subscription().id, batchResourceGroupName, runnerPrincipalId)}'
+  scope: resourceGroup(batchResourceGroupName)
+  params: {
+    assignmentName: guid(batchRgId, runnerPrincipalId, contributorRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: runnerPrincipalId
+  }
+}
+
+module batchRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (batchSafe) {
+  name: 'avdbm-batch-deadline-${uniqueString(subscription().id, batchResourceGroupName, runsAutomationPrincipalId)}'
+  scope: resourceGroup(batchResourceGroupName)
+  params: {
+    assignmentName: guid(batchRgId, runsAutomationPrincipalId, deadlineTeardownRole.name)
+    roleDefinitionId: deadlineTeardownRole.id
+    principalId: runsAutomationPrincipalId
   }
 }
 
 // RG-scoped ExternalAttach RBAC for SUT RG: Reader always; VM Contributor omitted for automated host pools.
-#disable-next-line no-deployments-resources
-resource sutRgReaderDeployment 'Microsoft.Resources/deployments@2022-09-01' = if (sutSafe) {
-  name: 'avdbm-sut-reader-${uniqueString(subscription().id, sutResourceGroupName)}'
-  resourceGroup: sutResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(sutRgId, runnerPrincipalId, readerRoleId)
-          properties: {
-            roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', readerRoleId)
-            principalId: runnerPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-      ]
-    }
+module sutRgReaderRbac './modules/rg-role-assignment.bicep' = if (sutSafe) {
+  name: 'avdbm-sut-reader-${uniqueString(subscription().id, sutResourceGroupName, runnerPrincipalId)}'
+  scope: resourceGroup(sutResourceGroupName)
+  params: {
+    assignmentName: guid(sutRgId, runnerPrincipalId, readerRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', readerRoleId)
+    principalId: runnerPrincipalId
   }
 }
 
-#disable-next-line no-deployments-resources
-resource sutRgVmContributorDeployment 'Microsoft.Resources/deployments@2022-09-01' = if (sutSafe && hostPoolManagement == 'standard') {
-  name: 'avdbm-sut-vmcontrib-${uniqueString(subscription().id, sutResourceGroupName)}'
-  resourceGroup: sutResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(sutRgId, runnerPrincipalId, vmContributorRoleId)
-          properties: {
-            roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', vmContributorRoleId)
-            principalId: runnerPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-      ]
-    }
+module sutRgVmContributorRbac './modules/rg-role-assignment.bicep' = if (sutSafe && hostPoolManagement == 'standard') {
+  name: 'avdbm-sut-vmcontrib-${uniqueString(subscription().id, sutResourceGroupName, runnerPrincipalId)}'
+  scope: resourceGroup(sutResourceGroupName)
+  params: {
+    assignmentName: guid(sutRgId, runnerPrincipalId, vmContributorRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', vmContributorRoleId)
+    principalId: runnerPrincipalId
   }
 }
 
-#disable-next-line no-deployments-resources
-resource sutRgDeadlineDeployment 'Microsoft.Resources/deployments@2022-09-01' = if (sutSafe && includeChainedFederalAvdTeardown) {
-  name: 'avdbm-sut-deadline-${uniqueString(subscription().id, sutResourceGroupName)}'
-  resourceGroup: sutResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(sutRgId, runsAutomationPrincipalId, deadlineTeardownRole.name)
-          properties: {
-            roleDefinitionId: deadlineTeardownRole.id
-            principalId: runsAutomationPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-      ]
-    }
+module sutRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (sutSafe && includeChainedFederalAvdTeardown) {
+  name: 'avdbm-sut-deadline-${uniqueString(subscription().id, sutResourceGroupName, runsAutomationPrincipalId)}'
+  scope: resourceGroup(sutResourceGroupName)
+  params: {
+    assignmentName: guid(sutRgId, runsAutomationPrincipalId, deadlineTeardownRole.name)
+    roleDefinitionId: deadlineTeardownRole.id
+    principalId: runsAutomationPrincipalId
   }
 }
 
 // RG-scoped Layer 4 stop-only role assignment onto runnerResourceGroupName when supplied upfront.
-#disable-next-line no-deployments-resources
-resource runnerRgGuardDeployment 'Microsoft.Resources/deployments@2022-09-01' = if (runnerRgSafe) {
-  name: 'avdbm-guard-stop-rbac-${uniqueString(subscription().id, runnerResourceGroupName)}'
-  resourceGroup: runnerResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/roleAssignments'
-          apiVersion: '2022-04-01'
-          name: guid(subscriptionResourceId('Microsoft.Resources/subscriptions/resourceGroups', runnerResourceGroupName), guardAutomationPrincipalId, guardStopOnlyRole.name)
-          properties: {
-            roleDefinitionId: guardStopOnlyRole.id
-            principalId: guardAutomationPrincipalId
-            principalType: 'ServicePrincipal'
-          }
-        }
-      ]
-    }
+module runnerRgGuardStopRbac './modules/rg-role-assignment.bicep' = if (runnerRgSafe) {
+  name: 'avdbm-guard-stop-rbac-${uniqueString(subscription().id, runnerResourceGroupName, guardAutomationPrincipalId)}'
+  scope: resourceGroup(runnerResourceGroupName)
+  params: {
+    assignmentName: guid(subscriptionResourceId('Microsoft.Resources/resourceGroups', runnerResourceGroupName), guardAutomationPrincipalId, guardStopOnlyRole.name)
+    roleDefinitionId: guardStopOnlyRole.id
+    principalId: guardAutomationPrincipalId
   }
 }
 
@@ -396,27 +326,13 @@ resource singleSubGuardDenyPolicyDef 'Microsoft.Authorization/policyDefinitions@
 }
 
 // Single-pass RG-scoped assignment of singleSubGuardDenyPolicyDef onto guardResourceGroupName (avoids circular dependency with main.bicep).
-#disable-next-line no-deployments-resources
-resource singleSubGuardDenyAssignment 'Microsoft.Resources/deployments@2022-09-01' = if (deploySingleSubGuardPolicy) {
+module singleSubGuardDenyAssignment './modules/rg-policy-assignment.bicep' = if (deploySingleSubGuardPolicy) {
   name: 'avdbm-assign-guard-deny-${uniqueString(subscription().id, guardResourceGroupName)}'
-  resourceGroup: guardResourceGroupName
-  properties: {
-    mode: 'Incremental'
-    template: {
-      contentVersion: '1.0.0.0'
-      resources: [
-        {
-          type: 'Microsoft.Authorization/policyAssignments'
-          apiVersion: '2024-04-01'
-          name: 'avdbm-deny-guard-mutation'
-          properties: {
-            policyDefinitionId: singleSubGuardDenyPolicyDef.id
-            displayName: 'Deny PUT/PATCH on rg-avdbm-guard Automation, Storage, and RBAC'
-            enforcementMode: 'Default'
-          }
-        }
-      ]
-    }
+  scope: resourceGroup(guardResourceGroupName)
+  params: {
+    assignmentName: 'avdbm-deny-guard-mutation'
+    policyDefinitionId: singleSubGuardDenyPolicyDef.id
+    displayName: 'Deny PUT/PATCH on rg-avdbm-guard Automation, Storage, and RBAC'
   }
 }
 

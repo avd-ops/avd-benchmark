@@ -1400,13 +1400,39 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
         $bicepBin = Get-PortableBicepPath
         $bicepBin | Should -Not -BeNullOrEmpty -Because 'bicep CLI must resolve on PATH or ~/.azure/bin'
 
-        foreach ($rel in @('infra/guard/main.bicep', 'infra/guard/runner-target.bicep')) {
+        foreach ($rel in @(
+            'infra/guard/main.bicep',
+            'infra/guard/runner-target.bicep',
+            'infra/guard/modules/rg-role-assignment.bicep',
+            'infra/guard/modules/rg-policy-assignment.bicep'
+        )) {
             $full = Join-Path $script:RepoRoot $rel
             Test-Path -LiteralPath $full | Should -BeTrue
             $raw = Get-Content -LiteralPath $full -Raw
             $raw | Should -Not -Match 'core\.windows\.net|vault\.azure\.net|management\.azure\.com|opinsights\.azure\.com|wvd\.microsoft\.com|azurecr\.io|azurewebsites\.net|database\.windows\.net|servicebus\.windows\.net|cloudapp\.azure\.com'
             $null = & $bicepBin build $full --stdout
             $LASTEXITCODE | Should -Be 0 -Because "bicep build failed for $rel"
+        }
+    }
+
+    It 'Emits valid nested deployment schemas and resourceGroups IDs from runner-target.bicep' {
+        $bicepBin = Get-PortableBicepPath
+        $bicepBin | Should -Not -BeNullOrEmpty -Because 'bicep CLI must resolve on PATH or ~/.azure/bin'
+
+        $rtPath = Join-Path $script:RepoRoot 'infra/guard/runner-target.bicep'
+        $raw = Get-Content -LiteralPath $rtPath -Raw
+        $raw | Should -Not -Match "subscriptionResourceId\(\s*'Microsoft\.Resources/subscriptions/resourceGroups'"
+
+        $compiledText = (& $bicepBin build $rtPath --stdout) -join "`n"
+        $LASTEXITCODE | Should -Be 0 -Because 'bicep build failed for infra/guard/runner-target.bicep'
+        $compiledText | Should -Not -Match "subscriptionResourceId\('Microsoft\.Resources/subscriptions/resourceGroups'"
+
+        $compiled = $compiledText | ConvertFrom-Json -Depth 64
+        $nested = @($compiled.resources | Where-Object { $_.type -eq 'Microsoft.Resources/deployments' })
+        $nested.Count | Should -BeGreaterOrEqual 1
+        foreach ($dep in $nested) {
+            $schemaVal = $dep.properties.template.'$schema'
+            $schemaVal | Should -Not -BeNullOrEmpty -Because "Nested deployment '$($dep.name)' must include template `$schema"
         }
     }
 
