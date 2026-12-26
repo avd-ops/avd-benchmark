@@ -1,0 +1,94 @@
+{
+  "schema": "avd-runner-assignable-roles/v1",
+  "abacDimensions": ["assignee", "roleDefinition", "scope", "actions"],
+  "allowlistedRoles": [
+    {
+      "id": "b24988ac-6180-42a0-ab88-20f7382dd24c",
+      "name": "Contributor",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Provision and tear down ephemeral benchmark batch and opted-in lab resource groups without RBAC delegation."
+    },
+    {
+      "id": "acdd72a7-3385-48ef-bd42-f606fba81ae7",
+      "name": "Reader",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Read-only inspection of target SUT and batch resource groups."
+    },
+    {
+      "id": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+      "name": "Storage Blob Data Contributor",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Stage and collect benchmark payloads and redacted artifacts inside scoped storage containers."
+    },
+    {
+      "id": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+      "name": "Storage Blob Data Reader",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Read staged artifacts or approval manifests without write or delete capability."
+    },
+    {
+      "id": "4633458b-17de-408a-b874-0445c86b69e6",
+      "name": "Key Vault Secrets User",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Read ephemeral batch Key Vault secrets during staging and teardown."
+    },
+    {
+      "id": "14b46e9e-c2b7-41b4-b07b-48a6ebf60603",
+      "name": "Key Vault Crypto Officer",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Manage ephemeral CMK keys in opted-in lab Key Vaults and Managed HSMs during chained deploy/teardown."
+    },
+    {
+      "id": "9980e02c-c2be-4d73-94e8-173b1dc7cf3c",
+      "name": "Virtual Machine Contributor",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*"],
+      "purpose": "Operate driver/sidecar VMs and standard non-automated lab session hosts."
+    },
+    {
+      "id": "4d97b98b-1d4f-4787-a291-c67834d212e7",
+      "name": "Network Contributor",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Attach NICs, NSGs, NAT Gateways, and Private Endpoints inside ephemeral batch/lab VNets."
+    },
+    {
+      "id": "f1a07417-d97a-45cb-824c-7a7467783830",
+      "name": "Managed Identity Operator",
+      "allowedScopes": ["avd-bm-batch-*", "rg-avd-lab-*", "avdops-*"],
+      "purpose": "Assign pre-approved managed identities to driver, sidecar, or lab VMs."
+    }
+  ],
+  "deniedRoleIds": [
+    "8e3af657-a8ff-443c-a75c-2fe8c4bcb635",
+    "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9",
+    "f58310d9-a781-492e-8548-55c8020b4f6e"
+  ],
+  "assigneeRules": {
+    "allowedPrincipalTypes": ["ServicePrincipal"],
+    "allowedIdentityNamePrefixes": ["id-avdbm-"],
+    "forbidSelfAssignment": true,
+    "forbidArbitraryPrincipalCreation": true
+  },
+  "scopeRules": {
+    "allowedResourceGroupPrefixes": ["avd-bm-batch-", "rg-avd-lab-", "avdops-"],
+    "excludedResourceGroupPrefixes": ["rg-avdbm-guard"]
+  },
+  "actionRules": {
+    "allowedRoleAssignmentActions": [
+      "Microsoft.Authorization/roleAssignments/write",
+      "Microsoft.Authorization/roleAssignments/delete"
+    ],
+    "requiredAbacConditionVersion": "2.0",
+    "requiredConditionTokens": [
+      "@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId]",
+      "@Request[Microsoft.Authorization/roleAssignments:PrincipalType]",
+      "@Request[Microsoft.Authorization/roleAssignments:PrincipalId]",
+      "@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId]",
+      "@Resource[Microsoft.Authorization/roleAssignments:PrincipalType]",
+      "@Resource[Microsoft.Authorization/roleAssignments:PrincipalId]"
+    ],
+    "forbiddenConditionTokens": [
+      "@Resource[Microsoft.Resources/subscriptions/resourceGroups:name]"
+    ],
+    "conditionFormat": "(!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}) OR (<@Request[...] clauses>)) AND (!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'}) OR (<@Resource[...] clauses>))"
+  }
+}

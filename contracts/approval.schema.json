@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/avd-benchmark-approval/v1.json",
+  "title": "avd-benchmark-approval/v1: single-use operator spend approval record",
+  "description": "Strict Draft 2020-12 contract for single-use, operator-bound, expiring sandbox batch approvals.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "batchId",
+    "operatorObjectId",
+    "goBatchRef",
+    "approvedUsd",
+    "currency",
+    "batchHash",
+    "batchEstimateDigest",
+    "issuedAtUtc",
+    "expiresAtUtc",
+    "nonce"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "schema": {
+      "type": "string",
+      "const": "avd-benchmark-approval/v1"
+    },
+    "batchId": {
+      "type": "string",
+      "pattern": "^b[0-9]{8}-[0-9]{4}(?:-[a-z0-9._-]{1,24})?$"
+    },
+    "operatorObjectId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "goBatchRef": {
+      "type": "string",
+      "pattern": "^go batch [A-Za-z0-9._-]+ \\$[0-9]+(?:\\.[0-9]{1,2})?$"
+    },
+    "approvedUsd": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 100000
+    },
+    "currency": {
+      "type": "string",
+      "const": "USD"
+    },
+    "batchHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "batchEstimateDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "issuedAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expiresAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32,64}$"
+    },
+    "consumedAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "consumedByGroupId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$"
+    }
+  }
+}
