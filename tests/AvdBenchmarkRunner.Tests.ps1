@@ -1,0 +1,1502 @@
+#requires -Version 7.2
+# Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+BeforeAll {
+    $script:RepoRoot = Split-Path -Parent $PSScriptRoot
+    $script:RunnerDir = Join-Path $script:RepoRoot 'scripts' 'runner'
+    $script:RunnerModulePath = Join-Path $script:RunnerDir 'AvdBenchmarkRunner.psm1'
+    $script:ContractsDir = Join-Path $script:RepoRoot 'contracts'
+    $script:AutomationDir = Join-Path $script:RunnerDir 'automation'
+    $script:SelfTestPath = $PSCommandPath
+
+    if (Test-Path -LiteralPath $script:RunnerModulePath) {
+        Import-Module $script:RunnerModulePath -Force
+    }
+
+    function script:Get-PortableBicepPath {
+        $cmd = Get-Command bicep -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+        if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            $winBin = Join-Path $env:USERPROFILE '.azure' 'bin' 'bicep.exe'
+            if (Test-Path -LiteralPath $winBin -PathType Leaf) { return $winBin }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($HOME)) {
+            $unixBin = Join-Path $HOME '.azure' 'bin' 'bicep'
+            if (Test-Path -LiteralPath $unixBin -PathType Leaf) { return $unixBin }
+        }
+        return $null
+    }
+
+    function script:Get-PortableBashPath {
+        if ($IsWindows) {
+            $gitBash = 'C:\Program Files\Git\bin\bash.exe'
+            if (Test-Path -LiteralPath $gitBash -PathType Leaf) { return $gitBash }
+        }
+        $cmd = Get-Command bash -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+        return $null
+    }
+
+    function script:Write-Utf8NoBomFile {
+        param(
+            [Parameter(Mandatory)][string]$Path,
+            [Parameter(Mandatory)][string]$Content
+        )
+        $parent = Split-Path -Parent $Path
+        if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $enc = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($Path, $Content, $enc)
+    }
+
+    function script:Invoke-RunnerPwsh {
+        param(
+            [Parameter(Mandatory)][string]$ScriptBody,
+            [hashtable]$EnvVars = @{}
+        )
+        $fullBody = $ScriptBody + "`nif (`$null -ne `$LASTEXITCODE) { exit `$LASTEXITCODE }"
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullBody))
+        $prev = @{}
+        foreach ($k in $EnvVars.Keys) {
+            $prev[$k] = [Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k, [string]$EnvVars[$k])
+        }
+        try {
+            $out = & pwsh -NoProfile -NonInteractive -EncodedCommand $encoded 2>&1
+            $rc = $LASTEXITCODE
+            return [pscustomobject]@{
+                ExitCode = $rc
+                Output   = (@($out) | ForEach-Object { "$_" }) -join "`n"
+            }
+        } finally {
+            foreach ($k in $EnvVars.Keys) {
+                [Environment]::SetEnvironmentVariable($k, $prev[$k])
+            }
+        }
+    }
+
+    function script:New-SyntheticBatchSpec {
+        param(
+            [string]$BatchId = 'b20261226-1800-wave1',
+            [string]$ExecutionMode = 'detached-aci',
+            [string]$GuardTopology = 'two-sub',
+            [bool]$AllowSingleSubSubscriptionScope = $false,
+            [string]$CloudProfile = 'commercial',
+            [string]$Region = 'eastus2',
+            [string]$GuardSubscriptionId = '11111111-1111-1111-1111-111111111111',
+            [string]$TargetSubscriptionId = '22222222-2222-2222-2222-222222222222',
+            [string]$ExecutionClass = 'unattended',
+            [double]$EstimatedHours = 2.0,
+            [int]$TrialsPerArm = 7,
+            [bool]$RequiresSidecar = $false,
+            [string]$ProbeType = 'standard',
+            [hashtable]$AirGapProfile = $null,
+            [hashtable]$LifecycleChain = $null,
+            [hashtable]$HandoffRef = $null,
+            [string[]]$AllowedRepoOwners = @('avd-ops')
+        )
+
+        $runnerScript = Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1'
+        $entrypoint = Join-Path $script:RunnerDir 'entrypoint.sh'
+        $runnerSha = if (Test-Path -LiteralPath $runnerScript) { Get-RunnerSha256Hex -Path $runnerScript } else { 'a' * 64 }
+        $entrySha = if (Test-Path -LiteralPath $entrypoint) { Get-RunnerSha256Hex -Path $entrypoint } else { 'b' * 64 }
+
+        $group = [ordered]@{
+            groupId        = 'g1-density'
+            executionClass = $ExecutionClass
+            region         = $Region
+            estimatedHours = $EstimatedHours
+            codeHashes     = [ordered]@{
+                sourceRepo         = 'avd-ops/avd-benchmark'
+                sourceSha          = 'c' * 40
+                runnerScriptSha256 = $runnerSha
+                entrypointSha256   = $entrySha
+            }
+            trialParams    = [ordered]@{
+                experimentMode  = 'FixedDensityAB'
+                trialsPerArm    = $TrialsPerArm
+                driverVmSku     = 'Standard_D4s_v5'
+                driverCount     = 2
+                requiresSidecar = $RequiresSidecar
+            }
+            steps          = @(
+                [ordered]@{
+                    stepId     = 'run-batch'
+                    scriptPath = 'scripts/runner/Invoke-AvdBenchmarkBatch.ps1'
+                    sha256     = $runnerSha
+                }
+            )
+        }
+        if ($ProbeType -ne 'standard') {
+            $group['probeType'] = $ProbeType
+        }
+
+        $batch = [ordered]@{
+            schema                         = 'benchmark-batch/v1'
+            batchId                        = $BatchId
+            executionMode                  = $ExecutionMode
+            guardTopology                  = $GuardTopology
+            allowSingleSubSubscriptionScope = $AllowSingleSubSubscriptionScope
+            cloudProfile                   = $CloudProfile
+            maxDriverVms                   = 4
+            runnerCommit                   = 'd' * 40
+            guardSubscriptionId            = $GuardSubscriptionId
+            targetSubscriptionId           = $TargetSubscriptionId
+            allowedRepoOwners              = $AllowedRepoOwners
+            groups                         = @($group)
+        }
+        if ($ExecutionMode -eq 'detached-aci') {
+            $batch['containerImageDigest'] = 'mcr.microsoft.com/azure-cloudshell@sha256:' + ('e' * 64)
+        }
+        if ($null -ne $AirGapProfile) {
+            $batch['airGapProfile'] = $AirGapProfile
+        }
+        if ($null -ne $LifecycleChain) {
+            $batch['lifecycleChain'] = $LifecycleChain
+        }
+        if ($null -ne $HandoffRef) {
+            $batch['handoffRef'] = $HandoffRef
+        }
+
+        $meters = @('vm:Standard_D4s_v5', 'disk:P10_LRS', 'natGateway:Standard', 'natGateway:DataProcessed', 'privateEndpoint:Standard', 'privateEndpoint:DataProcessed', 'privateDnsZone:Zone', 'privateDns:Queries', 'storage:StandardLrsGbMonth', 'storage:BlobWriteOps10k', 'logAnalytics:PerGB2018')
+        if ($RequiresSidecar) {
+            $meters += @('vm:Standard_B2s', 'disk:E10_LRS')
+        }
+        if ($ExecutionMode -eq 'detached-aci') {
+            $meters += @('aci:vCpuHour', 'aci:MemoryGiBHour', 'acr:StandardDaily', 'acr:DataTransferGb', 'automation:JobMinuteOverage')
+        }
+        $overrides = $null
+        if ($CloudProfile -in @('ussec', 'usnat')) {
+            $overrides = @{
+                'vm:Standard_D4s_v5'            = 0.192
+                'disk:P10_LRS'                  = 19.71
+                'vm:Standard_B2s'               = 0.0416
+                'disk:E10_LRS'                  = 9.60
+                'aci:vCpuHour'                  = 0.0405
+                'aci:MemoryGiBHour'             = 0.0044
+                'natGateway:Standard'           = 0.045
+                'natGateway:DataProcessed'      = 0.045
+                'privateEndpoint:Standard'      = 0.01
+                'privateEndpoint:DataProcessed' = 0.01
+                'privateDnsZone:Zone'           = 0.50
+                'privateDns:Queries'            = 0.40
+                'acr:StandardDaily'             = 0.667
+                'acr:DataTransferGb'            = 0.08
+                'automation:JobMinuteOverage'   = 0.002
+                'storage:StandardLrsGbMonth'    = 0.018
+                'storage:BlobWriteOps10k'       = 0.05
+                'logAnalytics:PerGB2018'        = 2.76
+            }
+        }
+        $priceData = Get-RunnerPrices -CloudProfile $CloudProfile -Region $Region -RequiredMeters $meters -OperatorOverrides $overrides
+        $estimate = Get-RunnerBatchCostEstimate -BatchConfig $batch -PriceData $priceData
+        $batch['writtenCostEstimate'] = $estimate
+        if ($ExecutionMode -eq 'detached-aci' -and -not $batch['groups'][0].Contains('runnerMaxUsd')) {
+            $batch['groups'][0]['runnerMaxUsd'] = [decimal]$estimate['detachedRunnerUsd']
+        }
+        $digests = Get-RunnerBatchDigests -BatchObject $batch
+        $batch['batchEstimateDigest'] = $digests.BatchEstimateDigest
+        $batch['batchHash'] = $digests.BatchHash
+        return $batch
+    }
+
+    function script:New-ValidAirGapProfile {
+        return [ordered]@{
+            armEndpoint   = 'https://management.contoso-airgap.local'
+            storageSuffix = 'core.contoso-airgap.local'
+            keyVaultSuffix = 'vault.contoso-airgap.local'
+            mcrMirror     = 'acr.contoso-airgap.local'
+            authAuthority = 'https://login.contoso-airgap.local'
+            graphEndpoint = 'https://graph.contoso-airgap.local'
+        }
+    }
+
+    function script:New-CleanGateInputs {
+        param(
+            [Parameter(Mandatory)][string]$RootDir,
+            [Parameter(Mandatory)][System.Collections.IDictionary]$Batch,
+            [string]$OperatorObjectId = '33333333-3333-3333-3333-333333333333',
+            [datetimeoffset]$NowUtc = [datetimeoffset]::Parse('2026-12-26T18:10:00Z')
+        )
+        New-Item -ItemType Directory -Path $RootDir -Force | Out-Null
+        $batchPath = Join-Path $RootDir 'batch.json'
+        $approvalPath = Join-Path $RootDir 'approval.json'
+        $attendedDir = Join-Path $RootDir 'records-attended'
+        $holdDir = Join-Path $RootDir 'holds'
+        New-Item -ItemType Directory -Path $attendedDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $holdDir -Force | Out-Null
+
+        $totalUsd = [Math]::Round([decimal]$Batch['writtenCostEstimate']['totalCeilingUsd'], 2)
+        $goRef = "go batch $($Batch['batchId']) `$$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $totalUsd))"
+        $approval = New-RunnerApprovalRecord -BatchConfig $Batch -OperatorObjectId $OperatorObjectId -GoBatchRef $goRef -ApprovedUsd $totalUsd -NowUtc $NowUtc
+
+        Write-Utf8NoBomFile -Path $batchPath -Content ($Batch | ConvertTo-Json -Depth 16)
+        Write-Utf8NoBomFile -Path $approvalPath -Content ($approval | ConvertTo-Json -Depth 8)
+
+        $grp = $Batch['groups'][0]
+        $attendedRec = [ordered]@{
+            schema         = 'avd-attended-record/v1'
+            batchId        = $Batch['batchId']
+            groupId        = $grp['groupId']
+            executionMode  = 'local'
+            outcome        = 'passed'
+            exitCode       = 0
+            completedAtUtc = $NowUtc.AddMinutes(-5).ToString('o')
+            sourceSha      = $grp['codeHashes']['sourceSha']
+            codeHashes     = $grp['codeHashes']
+            probeType      = 'standard'
+            probePassed    = $true
+        }
+        $attendedPath = Join-Path $attendedDir 'canary-pass.json'
+        Write-Utf8NoBomFile -Path $attendedPath -Content ($attendedRec | ConvertTo-Json -Depth 8)
+
+        $ciPath = Join-Path $RootDir 'ci-checks.json'
+        Write-Utf8NoBomFile -Path $ciPath -Content (@(
+            @{ name = 'hygiene'; status = 'completed'; conclusion = 'success' },
+            @{ name = 'pester'; status = 'completed'; conclusion = 'success' },
+            @{ name = 'bicep'; status = 'completed'; conclusion = 'skipped' }
+        ) | ConvertTo-Json -Depth 4)
+
+        $whatIfPath = Join-Path $RootDir 'whatif.json'
+        Write-Utf8NoBomFile -Path $whatIfPath -Content (@{
+            status        = 'Succeeded'
+            resourceTypes = @('Microsoft.Compute/virtualMachines', 'Microsoft.Network/networkInterfaces')
+        } | ConvertTo-Json -Depth 4)
+
+        $rbacPath = Join-Path $RootDir 'rbac-state.json'
+        Write-Utf8NoBomFile -Path $rbacPath -Content (@{
+            allowSharedKeyAccess         = $false
+            lockedWormEnabled            = $false
+            recordsAttendedRunnerDenied  = $true
+            recordsDetachedDeleteDenied  = $true
+            hostPoolManagement           = 'standard'
+            sutRunCommandRoleAssigned    = $false
+            runnerGuardSubRolesCount     = 0
+            enableChainedSubscriptionScope = $false
+            guardResourceGroupLocked     = $true
+            unlockedRetentionEnabled     = $true
+            policyDenyGuardAutomation    = $true
+            policyDenyGuardStorage       = $true
+            policyDenyGuardRbac          = $true
+            approvedAssigneePrincipalIds = @('44444444-4444-4444-4444-444444444444')
+            roleAssignmentSpec           = @{
+                roleDefinitionId  = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
+                principalType     = 'ServicePrincipal'
+                principalId       = '44444444-4444-4444-4444-444444444444'
+                principalName     = 'id-avdbm-batch-01'
+                runnerPrincipalId = '55555555-5555-5555-5555-555555555555'
+                scope             = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/avd-bm-batch-01'
+                actions           = @('Microsoft.Authorization/roleAssignments/write')
+                conditionVersion  = '2.0'
+                condition         = "(!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444})) AND (!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'}) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444}))"
+            }
+        } | ConvertTo-Json -Depth 8)
+
+        $quotaPath = Join-Path $RootDir 'quota-state.json'
+        Write-Utf8NoBomFile -Path $quotaPath -Content (@{
+            healthClean                  = $true
+            entraAuClean                 = $true
+            avdBmTestResidueCount        = 0
+            openRunsCount                = 0
+            settlementLagHours           = 72
+            settledSpendUsd              = 50.00
+            unsettledLagEstimateUsd      = 25.00
+            monthlyCapUsd                = 500.00
+            activeRunsThisMonth          = 0
+            monthlyRunCap                = 10
+            skuAvailableInZone           = $true
+            skuRestricted                = $false
+            vcpuQuotaOk                  = $true
+            aciQuotaOk                   = $true
+            diskQuotaOk                  = $true
+            nicQuotaOk                   = $true
+            publicIpQuotaOk              = $true
+            managedHsmSoftDeleteQuotaOk  = $true
+        } | ConvertTo-Json -Depth 6)
+
+        return [pscustomobject]@{
+            BatchPath    = $batchPath
+            ApprovalPath = $approvalPath
+            AttendedDir  = $attendedDir
+            HoldDir      = $holdDir
+            CiPath       = $ciPath
+            WhatIfPath   = $whatIfPath
+            RbacPath     = $rbacPath
+            QuotaPath    = $quotaPath
+        }
+    }
+}
+
+Describe '1. Safe JSON Parser (Read-RunnerJsonSafe)' {
+    It 'Reads valid UTF-8 JSON without BOM from path and raw text' {
+        $p = Join-Path $TestDrive 'safe-ok.json'
+        Write-Utf8NoBomFile -Path $p -Content '{"alpha":1,"nested":{"beta":"ok"}}'
+        $obj = Read-RunnerJsonSafe -Path $p
+        $obj['alpha'] | Should -Be 1
+        $obj['nested']['beta'] | Should -Be 'ok'
+
+        $rawObj = Read-RunnerJsonSafe -RawText '{"x":true}'
+        $rawObj['x'] | Should -BeTrue
+    }
+
+    It 'Rejects files exceeding 512 KiB (-MaxBytes)' {
+        $p = Join-Path $TestDrive 'too-big.json'
+        $bigVal = 'a' * 524300
+        Write-Utf8NoBomFile -Path $p -Content "{`"data`":`"$bigVal`"}"
+        { Read-RunnerJsonSafe -Path $p } | Should -Throw
+    }
+
+    It 'Rejects UTF-8 BOM by default and accepts it only with -AllowBom' {
+        $p = Join-Path $TestDrive 'bom.json'
+        $encBom = [System.Text.UTF8Encoding]::new($true)
+        [System.IO.File]::WriteAllText($p, '{"ok":1}', $encBom)
+        { Read-RunnerJsonSafe -Path $p } | Should -Throw
+        $parsed = Read-RunnerJsonSafe -Path $p -AllowBom
+        $parsed['ok'] | Should -Be 1
+    }
+
+    It 'Rejects comments, trailing commas, and MaxDepth > 12' {
+        { Read-RunnerJsonSafe -RawText "// comment`n{`"a`":1}" } | Should -Throw
+        { Read-RunnerJsonSafe -RawText '{"a":1,}' } | Should -Throw
+
+        $deep = ('{"x":' * 13) + '1' + ('}' * 13)
+        { Read-RunnerJsonSafe -RawText $deep } | Should -Throw
+    }
+
+    It 'Rejects case-insensitive duplicate keys, non-ASCII keys, and control chars in keys' {
+        { Read-RunnerJsonSafe -RawText '{"Item":1,"item":2}' } | Should -Throw
+        { Read-RunnerJsonSafe -RawText "{`"k$([char]0x00E9)y`":1}" } | Should -Throw
+        { Read-RunnerJsonSafe -RawText "{`"bad\u001bkey`":1}" } | Should -Throw
+    }
+
+    It 'Rejects reserved prototype/PowerShell key "<Key>"' -ForEach @(
+        @{ Key = '__proto__' }
+        @{ Key = 'constructor' }
+        @{ Key = 'prototype' }
+        @{ Key = 'psobject' }
+        @{ Key = 'psbase' }
+        @{ Key = 'psadapted' }
+        @{ Key = 'psextended' }
+        @{ Key = 'pstypenames' }
+    ) {
+        { Read-RunnerJsonSafe -RawText "{`"$Key`":1}" } | Should -Throw
+    }
+
+    It 'Rejects reparse points (junction/symlink) in path chain' {
+        $realDir = Join-Path $TestDrive 'reparse-real'
+        $linkDir = Join-Path $TestDrive 'reparse-link'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
+        $realFile = Join-Path $realDir 'data.json'
+        Write-Utf8NoBomFile -Path $realFile -Content '{"a":1}'
+
+        $kind = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        New-Item -ItemType $kind -Path $linkDir -Target $realDir | Out-Null
+        $linkedFile = Join-Path $linkDir 'data.json'
+        { Read-RunnerJsonSafe -Path $linkedFile } | Should -Throw
+    }
+}
+
+Describe '2. Draft 2020-12 Schema Validator (Test-RunnerJsonSchema)' {
+    BeforeAll {
+        $script:BatchSchema = Read-RunnerJsonSafe -Path (Join-Path $script:ContractsDir 'benchmark-batch.schema.json')
+        $script:ApprovalSchema = Read-RunnerJsonSafe -Path (Join-Path $script:ContractsDir 'approval.schema.json')
+    }
+
+    It 'Validates benchmark-batch/v1 positive vectors (detached-aci, local, ussec with airGapProfile)' {
+        $b1 = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $r1 = Test-RunnerJsonSchema -Data $b1 -Schema $script:BatchSchema
+        $r1.Valid | Should -BeTrue -Because ($r1.Errors -join '; ')
+
+        $b2 = New-SyntheticBatchSpec -ExecutionMode 'local'
+        $r2 = Test-RunnerJsonSchema -Data $b2 -Schema $script:BatchSchema
+        $r2.Valid | Should -BeTrue -Because ($r2.Errors -join '; ')
+
+        $b3 = New-SyntheticBatchSpec -ExecutionMode 'local' -CloudProfile 'ussec' -Region 'ussecwest' -AirGapProfile (New-ValidAirGapProfile)
+        $r3 = Test-RunnerJsonSchema -Data $b3 -Schema $script:BatchSchema
+        $r3.Valid | Should -BeTrue -Because ($r3.Errors -join '; ')
+    }
+
+    It 'Enforces additionalProperties: false, required fields, if/then conditionals, and \A...\z regex anchoring' {
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $b['unexpectedRootProp'] = 'nope'
+        (Test-RunnerJsonSchema -Data $b -Schema $script:BatchSchema).Valid | Should -BeFalse
+
+        $noDigest = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $noDigest.Remove('containerImageDigest')
+        (Test-RunnerJsonSchema -Data $noDigest -Schema $script:BatchSchema).Valid | Should -BeFalse
+
+        $ussecNoAirGap = New-SyntheticBatchSpec -ExecutionMode 'local' -CloudProfile 'ussec' -Region 'ussecwest'
+        (Test-RunnerJsonSchema -Data $ussecNoAirGap -Schema $script:BatchSchema).Valid | Should -BeFalse
+
+        $trailingNewline = New-SyntheticBatchSpec -ExecutionMode 'local'
+        $trailingNewline['runnerCommit'] = ('a' * 40) + "`n"
+        (Test-RunnerJsonSchema -Data $trailingNewline -Schema $script:BatchSchema).Valid | Should -BeFalse
+    }
+
+    It 'Fails closed on unsupported Draft 2020-12 keywords at schema load time and supports -ThrowOnError' {
+        $badSchema = [ordered]@{
+            type                 = 'object'
+            additionalProperties = $false
+            patternProperties    = @{ '^x-' = @{ type = 'string' } }
+        }
+        { Test-RunnerJsonSchema -Data @{ 'x-a' = 'v' } -Schema $badSchema } | Should -Throw
+
+        $badApproval = [ordered]@{ schema = 'avd-benchmark-approval/v1' }
+        { Test-RunnerJsonSchema -Data $badApproval -Schema $script:ApprovalSchema -ThrowOnError } | Should -Throw
+    }
+}
+
+Describe '3. Canonical Digest Split (ConvertTo-RunnerCanonicalJson & Get-RunnerBatchDigests)' {
+    It 'Separates batchHash, batchEstimateDigest, and sutEstimateDigest and ignores derived/volatile fields' {
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $sutCfg = [ordered]@{ schema = 'deploy-config/v1'; region = 'eastus2'; sku = 'Standard_D4s_v5' }
+        $sutEst = [ordered]@{
+            schema         = 'written-cost-estimate/v2'
+            totalCeilingUsd = 42.50
+            pricedAtUtc    = '2026-12-26T17:00:00Z'
+            estimateDigest = 'f' * 64
+            goBatchRef     = 'go batch lab $42.50'
+        }
+
+        $d1 = Get-RunnerBatchDigests -BatchObject $b -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst
+        $d1.BatchHash | Should -Match '^[0-9a-f]{64}$'
+        $d1.BatchEstimateDigest | Should -Match '^[0-9a-f]{64}$'
+        $d1.SutEstimateDigest | Should -Match '^[0-9a-f]{64}$'
+        $d1.BatchHash | Should -Not -Be $d1.BatchEstimateDigest
+        $d1.BatchEstimateDigest | Should -Not -Be $d1.SutEstimateDigest
+
+        $bMutated = Read-RunnerJsonSafe -RawText ($b | ConvertTo-Json -Depth 16)
+        $bMutated['batchHash'] = '0' * 64
+        $bMutated['batchEstimateDigest'] = '1' * 64
+        $bMutated['approval'] = @{ nonce = 'ignored' }
+        $bMutated['writtenCostEstimate']['pricedAtUtc'] = '2026-12-27T00:00:00Z'
+        $sutEst['pricedAtUtc'] = '2026-12-27T00:00:00Z'
+        $sutEst['estimateDigest'] = '0' * 64
+
+        $d2 = Get-RunnerBatchDigests -BatchObject $bMutated -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst
+        $d2.BatchHash | Should -Be $d1.BatchHash
+        $d2.BatchEstimateDigest | Should -Be $d1.BatchEstimateDigest
+        $d2.SutEstimateDigest | Should -Be $d1.SutEstimateDigest
+
+        $bMutated['groups'][0]['steps'][0]['stepId'] = 'changed-step'
+        $d3 = Get-RunnerBatchDigests -BatchObject $bMutated
+        $d3.BatchHash | Should -Not -Be $d1.BatchHash
+        $d3.BatchEstimateDigest | Should -Be $d1.BatchEstimateDigest
+    }
+
+    It 'Isolates lifecycleChain.sutEstimateDigest and writtenCostEstimate.sutEstimateDigest from batchEstimateDigest' {
+        $chain = [ordered]@{
+            deployConfigDigest = '1' * 64
+            sutEstimateDigest  = '2' * 64
+            avdOpsCommit       = '3' * 40
+            labRunId           = 'lab-run-iso'
+            optInLabRgTeardown = $true
+        }
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci' -LifecycleChain $chain
+        $b['writtenCostEstimate']['sutEstimateDigest'] = '4' * 64
+        $dBase = Get-RunnerBatchDigests -BatchObject $b
+
+        $bMutChain = Read-RunnerJsonSafe -RawText ($b | ConvertTo-Json -Depth 16)
+        $bMutChain['lifecycleChain']['sutEstimateDigest'] = '9' * 64
+        $dMutChain = Get-RunnerBatchDigests -BatchObject $bMutChain
+        $dMutChain.BatchHash | Should -Not -Be $dBase.BatchHash
+        $dMutChain.BatchEstimateDigest | Should -Be $dBase.BatchEstimateDigest
+
+        $bMutEst = Read-RunnerJsonSafe -RawText ($b | ConvertTo-Json -Depth 16)
+        $bMutEst['writtenCostEstimate']['sutEstimateDigest'] = '8' * 64
+        $dMutEst = Get-RunnerBatchDigests -BatchObject $bMutEst
+        $dMutEst.BatchHash | Should -Not -Be $dBase.BatchHash
+        $dMutEst.BatchEstimateDigest | Should -Be $dBase.BatchEstimateDigest
+    }
+
+    It 'Normalizes key ordering, numbers, and ECMA-262 escapes in ConvertTo-RunnerCanonicalJson' {
+        $obj = [ordered]@{
+            z = 'a+b<c>d&e''f'
+            a = [ordered]@{ n1 = [decimal]12.50; n2 = [decimal]10.00; n3 = -0.0 }
+            m = "`b`f`n`r`t`"\"
+        }
+        $canon = ConvertTo-RunnerCanonicalJson -InputObject $obj
+        $canon | Should -Be '{"a":{"n1":12.5,"n2":10,"n3":0},"m":"\b\f\n\r\t\"\\","z":"a+b<c>d&e''f"}'
+        { ConvertTo-RunnerCanonicalJson -InputObject @{ bad = [double]::NaN } } | Should -Throw
+        { ConvertTo-RunnerCanonicalJson -InputObject @{ bad = [double]::PositiveInfinity } } | Should -Throw
+    }
+}
+
+Describe '4. Single-Use Approval Creation & Replay Rejection' {
+    It 'Creates schema-valid approval.json and rejects replay, expiry, bare go, insufficient USD, and digest mismatch' {
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $opId = '33333333-3333-3333-3333-333333333333'
+        $now = [datetimeoffset]::Parse('2026-12-26T18:00:00Z')
+        $usd = [Math]::Round([decimal]$b['writtenCostEstimate']['totalCeilingUsd'], 2)
+        $goRef = "go batch $($b['batchId']) `$$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $usd))"
+
+        $app = New-RunnerApprovalRecord -BatchConfig $b -OperatorObjectId $opId -GoBatchRef $goRef -ApprovedUsd $usd -ExpiresInHours 24 -NowUtc $now
+        (Test-RunnerApprovalRecord -Approval $app -BatchConfig $b -NowUtc $now.AddHours(1)) | Should -Not -BeNullOrEmpty
+
+        { New-RunnerApprovalRecord -BatchConfig $b -OperatorObjectId $opId -GoBatchRef 'go' -ApprovedUsd $usd -NowUtc $now } | Should -Throw
+        { New-RunnerApprovalRecord -BatchConfig $b -OperatorObjectId $opId -GoBatchRef $goRef -ApprovedUsd ([Math]::Max(0.01, [double]$usd - 1.0)) -NowUtc $now } | Should -Throw
+
+        { Test-RunnerApprovalRecord -Approval $app -BatchConfig $b -ConsumedNonces @($app['nonce']) -NowUtc $now.AddMinutes(5) } | Should -Throw
+        { Test-RunnerApprovalRecord -Approval $app -BatchConfig $b -NowUtc $now.AddHours(25) } | Should -Throw
+
+        $consumed = Read-RunnerJsonSafe -RawText ($app | ConvertTo-Json -Depth 8)
+        $consumed['consumedAtUtc'] = $now.AddMinutes(2).ToString('o')
+        { Test-RunnerApprovalRecord -Approval $consumed -BatchConfig $b -NowUtc $now.AddMinutes(5) } | Should -Throw
+
+        $tamperedBatch = Read-RunnerJsonSafe -RawText ($b | ConvertTo-Json -Depth 16)
+        $tamperedBatch['batchHash'] = '0' * 64
+        { Test-RunnerApprovalRecord -Approval $app -BatchConfig $tamperedBatch -NowUtc $now.AddMinutes(5) } | Should -Throw
+
+        $tamperedPayload = Read-RunnerJsonSafe -RawText ($b | ConvertTo-Json -Depth 16)
+        $tamperedPayload['groups'][0]['steps'][0]['stepId'] = 'tampered-step'
+        { Test-RunnerApprovalRecord -Approval $app -BatchConfig $tamperedPayload -NowUtc $now.AddMinutes(5) } | Should -Throw
+    }
+
+    It 'Approve-AvdBenchmarkBatch.ps1 CLI writes approval.json and rejects bare go' {
+        $work = Join-Path $TestDrive 'approve-cli'
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $bPath = Join-Path $work 'batch.json'
+        $aPath = Join-Path $work 'approval.json'
+        Write-Utf8NoBomFile -Path $bPath -Content ($b | ConvertTo-Json -Depth 16)
+
+        $usd = [Math]::Round([decimal]$b['writtenCostEstimate']['totalCeilingUsd'], 2)
+        $goRef = "go batch $($b['batchId']) `$$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $usd))"
+        $approveScript = Join-Path $script:RunnerDir 'Approve-AvdBenchmarkBatch.ps1'
+
+        $okRes = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$approveScript' -BatchFile '$bPath' -GoBatchRef '$goRef' -OperatorObjectId '33333333-3333-3333-3333-333333333333' -ApprovedUsd $usd -ApprovalOutputPath '$aPath' | Out-Null
+"@
+        $okRes.ExitCode | Should -Be 0 -Because $okRes.Output
+        Test-Path -LiteralPath $aPath | Should -BeTrue
+        $parsedApp = Read-RunnerJsonSafe -Path $aPath
+        $parsedApp['schema'] | Should -Be 'avd-benchmark-approval/v1'
+
+        $badRes = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$approveScript' -BatchFile '$bPath' -GoBatchRef 'go' -OperatorObjectId '33333333-3333-3333-3333-333333333333' -ApprovedUsd $usd -ApprovalOutputPath '$aPath'
+"@
+        $badRes.ExitCode | Should -Not -Be 0
+    }
+}
+
+Describe '5. 4-Layer Hour-Unit Cascade (Get-RunnerCascadeSchedule)' {
+    It 'Enforces S=0.25 and InternalDeadline precedes T_kill precedes D_fire precedes T_stop precedes L + H_planned_ceiling for <EstimatedHours>h' -ForEach @(
+        @{ EstimatedHours = 0.5; ExpectedDeadline = 0.75; ExpectedTeardown = 1.0 }
+        @{ EstimatedHours = 2.0; ExpectedDeadline = 3.0; ExpectedTeardown = 1.0 }
+        @{ EstimatedHours = 8.0; ExpectedDeadline = 12.0; ExpectedTeardown = 4.0 }
+    ) {
+        $launch = [datetimeoffset]::Parse('2026-12-26T18:00:00Z')
+        $sched = Get-RunnerCascadeSchedule -LaunchTimeUtc $launch -EstimatedHours $EstimatedHours
+        $sched.StartupCapHours | Should -Be 0.25
+        $sched.DeadlineHours | Should -Be $ExpectedDeadline
+        $sched.TeardownBudgetHours | Should -Be $ExpectedTeardown
+        $sched.SigkillGraceHours | Should -BeGreaterThan 0.083 -Because '5 min / 60'
+        $sched.SigkillGraceHours | Should -BeLessThan 0.084 -Because '5 min / 60'
+        $sched.SchedulerJitterHours | Should -Be 0.25
+
+        $sched.InternalDeadlineUtc | Should -BeLessThan $sched.EntrypointKillUtc
+        $sched.EntrypointKillUtc | Should -BeLessThan $sched.Layer3FireUtc
+        $sched.Layer3FireUtc | Should -BeLessThan $sched.Layer4StopUtc
+        $sched.Layer4StopUtc | Should -BeLessThan $launch.AddHours($sched.PlannedCeilingHours)
+    }
+}
+
+Describe '6. Retail Prices, Cloud Profiles, ABAC Roles & New-AvdBenchmarkBatch' {
+    It 'Reads pinned retail snapshot, fails closed on unknown meters, and restricts -LivePricing to commercial' {
+        $prices = Get-RunnerPrices -CloudProfile 'commercial' -Region 'eastus2' -RequiredMeters @('vm:Standard_D4s_v5', 'aci:vCpuHour')
+        $prices | Should -Not -BeNullOrEmpty
+
+        { Get-RunnerPrices -CloudProfile 'commercial' -Region 'eastus2' -RequiredMeters @('vm:NonExistent_SKU_v99') } | Should -Throw
+        { Get-RunnerPrices -CloudProfile 'usgov' -Region 'usgovvirginia' -RequiredMeters @('vm:Standard_D4s_v5') -LivePricing } | Should -Throw
+        { Get-RunnerPrices -CloudProfile 'ussec' -Region 'ussecwest' -RequiredMeters @('vm:Standard_D4s_v5') -LivePricing } | Should -Throw
+
+        $mockHttp = { param($Uri) return @{ Items = @(@{ meterKey = 'vm:Standard_D4s_v5'; unit = '1 Hour'; retailPrice = 0.205 }) } }
+        $liveRes = Get-RunnerPrices -CloudProfile 'commercial' -Region 'eastus2' -RequiredMeters @('vm:Standard_D4s_v5') -LivePricing -HttpRequester $mockHttp
+        $liveRes.UsedLive | Should -BeTrue
+        $liveRes.PriceSource | Should -Be 'azure-retail-prices-live'
+        $liveRes.Items['vm:Standard_D4s_v5']['retailPrice'] | Should -Be 0.205d
+    }
+
+    It 'Enforces 6-field airGapProfile on ussec/usnat and evaluates 4-dimension ABAC role policy' {
+        { Get-RunnerCloudProfile -CloudProfile 'ussec' } | Should -Throw
+        $incompleteAirGap = New-ValidAirGapProfile
+        $incompleteAirGap.Remove('graphEndpoint')
+        { Get-RunnerCloudProfile -CloudProfile 'ussec' -AirGapProfile $incompleteAirGap } | Should -Throw
+        $okAirGap = Get-RunnerCloudProfile -CloudProfile 'ussec' -AirGapProfile (New-ValidAirGapProfile)
+        $okAirGap | Should -Not -BeNullOrEmpty
+
+        $goodRole = @{
+            roleDefinitionId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
+            principalType    = 'ServicePrincipal'
+            principalId      = '44444444-4444-4444-4444-444444444444'
+            principalName    = 'id-avdbm-batch-01'
+            runnerPrincipalId = '55555555-5555-5555-5555-555555555555'
+            scope            = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/avd-bm-batch-01'
+            actions          = @('Microsoft.Authorization/roleAssignments/write')
+            conditionVersion = '2.0'
+            condition        = "(!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444})) AND (!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'}) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444}))"
+        }
+        $roleOk = Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $goodRole
+        $roleOk.Allowed | Should -BeTrue
+
+        $ownerSpec = $goodRole.Clone()
+        $ownerSpec['roleDefinitionId'] = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $ownerSpec).Allowed | Should -BeFalse
+
+        $guardScopeSpec = $goodRole.Clone()
+        $guardScopeSpec['scope'] = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-avdbm-guard'
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $guardScopeSpec).Allowed | Should -BeFalse
+
+        $selfAssignSpec = $goodRole.Clone()
+        $selfAssignSpec['principalId'] = $selfAssignSpec['runnerPrincipalId']
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $selfAssignSpec).Allowed | Should -BeFalse
+    }
+
+    It 'New-AvdBenchmarkBatch.ps1 builds schema-valid benchmark-batch/v1 with runnerMaxUsd and separate sutEstimateDigest' {
+        $work = Join-Path $TestDrive 'new-batch-cli'
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $groupsPath = Join-Path $work 'groups.json'
+        $sutCfgPath = Join-Path $work 'sut-cfg.json'
+        $sutEstPath = Join-Path $work 'sut-est.json'
+        $outPath = Join-Path $work 'batch-out.json'
+
+        $runnerScript = Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1'
+        $entrypoint = Join-Path $script:RunnerDir 'entrypoint.sh'
+        $runnerSha = Get-RunnerSha256Hex -Path $runnerScript
+        $entrySha = Get-RunnerSha256Hex -Path $entrypoint
+
+        Write-Utf8NoBomFile -Path $groupsPath -Content (@(
+            @{
+                groupId        = 'g1-density'
+                executionClass = 'unattended'
+                region         = 'eastus2'
+                estimatedHours = 2.0
+                codeHashes     = @{
+                    sourceRepo         = 'avd-ops/avd-benchmark'
+                    sourceSha          = 'c' * 40
+                    runnerScriptSha256 = $runnerSha
+                    entrypointSha256   = $entrySha
+                }
+                trialParams    = @{
+                    experimentMode  = 'FixedDensityAB'
+                    trialsPerArm    = 7
+                    driverVmSku     = 'Standard_D4s_v5'
+                    driverCount     = 2
+                    requiresSidecar = $false
+                }
+                steps          = @(
+                    @{ stepId = 'run-batch'; scriptPath = 'scripts/runner/Invoke-AvdBenchmarkBatch.ps1'; sha256 = $runnerSha }
+                )
+            }
+        ) | ConvertTo-Json -Depth 10)
+        Write-Utf8NoBomFile -Path $sutCfgPath -Content (@{ schema = 'deploy-config/v1'; region = 'eastus2' } | ConvertTo-Json)
+        Write-Utf8NoBomFile -Path $sutEstPath -Content (@{ schema = 'written-cost-estimate/v2'; totalCeilingUsd = 15.00; pricedAtUtc = '2026-12-26T18:00:00Z' } | ConvertTo-Json)
+
+        $newScript = Join-Path $script:RunnerDir 'New-AvdBenchmarkBatch.ps1'
+        $res = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$newScript' -BatchId 'b20261226-1815-cli' -ExecutionMode 'detached-aci' -GuardTopology 'two-sub' -CloudProfile 'commercial' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111' -TargetSubscriptionId '22222222-2222-2222-2222-222222222222' -RunnerCommit ('d' * 40) -ContainerImageDigest ('mcr.microsoft.com/azure-cloudshell@sha256:' + ('e' * 64)) -GroupsJsonPath '$groupsPath' -SutConfigPath '$sutCfgPath' -SutWrittenCostEstimatePath '$sutEstPath' -OutputPath '$outPath' | Out-Null
+"@
+        $res.ExitCode | Should -Be 0 -Because $res.Output
+        $written = Read-RunnerJsonSafe -Path $outPath
+        $batchSchema = Read-RunnerJsonSafe -Path (Join-Path $script:ContractsDir 'benchmark-batch.schema.json')
+        (Test-RunnerJsonSchema -Data $written -Schema $batchSchema).Valid | Should -BeTrue
+        $written['groups'][0].Contains('runnerMaxUsd') | Should -BeTrue
+        $written['writtenCostEstimate']['sutEstimateUsd'] | Should -BeGreaterThan 0
+
+        $localSnapPath = Join-Path $work 'local-min-snapshot.json'
+        Write-Utf8NoBomFile -Path $localSnapPath -Content (@{
+            schema           = 'avd-runner-retail-prices/v1'
+            pricedAtUtc      = '2026-12-26T00:00:00Z'
+            snapshotWarnDays = 30
+            currencyCode     = 'USD'
+            priceSource      = 'azure-retail-prices-snapshot'
+            regionScope      = @('eastus2')
+            items            = @(
+                @{ cloud = 'commercial'; region = 'eastus2'; meterKey = 'vm:Standard_D4s_v5'; unit = '1 Hour'; retailPrice = 0.192 },
+                @{ cloud = 'commercial'; region = 'eastus2'; meterKey = 'disk:P10_LRS'; unit = '1/Month'; retailPrice = 19.71 },
+                @{ cloud = 'commercial'; region = 'eastus2'; meterKey = 'storage:StandardLrsGbMonth'; unit = '1 GB/Month'; retailPrice = 0.018 },
+                @{ cloud = 'commercial'; region = 'eastus2'; meterKey = 'storage:BlobWriteOps10k'; unit = '10K'; retailPrice = 0.05 },
+                @{ cloud = 'commercial'; region = 'eastus2'; meterKey = 'logAnalytics:PerGB2018'; unit = '1 GB'; retailPrice = 2.76 }
+            )
+        } | ConvertTo-Json -Depth 6)
+
+        $localOutPath = Join-Path $work 'batch-local.json'
+        $localRes = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$newScript' -BatchId 'b20261226-1816-loc' -ExecutionMode 'local' -GuardTopology 'two-sub' -CloudProfile 'commercial' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111' -TargetSubscriptionId '22222222-2222-2222-2222-222222222222' -RunnerCommit ('d' * 40) -GroupsJsonPath '$groupsPath' -SnapshotPath '$localSnapPath' -OutputPath '$localOutPath' | Out-Null
+"@
+        $localRes.ExitCode | Should -Be 0 -Because $localRes.Output
+        $writtenLocal = Read-RunnerJsonSafe -Path $localOutPath
+        (Test-RunnerJsonSchema -Data $writtenLocal -Schema $batchSchema).Valid | Should -BeTrue
+        $writtenLocal['groups'][0].Contains('runnerMaxUsd') | Should -BeFalse
+
+        $badBatchIdRes = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$newScript' -BatchId ("b20261226-1800" + "`n") -ExecutionMode 'local' -GuardTopology 'two-sub' -CloudProfile 'commercial' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111' -TargetSubscriptionId '22222222-2222-2222-2222-222222222222' -RunnerCommit ('d' * 40) -GroupsJsonPath '$groupsPath' -SnapshotPath '$localSnapPath' -OutputPath '$localOutPath'
+"@
+        $badBatchIdRes.ExitCode | Should -Not -Be 0
+    }
+}
+
+Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
+    BeforeAll {
+        $script:GateScript = Join-Path $script:RunnerDir 'Test-AvdDetachedGate.ps1'
+    }
+
+    It 'Passes all P1-P10 checks, writes redacted gate JSON, and never writes approval.json' {
+        $dir = Join-Path $TestDrive 'gate-pass'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $gateOut = Join-Path $dir 'gate-out.json'
+        $approvalBefore = Get-Content -LiteralPath $inp.ApprovalPath -Raw
+
+        $r = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
+"@
+        $r.ExitCode | Should -Be 0 -Because $r.Output
+        Test-Path -LiteralPath $gateOut | Should -BeTrue
+        $gate = Read-RunnerJsonSafe -Path $gateOut
+        $gate['schema'] | Should -Be 'avd-detached-gate/v1'
+        $gate['passed'] | Should -BeTrue
+        (Get-Content -LiteralPath $inp.ApprovalPath -Raw) | Should -Be $approvalBefore
+    }
+
+    It 'Fails closed on P2 empty/failed CI checks and restricts -AirGapOfflineChecks to ussec/usnat' {
+        $dir = Join-Path $TestDrive 'gate-p2'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci' -CloudProfile 'commercial'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $gateOut = Join-Path $dir 'gate-p2.json'
+
+        $rEmptyCi = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns @() -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rEmptyCi.ExitCode | Should -Be 1
+
+        $rAirGapOnComm = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -AirGapOfflineChecks -AirGapAttestation 'offline-signed' -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rAirGapOnComm.ExitCode | Should -Be 1
+    }
+
+    It 'Enforces P6 canary matching, G2 probe-specific pass, and P7 hold blocking' {
+        $dir = Join-Path $TestDrive 'gate-p6-p7'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci' -ProbeType 'G2'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $gateOut = Join-Path $dir 'gate-p6.json'
+
+        $g2Record = Read-RunnerJsonSafe -Path (Join-Path $inp.AttendedDir 'canary-pass.json')
+        $g2Record['exitCode'] = 124
+        $g2Record['outcome'] = 'failed'
+        $g2Record['probeType'] = 'G2'
+        $g2Record['probePassed'] = $true
+        Write-Utf8NoBomFile -Path (Join-Path $inp.AttendedDir 'canary-pass.json') -Content ($g2Record | ConvertTo-Json -Depth 8)
+
+        $rG2 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
+"@
+        $rG2.ExitCode | Should -Be 0 -Because $rG2.Output
+
+        Write-Utf8NoBomFile -Path (Join-Path $inp.HoldDir 'hold-g1-density.json') -Content (@{
+            schema      = 'avd-detached-hold/v1'
+            item        = 'g1-density'
+            batchId     = $b['batchId']
+            groupId     = 'g1-density'
+            failedAtUtc = '2026-12-26T18:08:00Z'
+            reason      = 'prior-failure'
+            codeHashes  = $b['groups'][0]['codeHashes']
+        } | ConvertTo-Json -Depth 6)
+
+        $rHold = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rHold.ExitCode | Should -Be 1
+    }
+
+    It 'Enforces P8 single-sub Policy Deny + ABAC and P9 settlement lag / SKU checks' {
+        $dir = Join-Path $TestDrive 'gate-p8-p9'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci' -GuardTopology 'single-sub' -AllowSingleSubSubscriptionScope $true -TargetSubscriptionId '11111111-1111-1111-1111-111111111111'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $gateOut = Join-Path $dir 'gate-p8.json'
+
+        $rbacBad = Read-RunnerJsonSafe -Path $inp.RbacPath
+        $rbacBad['policyDenyGuardStorage'] = $false
+        $rbacBadPath = Join-Path $dir 'rbac-bad.json'
+        Write-Utf8NoBomFile -Path $rbacBadPath -Content ($rbacBad | ConvertTo-Json -Depth 8)
+
+        $rP8 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$rbacBadPath' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rP8.ExitCode | Should -Be 1
+
+        $rbacOwner = Read-RunnerJsonSafe -Path $inp.RbacPath
+        $rbacOwner['roleAssignmentSpec']['roleDefinitionId'] = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
+        $rbacOwnerPath = Join-Path $dir 'rbac-owner.json'
+        Write-Utf8NoBomFile -Path $rbacOwnerPath -Content ($rbacOwner | ConvertTo-Json -Depth 8)
+
+        $rP8Owner = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$rbacOwnerPath' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rP8Owner.ExitCode | Should -Be 1
+        (Read-RunnerJsonSafe -Path $gateOut)['checks']['P8']['passed'] | Should -BeFalse
+
+        $rbacGuardScope = Read-RunnerJsonSafe -Path $inp.RbacPath
+        $rbacGuardScope['roleAssignmentSpec']['scope'] = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-avdbm-guard'
+        $rbacGuardScopePath = Join-Path $dir 'rbac-guard-scope.json'
+        Write-Utf8NoBomFile -Path $rbacGuardScopePath -Content ($rbacGuardScope | ConvertTo-Json -Depth 8)
+
+        $rP8GuardScope = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$rbacGuardScopePath' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rP8GuardScope.ExitCode | Should -Be 1
+        (Read-RunnerJsonSafe -Path $gateOut)['checks']['P8']['passed'] | Should -BeFalse
+
+        $quotaLag = Read-RunnerJsonSafe -Path $inp.QuotaPath
+        $quotaLag['settledSpendUsd'] = 460.00
+        $quotaLag['unsettledLagEstimateUsd'] = 60.00
+        $quotaLagPath = Join-Path $dir 'quota-lag.json'
+        Write-Utf8NoBomFile -Path $quotaLagPath -Content ($quotaLag | ConvertTo-Json -Depth 6)
+
+        $rP9 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ci = Get-Content -Raw '$($inp.CiPath)' | ConvertFrom-Json -AsHashtable
+`$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
+`$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
+`$quota = Get-Content -Raw '$quotaLagPath' | ConvertFrom-Json -AsHashtable
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rP9.ExitCode | Should -Be 1
+    }
+}
+
+Describe '8. Detached Launcher (Start-AvdDetachedRun.ps1)' {
+    BeforeAll {
+        $script:StartScript = Join-Path $script:RunnerDir 'Start-AvdDetachedRun.ps1'
+    }
+
+    It 'Pre-arms Layer 3 and Layer 4 BEFORE ACI creation, passes non-secret AVDBM_* env vars, and rejects tag-only override' {
+        $dir = Join-Path $TestDrive 'start-run'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $gatePath = Join-Path $dir 'gate.json'
+        $now = [datetimeoffset]::Parse('2026-12-26T18:10:00Z')
+        Write-Utf8NoBomFile -Path $gatePath -Content (@{
+            schema       = 'avd-detached-gate/v1'
+            batchId      = $b['batchId']
+            groupId      = 'g1-density'
+            batchHash    = $b['batchHash']
+            issuedAtUtc  = $now.AddMinutes(-5).ToString('o')
+            expiresAtUtc = $now.AddHours(23).ToString('o')
+            passed       = $true
+            checks       = @{}
+        } | ConvertTo-Json -Depth 6)
+
+        $tracePath = Join-Path $dir 'call-trace.json'
+        $outPath = Join-Path $dir 'start-out.json'
+        $rOk = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$events = [System.Collections.Generic.List[object]]::new()
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+`$l3 = { param(`$ctx) `$events.Add(@{ step = 'layer3' }); return @{ armed = `$true; scheduleName = 'l3-sched' } }
+`$l4 = { param(`$ctx) `$events.Add(@{ step = 'layer4' }); return @{ armed = `$true; scheduleName = 'l4-sched' } }
+`$aci = { param(`$spec) `$events.Add(@{ step = 'aci'; spec = `$spec }); return @{ resourceGroupName = 'rg-avdbm-runner-g1'; containerGroupName = 'cg-g1' } }
+`$hb = { param(`$ctx) `$events.Add(@{ step = 'heartbeat' }); return @{ schema = 'avd-detached-heartbeat/v1'; batchId = '$($b['batchId'])'; groupId = 'g1-density'; runnerCommit = '$($b['runnerCommit'])'; timestampUtc = '2026-12-26T18:11:00Z'; state = 'started' } }
+& '$($script:StartScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GateFile '$gatePath' -GroupId 'g1-density' -VnetSubnetId '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/aci' -DnsNameServers @('10.0.0.2') -LiveHealthQuotaState `$quota -Layer3Armer `$l3 -Layer4Armer `$l4 -AciLauncher `$aci -HeartbeatPoller `$hb -OutputPath '$outPath' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
+`$events | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath '$tracePath' -Encoding utf8
+"@
+        $rOk.ExitCode | Should -Be 0 -Because $rOk.Output
+        $trace = Read-RunnerJsonSafe -Path $tracePath
+        $steps = @($trace | ForEach-Object { $_['step'] })
+        $aciIdx = [Array]::IndexOf($steps, 'aci')
+        [Array]::IndexOf($steps, 'layer3') | Should -BeLessThan $aciIdx
+        [Array]::IndexOf($steps, 'layer4') | Should -BeLessThan $aciIdx
+
+        $aciEnv = $trace[$aciIdx]['spec']['environmentVariables']
+        ($aciEnv.Keys | Where-Object { $_ -match 'SECRET|PASSWORD|SAS|TOKEN|KEY' }) | Should -BeNullOrEmpty
+
+        $vnetSubnet = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/aci'
+        $rTag = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:StartScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GateFile '$gatePath' -GroupId 'g1-density' -ContainerImageOverride 'acr.contoso.io/runner:latest' -VnetSubnetId '$vnetSubnet' -DnsNameServers @('10.0.0.2') -LiveHealthQuotaState `$quota -Layer3Armer { @{ armed = `$true } } -Layer4Armer { @{ armed = `$true } } -AciLauncher { @{} } -HeartbeatPoller { @{} } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rTag.ExitCode | Should -Be 1
+        $rTag.Output | Should -Match 'digest-pinned'
+
+        $rArmFail = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+`$aciCalledPath = Join-Path '$dir' 'aci-called.flag'
+& '$($script:StartScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GateFile '$gatePath' -GroupId 'g1-density' -VnetSubnetId '$vnetSubnet' -DnsNameServers @('10.0.0.2') -LiveHealthQuotaState `$quota -Layer3Armer { throw 'arm failure' } -Layer4Armer { @{ armed = `$true } } -AciLauncher { Set-Content -LiteralPath `$aciCalledPath -Value 'called'; @{} } -HeartbeatPoller { @{} } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rArmFail.ExitCode | Should -Be 1
+        $rArmFail.Output | Should -Match 'arm failure'
+        Test-Path -LiteralPath (Join-Path $dir 'aci-called.flag') | Should -BeFalse
+
+        $rHbTimeout = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
+& '$($script:StartScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GateFile '$gatePath' -GroupId 'g1-density' -VnetSubnetId '$vnetSubnet' -DnsNameServers @('10.0.0.2') -LiveHealthQuotaState `$quota -Layer3Armer { @{ armed = `$true } } -Layer4Armer { @{ armed = `$true } } -AciLauncher { @{ resourceGroupName = 'rg-r'; containerGroupName = 'cg-r' } } -HeartbeatPoller { return `$null } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rHbTimeout.ExitCode | Should -Be 1
+        $rHbTimeout.Output | Should -Match 'heartbeat'
+    }
+}
+
+Describe '9. Dual-Mode Batch Engine & Reverse Step D Teardown (Invoke-AvdBenchmarkBatch.ps1)' {
+    BeforeAll {
+        $script:EngineScript = Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1'
+    }
+
+    It 'Rejects duplicate claims, respects ExternalAttach boundary, and enforces reverse Step D order + exit 2 on leftovers' {
+        $dir = Join-Path $TestDrive 'batch-engine'
+        $chain = [ordered]@{
+            deployConfigDigest   = '1' * 64
+            sutEstimateDigest    = '2' * 64
+            avdOpsCommit         = '3' * 40
+            labRunId             = 'lab-run-01'
+            optInLabRgTeardown   = $true
+        }
+        $bChained = New-SyntheticBatchSpec -ExecutionMode 'detached-aci' -LifecycleChain $chain
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $bChained
+
+        $rDup = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ClaimHandler { return `$false }
+"@
+        $rDup.ExitCode | Should -Not -Be 0
+
+        $extDir = Join-Path $TestDrive 'batch-ext'
+        $bExt = New-SyntheticBatchSpec -ExecutionMode 'local'
+        $inpExt = New-CleanGateInputs -RootDir $extDir -Batch $bExt
+        $extTrace = Join-Path $extDir 'ext-trace.json'
+        $extArtDir = Join-Path $extDir 'artifacts'
+        $extMan = Join-Path $extDir 'manifest.json'
+        New-Item -ItemType Directory -Path $extArtDir -Force | Out-Null
+
+        $rExt = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ops = [System.Collections.Generic.List[string]]::new()
+`$claim = { `$ops.Add('claim'); return `$true }
+`$reg = { param(`$rgs) `$ops.Add('register'); return `$true }
+`$work = { param(`$ctx) `$ops.Add('workload'); Set-Content -LiteralPath (Join-Path '$extArtDir' 'result.json') -Value '{"ok":true}' -Encoding utf8; return @{ exitCode = 0 } }
+`$uninst = { `$ops.Add('uninstall'); return `$true }
+`$dealloc = { `$ops.Add('sut-deallocate'); return `$true }
+`$kql = { `$ops.Add('kql'); return @{} }
+`$tear = { param(`$args) `$ops.Add('teardown'); return `$true }
+`$rgdiff = { `$ops.Add('rg-diff'); return @{ leftovers = @() } }
+& '$($script:EngineScript)' -BatchFile '$($inpExt.BatchPath)' -ApprovalFile '$($inpExt.ApprovalPath)' -GroupId 'g1-density' -ManifestOutputPath '$extMan' -RedactedArtifactDir '$extArtDir' -ClaimHandler `$claim -StageRegistrar `$reg -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff | Out-Null
+`$ops | ConvertTo-Json | Set-Content -LiteralPath '$extTrace' -Encoding utf8
+"@
+        $rExt.ExitCode | Should -Be 0 -Because $rExt.Output
+        [object[]]$extOps = Read-RunnerJsonSafe -Path $extTrace
+        $extOps | Should -Contain 'uninstall'
+        $extOps | Should -Not -Contain 'sut-deallocate'
+
+        $chTrace = Join-Path $dir 'chain-trace.json'
+        $chArtDir = Join-Path $dir 'artifacts'
+        $chMan = Join-Path $dir 'manifest.json'
+        New-Item -ItemType Directory -Path $chArtDir -Force | Out-Null
+
+        $rMissingTenant = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$true } -StageRegistrar { `$true } -WorkloadExecutor { Set-Content -LiteralPath (Join-Path '$chArtDir' 'r.json') -Value '{"ok":true}'; @{ exitCode = 0 } } -SutUninstaller { `$true } -SutDeallocator { `$true } -KqlCollector { @{ WVDConnections = 'ok' } } -TeardownExecutor { `$true } -ResourceGraphDiffer { @{ leftovers = @() } }
+"@
+        $rMissingTenant.ExitCode | Should -Not -Be 0
+
+        $rLeftover = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$ops = [System.Collections.Generic.List[string]]::new()
+`$work = { Set-Content -LiteralPath (Join-Path '$chArtDir' 'r.json') -Value '{"ok":true}' -Encoding utf8; `$ops.Add('workload'); return @{ exitCode = 0 } }
+`$uninst = { `$ops.Add('d2-uninstall'); return `$true }
+`$dealloc = { `$ops.Add('d3-deallocate'); return `$true }
+`$kql = { `$ops.Add('d3-kql'); return @{ WVDConnections = 'row1' } }
+`$tear = { param(`$ctx) `$ops.Add("d`$(if (`$ctx['scope'] -eq 'batch-rg') { '4' } else { '5' })-`$(`$ctx['scope'])"); return `$true }
+`$rgdiff = { `$ops.Add('d6-rgdiff'); return @{ leftovers = @('/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/avd-bm-batch-leftover') } }
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -TenantId '66666666-6666-6666-6666-666666666666' -ApprovedSubscriptions @('22222222-2222-2222-2222-222222222222') -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$ops.Add('claim'); `$true } -StageRegistrar { `$ops.Add('register'); `$true } -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff
+`$rc = `$LASTEXITCODE
+`$ops | ConvertTo-Json | Set-Content -LiteralPath '$chTrace' -Encoding utf8
+exit `$rc
+"@
+        $rLeftover.ExitCode | Should -Be 2 -Because $rLeftover.Output
+        [object[]]$chOps = Read-RunnerJsonSafe -Path $chTrace
+        [Array]::IndexOf($chOps, 'd2-uninstall') | Should -BeLessThan ([Array]::IndexOf($chOps, 'd3-deallocate'))
+        [Array]::IndexOf($chOps, 'd3-deallocate') | Should -BeLessThan ([Array]::IndexOf($chOps, 'd3-kql'))
+        [Array]::IndexOf($chOps, 'd3-kql') | Should -BeLessThan ([Array]::IndexOf($chOps, 'd4-batch-rg'))
+        [Array]::IndexOf($chOps, 'd4-batch-rg') | Should -BeLessThan ([Array]::IndexOf($chOps, 'd5-chained-sut'))
+        [Array]::IndexOf($chOps, 'd5-chained-sut') | Should -BeLessThan ([Array]::IndexOf($chOps, 'd6-rgdiff'))
+        (Read-RunnerJsonSafe -Path $chMan)['inventoryOutcome'] | Should -Be 'leftovers'
+    }
+}
+
+Describe '10. Closeout & Hold Clearance (Complete-AvdDetachedRun.ps1 & Clear-AvdDetachedHold.ps1)' {
+    BeforeAll {
+        $script:CompleteScript = Join-Path $script:RunnerDir 'Complete-AvdDetachedRun.ps1'
+        $script:ClearScript = Join-Path $script:RunnerDir 'Clear-AvdDetachedHold.ps1'
+    }
+
+    It 'Requires outcome == passed, verifies chunk SHA-256, redacts stdout, and preserves RG on corrupt manifest' {
+        $dir = Join-Path $TestDrive 'complete-run'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $logDir = Join-Path $dir 'logs'
+        $holdDir = Join-Path $dir 'holds-out'
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $holdDir -Force | Out-Null
+
+        $chunkPath = Join-Path $logDir 'chunk-0001.log'
+        Write-Utf8NoBomFile -Path $chunkPath -Content 'clean chunk log'
+        $chunkSha = Get-RunnerSha256Hex -Path $chunkPath
+
+        $stdoutPath = Join-Path $dir 'aci-stdout.txt'
+        $canaryIp = @('198', '51', '100', '9') -join '.'
+        Write-Utf8NoBomFile -Path $stdoutPath -Content "stdout line from $canaryIp"
+
+        $killedManifest = Join-Path $dir 'manifest-killed.json'
+        Write-Utf8NoBomFile -Path $killedManifest -Content (@{
+            schema               = 'avd-detached-manifest/v1'
+            batchId              = $b['batchId']
+            groupId              = 'g1-density'
+            executionMode        = 'detached-aci'
+            outcome              = 'deadline-terminated'
+            exitCode             = 0
+            completedAtUtc       = '2026-12-26T19:00:00Z'
+            redactedArtifactSha256 = $null
+            inventoryOutcome     = 'unknown'
+            logChunks            = @(@{ name = 'chunk-0001.log'; sha256 = $chunkSha })
+        } | ConvertTo-Json -Depth 6)
+
+        $outKilled = Join-Path $dir 'complete-killed.json'
+        $rKilled = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:CompleteScript)' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ManifestPath '$killedManifest' -LogChunkDirectory '$logDir' -AciStdoutPath '$stdoutPath' -HoldDirectory '$holdDir' -RunnerResourceGroupName 'rg-avdbm-runner-g1' -StorageOperator { param(`$op) return `$true } -DisarmOperator { return `$true } -RbacRevoker { return `$true } -OutputPath '$outKilled'
+"@
+        $rKilled.ExitCode | Should -Not -Be 0
+        (Get-ChildItem -LiteralPath $holdDir -Filter 'hold-*.json').Count | Should -BeGreaterThan 0
+
+        $missingMan = Join-Path $dir 'missing-manifest.json'
+        $deletedFlag = Join-Path $dir 'rg-deleted.flag'
+        $rMissing = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:CompleteScript)' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ManifestPath '$missingMan' -LogChunkDirectory '$logDir' -AciStdoutPath '$stdoutPath' -HoldDirectory '$holdDir' -RunnerResourceGroupName 'rg-avdbm-runner-g1' -StorageOperator { param(`$op) if (`$op['action'] -eq 'delete-runner-rg') { Set-Content -LiteralPath '$deletedFlag' -Value 'deleted' }; return `$true } -DisarmOperator { return `$true } -RbacRevoker { return `$true }
+"@
+        $rMissing.ExitCode | Should -Not -Be 0
+        Test-Path -LiteralPath $deletedFlag | Should -BeFalse
+
+        $emptyChunksManifest = Join-Path $dir 'manifest-empty-chunks.json'
+        Write-Utf8NoBomFile -Path $emptyChunksManifest -Content (@{
+            schema                 = 'avd-detached-manifest/v1'
+            batchId                = $b['batchId']
+            groupId                = 'g1-density'
+            executionMode          = 'detached-aci'
+            outcome                = 'passed'
+            exitCode               = 0
+            completedAtUtc         = '2026-12-26T19:00:00Z'
+            redactedArtifactSha256 = 'a' * 64
+            inventoryOutcome       = 'clean'
+            logChunks              = @()
+        } | ConvertTo-Json -Depth 6)
+
+        $emptyChunksDeletedFlag = Join-Path $dir 'rg-deleted-empty-chunks.flag'
+        $rEmptyChunks = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:CompleteScript)' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ManifestPath '$emptyChunksManifest' -LogChunkDirectory '$logDir' -AciStdoutPath '$stdoutPath' -HoldDirectory '$holdDir' -RunnerResourceGroupName 'rg-avdbm-runner-g1' -StorageOperator { param(`$op) if (`$op['action'] -eq 'delete-runner-rg') { Set-Content -LiteralPath '$emptyChunksDeletedFlag' -Value 'deleted' }; return `$true } -DisarmOperator { return `$true } -RbacRevoker { return `$true }
+"@
+        $rEmptyChunks.ExitCode | Should -Not -Be 0
+        Test-Path -LiteralPath $emptyChunksDeletedFlag | Should -BeFalse
+
+        $passedManifest = Join-Path $dir 'manifest-passed.json'
+        Write-Utf8NoBomFile -Path $passedManifest -Content (@{
+            schema                 = 'avd-detached-manifest/v1'
+            batchId                = $b['batchId']
+            groupId                = 'g1-density'
+            executionMode          = 'detached-aci'
+            outcome                = 'passed'
+            exitCode               = 0
+            completedAtUtc         = '2026-12-26T19:00:00Z'
+            redactedArtifactSha256 = 'a' * 64
+            inventoryOutcome       = 'clean'
+            logChunks              = @(@{ name = 'chunk-0001.log'; sha256 = $chunkSha })
+        } | ConvertTo-Json -Depth 6)
+
+        $passedOutDir = Join-Path $dir 'complete-passed-out'
+        $passedOpsPath = Join-Path $dir 'complete-passed-ops.json'
+        $rPassed = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$cOps = [System.Collections.Generic.List[string]]::new()
+& '$($script:CompleteScript)' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ManifestPath '$passedManifest' -LogChunkDirectory '$logDir' -AciStdoutPath '$stdoutPath' -HoldDirectory '$holdDir' -RunnerResourceGroupName 'rg-avdbm-runner-g1' -StorageOperator { param(`$op) `$cOps.Add("storage:`$(`$op['action'])"); return `$true } -DisarmOperator { param(`$op) `$cOps.Add('disarm'); return `$true } -RbacRevoker { param(`$op) `$cOps.Add('rbac-revoke'); return `$true } -OutputPath '$passedOutDir' | Out-Null
+`$cOps | ConvertTo-Json | Set-Content -LiteralPath '$passedOpsPath' -Encoding utf8
+"@
+        $rPassed.ExitCode | Should -Be 0 -Because $rPassed.Output
+        [object[]]$passedOps = Read-RunnerJsonSafe -Path $passedOpsPath
+        $passedOps | Should -Contain 'storage:delete-runner-rg'
+        $passedOps | Should -Contain 'disarm'
+        $passedOps | Should -Contain 'rbac-revoke'
+        $redactedStdoutFile = Join-Path $passedOutDir "aci-stdout-$($b['batchId'])-g1-density.redacted.txt"
+        Test-Path -LiteralPath $redactedStdoutFile | Should -BeTrue
+        (Get-Content -LiteralPath $redactedStdoutFile -Raw) | Should -Not -Match ([regex]::Escape($canaryIp))
+    }
+
+    It 'Clear-AvdDetachedHold.ps1 clears hold only for newer matching local canary pass' {
+        $dir = Join-Path $TestDrive 'clear-hold'
+        $b = New-SyntheticBatchSpec -ExecutionMode 'detached-aci'
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+        $holdFile = Join-Path $dir 'hold-g1-density.json'
+        $archiveDir = Join-Path $dir 'hold-archive'
+
+        Write-Utf8NoBomFile -Path $holdFile -Content (@{
+            schema      = 'avd-detached-hold/v1'
+            item        = 'g1-density'
+            batchId     = $b['batchId']
+            groupId     = 'g1-density'
+            failedAtUtc = '2026-12-26T18:02:00Z'
+            reason      = 'timeout'
+            codeHashes  = $b['groups'][0]['codeHashes']
+        } | ConvertTo-Json -Depth 6)
+
+        $staleRec = Join-Path $dir 'stale-rec.json'
+        Write-Utf8NoBomFile -Path $staleRec -Content (@{
+            schema         = 'avd-attended-record/v1'
+            batchId        = $b['batchId']
+            groupId        = 'g1-density'
+            executionMode  = 'local'
+            outcome        = 'passed'
+            exitCode       = 0
+            completedAtUtc = '2026-12-26T18:00:00Z'
+            sourceSha      = $b['groups'][0]['codeHashes']['sourceSha']
+            codeHashes     = $b['groups'][0]['codeHashes']
+            probeType      = 'standard'
+            probePassed    = $true
+        } | ConvertTo-Json -Depth 6)
+
+        $rStale = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:ClearScript)' -HoldFile '$holdFile' -AttendedRecordFile '$staleRec' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ArchiveDirectory '$archiveDir'
+"@
+        $rStale.ExitCode | Should -Not -Be 0
+        Test-Path -LiteralPath $holdFile | Should -BeTrue
+
+        $rNew = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:ClearScript)' -HoldFile '$holdFile' -AttendedRecordFile '$(Join-Path $inp.AttendedDir 'canary-pass.json')' -BatchFile '$($inp.BatchPath)' -GroupId 'g1-density' -ArchiveDirectory '$archiveDir' | Out-Null
+"@
+        $rNew.ExitCode | Should -Be 0 -Because $rNew.Output
+        Test-Path -LiteralPath $holdFile | Should -BeFalse
+    }
+}
+
+Describe '11. Track B Layer 3 & Layer 4 Automation Runbooks' {
+    BeforeAll {
+        $script:DeadlineScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkDeadline.ps1'
+        $script:GuardStopScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkGuardStop.ps1'
+    }
+
+    It 'Layer 3 rejects rg-avdbm-guard/non-ARM IDs and preserves RGs (deallocated) with exit 3 on export failure' {
+        $dir = Join-Path $TestDrive 'layer3'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $badGuardRg = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-avdbm-guard'
+
+        $rGuard = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:DeadlineScript)' -BatchId 'b20261226-1800-wave1' -GroupId 'g1-density' -RegisteredResourceGroupIds @('$badGuardRg') -GuardStorageAccountName 'stavdbmguard' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111'
+"@
+        $rGuard.ExitCode | Should -Not -Be 0
+
+        $batchRg = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/avd-bm-batch-01'
+        $deallocFlag = Join-Path $dir 'dealloc.flag'
+        $deleteFlag = Join-Path $dir 'deleted.flag'
+
+        $rPreserve = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:DeadlineScript)' -BatchId 'b20261226-1800-wave1' -GroupId 'g1-density' -RegisteredResourceGroupIds @('$batchRg') -GuardStorageAccountName 'stavdbmguard' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111' -MockComputeOperator { Set-Content -LiteralPath '$deallocFlag' -Value 'deallocated' } -MockArtifactExporter { throw 'storage unreachable' } -MockRgDeleter { Set-Content -LiteralPath '$deleteFlag' -Value 'deleted' }
+"@
+        $rPreserve.ExitCode | Should -Be 3 -Because $rPreserve.Output
+        Test-Path -LiteralPath $deallocFlag | Should -BeTrue
+        Test-Path -LiteralPath $deleteFlag | Should -BeFalse
+    }
+
+    It 'Layer 4 stop-only guard retries 409 ContainerGroupTransitioning and exits 1 when exhausted without deleting' {
+        $rRetryOk = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$attempt = 0
+& '$($script:GuardStopScript)' -SubscriptionId '22222222-2222-2222-2222-222222222222' -ResourceGroupName 'rg-avdbm-runner-g1' -ContainerGroupName 'cg-g1' -MaxRetries 4 -BaseDelaySeconds 1 -SleepFn { param(`$s) } -MockStopInvoker { `$script:attempt++; if (`$script:attempt -lt 3) { return @{ statusCode = 409; code = 'ContainerGroupTransitioning' } }; return @{ statusCode = 200; code = 'Stopped' } }
+"@
+        $rRetryOk.ExitCode | Should -Be 0 -Because $rRetryOk.Output
+
+        $rExhausted = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:GuardStopScript)' -SubscriptionId '22222222-2222-2222-2222-222222222222' -ResourceGroupName 'rg-avdbm-runner-g1' -ContainerGroupName 'cg-g1' -MaxRetries 3 -BaseDelaySeconds 1 -SleepFn { param(`$s) } -MockStopInvoker { return @{ statusCode = 409; code = 'ContainerGroupTransitioning' } }
+"@
+        $rExhausted.ExitCode | Should -Be 1
+    }
+}
+
+Describe '12. Allowlisted In-Batch Redactor & Archive Scanner' {
+    It 'Scrubs canary secrets across UTF-8, UTF-16LE, UTF-16BE, KQL, and ACI stdout' {
+        $upn = @('benchuser', 'contoso.com') -join '@'
+        $ip4 = @('192', '0', '2', '42') -join '.'
+        $ip6 = @('2001', 'db8', '0', '0', '0', '0', '0', '1') -join ':'
+        $guid = @('11111111', '2222', '3333', '4444', '555555555555') -join '-'
+        $sid = @('S', '1', '5', '21', '100', '200', '300', '1001') -join '-'
+        $unc = @('', '', 'fs01', 'profiles', 'alice') -join [char]92
+        $winUser = @('C:', 'Users', 'alice', 'AppData') -join [char]92
+        $sas = '?sv=2023-01-03&se=2026-12-27T00%3A00%3A00Z&sig=AbCdEf123456%3D'
+        $encSas = '?sv%3D2022-11-02%26sig%3D' + 'abc%252Bdef%253D'
+        $uncWithSpaces = @('', '', ('srv01.contoso.onmicrosoft.' + 'us'), 'share with spaces', 'sub.dir', 'a.vhdx') -join [char]92
+        $quotedUnc = '"' + (@('', '', 'fs01', 'My Share', 'alice', 'v.vhdx') -join [char]92) + '"'
+        $jwt = 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiJ0ZXN0In0.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+        $pem = ('-----BEGIN PRIVATE ' + 'KEY-----') + "`nAAAA`n" + ('-----END PRIVATE ' + 'KEY-----')
+        $acctKey = 'AccountKey=' + 'dGVzdC1rZXktMDAwMQ=='
+        $dns = @('stlab01', 'blob', 'core', 'usgovcloudapi', 'net') -join '.'
+
+        $rawText = "upn=$upn ip=$ip4 ip6=$ip6 guid=$guid sid=$sid unc=$unc unc2=$uncWithSpaces unc3=$quotedUnc path=$winUser $sas $encSas jwt=$jwt $pem $acctKey dns=$dns"
+        $redacted = Protect-RunnerRedactedText -Text $rawText
+        foreach ($canary in @($upn, $ip4, $guid, $sid, 'alice', 'fs01', 'srv01', 'share with spaces', 'My Share', 'a.vhdx', 'v.vhdx', 'AbCdEf123456', 'abc%252Bdef%253D', 'eyJhbGciOiJIUzI1NiJ9', 'dGVzdC1rZXktMDAwMQ==', 'usgovcloudapi')) {
+            $redacted | Should -Not -Match ([regex]::Escape($canary))
+        }
+
+        foreach ($enc in @(
+            [System.Text.UTF8Encoding]::new($false),
+            [System.Text.UnicodeEncoding]::new($false, $true),
+            [System.Text.UnicodeEncoding]::new($true, $true)
+        )) {
+            $cleanBytes = $enc.GetBytes($redacted)
+            { Test-RunnerRedactedBytes -Bytes $cleanBytes -ContextLabel 'clean-check' } | Should -Not -Throw
+
+            $dirtyBytes = $enc.GetBytes($rawText)
+            { Test-RunnerRedactedBytes -Bytes $dirtyBytes -ContextLabel 'dirty-check' } | Should -Throw
+        }
+    }
+
+    It 'Allowlists extensions, drops screenshots/binaries, unpacks nested zip/gz, and fails closed on scanner crash' {
+        $src = Join-Path $TestDrive 'redact-src'
+        $out = Join-Path $TestDrive 'redact-out'
+        $nestedWork = Join-Path $TestDrive 'redact-work'
+        New-Item -ItemType Directory -Path $src, $nestedWork -Force | Out-Null
+
+        $canaryEmail = @('secretuser', 'contoso.com') -join '@'
+        Write-Utf8NoBomFile -Path (Join-Path $src 'summary.json') -Content "{`"note`":`"$canaryEmail`"}"
+        Write-Utf8NoBomFile -Path (Join-Path $src 'query.kql') -Content "// host $canaryEmail`nWVDConnections | count"
+        [System.IO.File]::WriteAllBytes((Join-Path $src 'capture.png'), [byte[]]@(0x89, 0x50, 0x4E, 0x47))
+        [System.IO.File]::WriteAllBytes((Join-Path $src 'unknown.bin'), [byte[]]@(1, 2, 3, 4))
+
+        $innerLog = Join-Path $nestedWork 'inner.log'
+        Write-Utf8NoBomFile -Path $innerLog -Content "inner line for $canaryEmail"
+        $gzPath = Join-Path $nestedWork 'inner.log.gz'
+        $gzStream = [System.IO.File]::Create($gzPath)
+        try {
+            $gzip = [System.IO.Compression.GZipStream]::new($gzStream, [System.IO.Compression.CompressionMode]::Compress)
+            try {
+                $inBytes = [System.Text.Encoding]::UTF8.GetBytes("gzip line for $canaryEmail")
+                $gzip.Write($inBytes, 0, $inBytes.Length)
+            } finally {
+                $gzip.Dispose()
+            }
+        } finally {
+            $gzStream.Dispose()
+        }
+        $zipPath = Join-Path $src 'bundle.zip'
+        Compress-Archive -Path $innerLog, $gzPath -DestinationPath $zipPath -Force
+
+        $res = Invoke-RunnerArchiveRedaction -SourceDirectory $src -OutputDirectory $out
+        $res | Should -Not -BeNullOrEmpty
+        Test-Path -LiteralPath (Join-Path $out 'summary.json') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $out 'query.kql') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $out 'capture.png') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $out 'unknown.bin') | Should -BeFalse
+
+        $allOutText = (Get-ChildItem -LiteralPath $out -Recurse -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+        $allOutText | Should -Not -Match ([regex]::Escape($canaryEmail))
+
+        $crashOut = Join-Path $TestDrive 'redact-crash-out'
+        { Invoke-RunnerArchiveRedaction -SourceDirectory $src -OutputDirectory $crashOut -ScannerHook { throw 'scanner crashed' } } | Should -Throw
+        $remaining = if (Test-Path -LiteralPath $crashOut) { @(Get-ChildItem -LiteralPath $crashOut -Recurse -File) } else { @() }
+        $remaining.Count | Should -Be 0
+
+        $corruptSrc = Join-Path $TestDrive 'redact-corrupt'
+        $corruptOut = Join-Path $TestDrive 'redact-corrupt-out'
+        New-Item -ItemType Directory -Path $corruptSrc -Force | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $corruptSrc 'broken.zip'), [byte[]]@(0x50, 0x4B, 0x00, 0x00))
+        { Invoke-RunnerArchiveRedaction -SourceDirectory $corruptSrc -OutputDirectory $corruptOut } | Should -Throw
+    }
+}
+
+Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene' {
+    It 'Compiles infra/guard/*.bicep cleanly with zero hardcoded commercial endpoints' {
+        $bicepBin = Get-PortableBicepPath
+        $bicepBin | Should -Not -BeNullOrEmpty -Because 'bicep CLI must resolve on PATH or ~/.azure/bin'
+
+        foreach ($rel in @('infra/guard/main.bicep', 'infra/guard/runner-target.bicep')) {
+            $full = Join-Path $script:RepoRoot $rel
+            Test-Path -LiteralPath $full | Should -BeTrue
+            $raw = Get-Content -LiteralPath $full -Raw
+            $raw | Should -Not -Match 'core\.windows\.net|vault\.azure\.net|management\.azure\.com|opinsights\.azure\.com|wvd\.microsoft\.com|azurecr\.io|azurewebsites\.net|database\.windows\.net|servicebus\.windows\.net|cloudapp\.azure\.com'
+            $null = & $bicepBin build $full --stdout
+            $LASTEXITCODE | Should -Be 0 -Because "bicep build failed for $rel"
+        }
+    }
+
+    It 'Passes bash -n, strictly LF line endings, and hardened contract checks on scripts/runner/entrypoint.sh' {
+        $entryPath = Join-Path $script:RunnerDir 'entrypoint.sh'
+        Test-Path -LiteralPath $entryPath | Should -BeTrue
+        $bytes = [System.IO.File]::ReadAllBytes($entryPath)
+        ($bytes -contains 0x0D) | Should -BeFalse -Because 'entrypoint.sh must have strictly LF line endings'
+        $hasUtf8Bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $hasUtf8Bom | Should -BeFalse
+
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $text | Should -Match 'GIT_CONFIG_NOSYSTEM=1'
+        $text | Should -Match 'T_KILL_SECONDS'
+        $text | Should -Match 'deadline-terminated'
+
+        $bashBin = Get-PortableBashPath
+        $bashBin | Should -Not -BeNullOrEmpty -Because 'bash must resolve on Git Bash (Windows) or PATH'
+        & $bashBin -n $entryPath
+        $LASTEXITCODE | Should -Be 0
+    }
+
+    It 'Enforces strict ASCII and UTF-8 no BOM across all scripts/runner files and tests/AvdBenchmarkRunner.Tests.ps1' {
+        $psFiles = @(Get-ChildItem -Path $script:RunnerDir -Recurse -File -Include '*.ps1', '*.psm1') + @(Get-Item -LiteralPath $script:SelfTestPath)
+        $psFiles.Count | Should -BeGreaterOrEqual 11
+        foreach ($f in $psFiles) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+            $hasBom | Should -BeFalse -Because "UTF-8 BOM prohibited in $($f.Name)"
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            ($text -match '[^\x00-\x7F]') | Should -BeFalse -Because "Non-ASCII char found in $($f.FullName)"
+        }
+    }
+
+    It 'Enforces AST validity and Check-PsHelpParity rules on all scripts/runner/*.ps1 and exported AvdBenchmarkRunner.psm1 functions' {
+        $runnerScripts = @(Get-ChildItem -Path $script:RunnerDir -Recurse -File -Filter '*.ps1' | Sort-Object FullName)
+        $runnerScripts.Count | Should -Be 9
+
+        foreach ($s in $runnerScripts) {
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($s.FullName, [ref]$tokens, [ref]$errors)
+            @($errors).Count | Should -Be 0 -Because "AST parse error in $($s.Name)"
+
+            $headerEnd = if ($ast.ParamBlock) { $ast.ParamBlock.Extent.StartOffset } else { $ast.Extent.Text.Length }
+            $headerText = $ast.Extent.Text.Substring(0, $headerEnd)
+            ($headerText -match '(?m)^[ \t]*#[^\r\n]*\r?\n[ \t]*<#') | Should -BeFalse -Because "Blank line required before <# in $($s.Name)"
+
+            $help = Get-Help -Name $s.FullName -Full
+            $synopsis = if ($help.PSObject.Properties['Synopsis'] -and $help.Synopsis) { "$($help.Synopsis)".Trim() } else { '' }
+            $synopsis | Should -Not -BeNullOrEmpty -Because "Missing .SYNOPSIS in $($s.Name)"
+            $synopsis | Should -Not -Match '\.ps1(\s|$)' -Because "Unparsed .SYNOPSIS in $($s.Name)"
+
+            $declared = @()
+            if ($ast.ParamBlock -and $ast.ParamBlock.Parameters) {
+                $declared = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+            }
+            $rawDocParams = @([regex]::Matches($headerText, '(?im)^\s*\.PARAMETER\s+([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value })
+            foreach ($name in $declared) {
+                ($rawDocParams -contains $name) | Should -BeTrue -Because "Missing .PARAMETER $name in $($s.Name)"
+            }
+            foreach ($docParam in $rawDocParams) {
+                ($declared -contains $docParam) | Should -BeTrue -Because "Orphaned .PARAMETER $docParam in $($s.Name)"
+            }
+        }
+
+        $modTokens = $null
+        $modErrors = $null
+        $modAst = [System.Management.Automation.Language.Parser]::ParseFile($script:RunnerModulePath, [ref]$modTokens, [ref]$modErrors)
+        @($modErrors).Count | Should -Be 0
+        $exportedNames = @((Get-Module -Name 'AvdBenchmarkRunner').ExportedFunctions.Keys)
+        $exportedNames.Count | Should -BeGreaterOrEqual 14
+
+        $fnAsts = $modAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
+        $fnByName = @{}
+        foreach ($fn in $fnAsts) { $fnByName[$fn.Name] = $fn }
+
+        foreach ($fnName in $exportedNames) {
+            $fnByName.ContainsKey($fnName) | Should -BeTrue -Because "Exported function $fnName AST missing"
+            $fnAst = $fnByName[$fnName]
+            $help = Get-Help -Name $fnName -Full
+            $synopsis = if ($help.PSObject.Properties['Synopsis'] -and $help.Synopsis) { "$($help.Synopsis)".Trim() } else { '' }
+            $synopsis | Should -Not -BeNullOrEmpty -Because "Missing .SYNOPSIS for exported function $fnName"
+
+            $declared = @()
+            if ($fnAst.Body.ParamBlock -and $fnAst.Body.ParamBlock.Parameters) {
+                $declared = @($fnAst.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+            }
+            $rawDocParams = @([regex]::Matches($fnAst.Extent.Text, '(?im)^\s*\.PARAMETER\s+([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value })
+            foreach ($name in $declared) {
+                ($rawDocParams -contains $name) | Should -BeTrue -Because "Missing .PARAMETER $name in $fnName"
+            }
+            foreach ($docParam in $rawDocParams) {
+                ($declared -contains $docParam) | Should -BeTrue -Because "Orphaned .PARAMETER $docParam in $fnName"
+            }
+        }
+    }
+
+    It 'Leaves pinned and deferred files untouched (benchmark-run-v2, benchmark-result, PINS.json, sbom.spdx.json)' {
+        $pins = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'PINS.json')
+        $pins['release'] | Should -Be 'v5.5.0'
+        $schemaRel = $pins['artifacts']['schema']
+        $actualSchemaHash = Get-RunnerSha256Hex -Path (Join-Path $script:RepoRoot $schemaRel)
+        $actualSchemaHash | Should -Be $pins['hashes'][$schemaRel]
+
+        $protected = @(
+            'contracts/benchmark-run-v2.schema.json',
+            'contracts/benchmark-result.schema.json',
+            'PINS.json',
+            'sbom.spdx.json'
+        )
+        $dirty = @(& git -C $script:RepoRoot status --porcelain -- @protected)
+        $dirty.Count | Should -Be 0 -Because "Protected files must have zero uncommitted edits: $($dirty -join '; ')"
+
+        $hasOriginMain = $false
+        $null = & git -C $script:RepoRoot rev-parse --verify origin/main 2>$null
+        if ($LASTEXITCODE -eq 0) { $hasOriginMain = $true }
+        if ($hasOriginMain) {
+            $diffFiles = @(& git -C $script:RepoRoot diff --name-only origin/main -- @protected)
+            $diffFiles.Count | Should -Be 0 -Because "Protected files must not differ from origin/main: $($diffFiles -join '; ')"
+        }
+    }
+}
