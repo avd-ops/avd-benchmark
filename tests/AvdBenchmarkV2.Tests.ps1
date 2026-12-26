@@ -121,6 +121,12 @@ Describe 'Test-AvdV2GpuSku' {
             -DriverVmSku 'Standard_NV4ads_V710_v5' `
             -SessionsPerHost 25
         $ephem.IsValid | Should -BeTrue
+
+        $d4v6 = Test-AvdV2GpuSku -VmSku 'Standard_D8as_v6' -DriverVmSku 'Standard_D4as_v6' -SessionsPerHost 1
+        $d4v6.IsValid | Should -BeTrue
+
+        $d8v6 = Test-AvdV2GpuSku -VmSku 'Standard_D8as_v6' -DriverVmSku 'Standard_D8as_v6' -SessionsPerHost 1
+        $d8v6.IsValid | Should -BeTrue
     }
 
     It 'rejects retired NVv4/NVv3 SKUs, Ephemeral on D8as_v5, invalid driver SKUs, and >25 NVIDIA GRID sessions without MultiHostTopology' {
@@ -135,6 +141,10 @@ Describe 'Test-AvdV2GpuSku' {
         $badDriver = Test-AvdV2GpuSku -VmSku 'Standard_D8s_v5' -DriverVmSku 'Standard_B2s'
         $badDriver.IsValid | Should -BeFalse
         ($badDriver.Errors -join ' ') | Should -Match 'not an approved driver SKU'
+
+        $crossRoleDriver = Test-AvdV2GpuSku -VmSku 'Standard_D8as_v6' -DriverVmSku 'Standard_D2as_v6'
+        $crossRoleDriver.IsValid | Should -BeFalse
+        ($crossRoleDriver.Errors -join ' ') | Should -Match 'not an approved driver SKU'
 
         $gridCap = Test-AvdV2GpuSku -VmSku 'Standard_NV6ads_A10_v5' -GpuSku 'Standard_NV6ads_A10_v5' -SessionsPerHost 26
         $gridCap.IsValid | Should -BeFalse
@@ -227,6 +237,38 @@ Describe 'Test-AvdV2RunValidity' {
             -SustainedSeconds 30 -SutDiskUtilPct 99 -TransportDowngraded $true -IntentionalTurnArm $true
         $ramp.Status | Should -Be 'valid'
         $ramp.StorageKneeReached | Should -BeTrue
+    }
+
+    It 'enforces 12500 Mbps egress (G4) and 15 pct memory (G3) boundaries on Dasv6 driver SKUs' {
+        # 80 pct of 12500 Mbps = 10000 Mbps
+        $okEgress = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D4as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 2458 -DriverEgressMbps 9999 -SustainedSeconds 30
+        $okEgress.Status | Should -Be 'valid'
+
+        $sub30Egress = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D4as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 2458 -DriverEgressMbps 10000 -SustainedSeconds 29
+        $sub30Egress.Status | Should -Be 'valid'
+
+        $badEgress = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D4as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 2458 -DriverEgressMbps 10000 -SustainedSeconds 30
+        $badEgress.Status | Should -Be 'invalidated'
+        $badEgress.Reasons | Should -Contain 'driver-egress-saturated'
+
+        # 15 pct of 16 GiB (16384 MiB) = 2457.6 MiB
+        $d4LowMem = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D4as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 2457 -DriverEgressMbps 100 -SustainedSeconds 30
+        $d4LowMem.Status | Should -Be 'invalidated'
+        $d4LowMem.Reasons | Should -Contain 'driver-memory-saturated'
+
+        # 15 pct of 32 GiB (32768 MiB) = 4915.2 MiB
+        $d8OkMem = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D8as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 4916 -DriverEgressMbps 9999 -SustainedSeconds 30
+        $d8OkMem.Status | Should -Be 'valid'
+
+        $d8LowMem = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_D8as_v6' `
+            -DriverCpuPct 40 -DriverAvailMemoryMiB 4915 -DriverEgressMbps 100 -SustainedSeconds 30
+        $d8LowMem.Status | Should -Be 'invalidated'
+        $d8LowMem.Reasons | Should -Contain 'driver-memory-saturated'
     }
 }
 

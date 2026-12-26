@@ -621,6 +621,36 @@ Describe '6. Retail Prices, Cloud Profiles, ABAC Roles & New-AvdBenchmarkBatch' 
         $liveRes.UsedLive | Should -BeTrue
         $liveRes.PriceSource | Should -Be 'azure-retail-prices-live'
         $liveRes.Items['vm:Standard_D4s_v5']['retailPrice'] | Should -Be 0.205d
+
+        # Corrected Windows PAYG v5 driver prices and new Dasv6 prices resolve from pinned snapshot
+        $snapDasv6 = Get-RunnerPrices -CloudProfile 'commercial' -Region 'eastus2' -RequiredMeters @('vm:Standard_D4s_v5', 'vm:Standard_D4as_v6', 'vm:Standard_D8as_v6', 'vm:Standard_D2as_v6')
+        $snapDasv6.Items['vm:Standard_D4s_v5']['retailPrice'] | Should -Be 0.376d
+        $snapDasv6.Items['vm:Standard_D4as_v6']['retailPrice'] | Should -Be 0.366d
+        $snapDasv6.Items['vm:Standard_D8as_v6']['retailPrice'] | Should -Be 0.731d
+        $snapDasv6.Items['vm:Standard_D2as_v6']['retailPrice'] | Should -Be 0.0908d
+
+        # OData quote injection in -Region is rejected
+        { Get-RunnerPrices -CloudProfile 'commercial' -Region "eastus2' or true or 'a' eq 'a" -RequiredMeters @('vm:Standard_D4as_v6') } | Should -Throw
+    }
+
+    It 'Filters mixed Windows, Linux, Spot, and Low Priority Azure Retail Prices API items by OS' {
+        $mixedItems = @(
+            @{ currencyCode = 'USD'; isPrimaryMeterRegion = $true; skuName = 'D4as v6 Spot'; productName = 'Virtual Machines Dasv6 Series Windows'; retailPrice = 0.067; unitOfMeasure = '1 Hour' },
+            @{ currencyCode = 'USD'; isPrimaryMeterRegion = $true; skuName = 'D4as v6 Low Priority'; productName = 'Virtual Machines Dasv6 Series'; retailPrice = 0.036; unitOfMeasure = '1 Hour' },
+            @{ currencyCode = 'EUR'; isPrimaryMeterRegion = $true; skuName = 'D4as v6'; productName = 'Virtual Machines Dasv6 Series Windows'; retailPrice = 0.330; unitOfMeasure = '1 Hour' },
+            @{ currencyCode = 'USD'; isPrimaryMeterRegion = $false; skuName = 'D4as v6'; productName = 'Virtual Machines Dasv6 Series Windows'; retailPrice = 0.400; unitOfMeasure = '1 Hour' },
+            @{ currencyCode = 'USD'; isPrimaryMeterRegion = $true; skuName = 'D4as v6'; productName = 'Virtual Machines Dasv6 Series'; retailPrice = 0.182; unitOfMeasure = '1 Hour' },
+            @{ currencyCode = 'USD'; isPrimaryMeterRegion = $true; skuName = 'D4as v6'; productName = 'Virtual Machines Dasv6 Series Windows'; retailPrice = 0.366; unitOfMeasure = '1 Hour' }
+        )
+        $winHit = Select-RunnerLiveVmPriceItem -Items $mixedItems
+        $winHit | Should -Not -BeNullOrEmpty
+        $winHit['retailPrice'] | Should -Be 0.366
+
+        $linHit = Select-RunnerLiveVmPriceItem -Items $mixedItems -IsLinux
+        $linHit | Should -Not -BeNullOrEmpty
+        $linHit['retailPrice'] | Should -Be 0.182
+
+        (Select-RunnerLiveVmPriceItem -Items @()) | Should -BeNullOrEmpty
     }
 
     It 'Enforces 6-field airGapProfile on ussec/usnat and evaluates 4-dimension ABAC role policy' {

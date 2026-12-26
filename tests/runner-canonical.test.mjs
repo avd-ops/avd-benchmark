@@ -388,8 +388,8 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
   assert.equal(prices.schema, 'avd-runner-retail-prices/v1');
   assert.equal(prices.currencyCode, 'USD');
   const requiredMeters = [
-    'vm:Standard_D4s_v5', 'vm:Standard_D8s_v5', 'vm:Standard_NV4ads_V710_v5', 'vm:Standard_NV6ads_A10_v5', 'disk:P10_LRS',
-    'vm:Standard_B2s', 'vm:Standard_B2ats_v2', 'vm:Standard_D2s_v5', 'disk:E10_LRS',
+    'vm:Standard_D4s_v5', 'vm:Standard_D8s_v5', 'vm:Standard_D4as_v6', 'vm:Standard_D8as_v6', 'vm:Standard_NV4ads_V710_v5', 'vm:Standard_NV6ads_A10_v5', 'disk:P10_LRS',
+    'vm:Standard_B2s', 'vm:Standard_B2ats_v2', 'vm:Standard_D2s_v5', 'vm:Standard_D2as_v6', 'disk:E10_LRS',
     'aci:vCpuHour', 'aci:MemoryGiBHour',
     'natGateway:Standard', 'natGateway:DataProcessed',
     'privateEndpoint:Standard', 'privateEndpoint:DataProcessed',
@@ -403,4 +403,17 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
     assert.ok(prices.items.some((i) => i.cloud === 'commercial' && i.meterKey === mk && i.retailPrice > 0), `commercial missing ${mk}`);
     assert.ok(prices.items.some((i) => i.cloud === 'usgov' && i.region === 'usgovvirginia' && i.meterKey === mk && i.retailPrice > 0), `usgov missing ${mk}`);
   }
+
+  // Schema enum accept/reject + cross-role isolation checks for Dasv6 driver and sidecar SKUs
+  const runSchemaObj = JSON.parse(readFileSync(join(root, 'contracts/benchmark-run-v2.schema.json'), 'utf8'));
+  const batchSchemaObj = JSON.parse(readFileSync(join(root, 'contracts/benchmark-batch.schema.json'), 'utf8'));
+  const runDriverEnum = runSchemaObj.properties.driverTopology.properties.driverVmSku.enum;
+  const runSidecarEnum = runSchemaObj.properties.driverTopology.properties.mockSidecarVmSku.enum;
+  const batchDriverEnum = batchSchemaObj.$defs.trialParams.properties.driverVmSku.enum;
+  const batchSidecarEnum = batchSchemaObj.$defs.trialParams.properties.sidecarVmSku.enum;
+  assert.deepEqual([...batchDriverEnum].sort(), [...runDriverEnum].sort());
+  assert.ok(runDriverEnum.includes('Standard_D4as_v6') && runDriverEnum.includes('Standard_D8as_v6'));
+  assert.ok(!runDriverEnum.includes('Standard_D2as_v6'));
+  assert.ok(runSidecarEnum.includes('Standard_D2as_v6') && batchSidecarEnum.includes('Standard_D2as_v6'));
+  assert.ok(!runSidecarEnum.includes('Standard_D4as_v6') && !batchSidecarEnum.includes('Standard_D4as_v6'));
 });
