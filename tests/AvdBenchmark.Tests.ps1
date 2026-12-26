@@ -315,6 +315,35 @@ Describe 'AvdBenchmark.psm1 - FederalAVD Environments, ANF Enums & Active C32 GP
         (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
     }
 
+    It 'Accepts avd-ops federalavd-handoff/v1 and preserves caller VmSku/OsDiskType fallbacks' {
+        $handoffFile = Join-Path $TestDrive 'ops-handoff.json'
+        @{
+            schema                 = 'federalavd-handoff/v1'
+            exportMode             = 'public-redacted'
+            federalAvdRef          = '83fd7b29e25311a0761f48c06b45209946de55cf'
+            path                   = 'poc'
+            cloud                  = 'commercial'
+            identitySolution       = 'EntraKerberos-CloudOnly'
+            isLab                  = $true
+            deployedAtUtc          = '2026-12-26T00:00:00Z'
+            externalAttachEligible = $true
+            automatedHostPool      = $false
+            outputs                = @{
+                hostPoolResourceId                         = '/subscriptions/<sub-id>/resourceGroups/rg-lab/providers/Microsoft.DesktopVirtualization/hostPools/hp-lab'
+                fslogixLocalProfileStorageAccountResourceIds = @()
+                subscriptionIds                            = @('<sub-1>')
+            }
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $handoffFile -Encoding ascii
+
+        $res = Invoke-AvdBenchmarkProfile -ProfileId 'storage-fslogix-io' -VmSku 'Standard_D2as_v6' -OsDiskType 'Premium_LRS' -FederalAvdHandoffPath $handoffFile -Mode 'OfflineFixture'
+        $res['environment']['vmSku'] | Should -Be 'Standard_D2as_v6'
+        $res['environment']['osDiskType'] | Should -Be 'Premium_LRS'
+        $res['environment']['joinType'] | Should -Be 'entra-joined'
+        $res['environment']['profileAuth'] | Should -Be 'none'
+        $res['environment']['profileStorageSku'] | Should -Be 'none'
+        (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
+    }
+
     It 'Flags leaked sovereign cloud storage or vault domains in Test-AvdBenchmarkResult' {
         $clean = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode 'OfflineFixture'
         $json = $clean | ConvertTo-Json -Depth 12

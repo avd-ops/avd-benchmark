@@ -978,10 +978,10 @@ function Invoke-AvdBenchmarkProfile {
                 throw "FederalAVD handoff file not found: $FederalAvdHandoffPath"
             }
             $handoffJson = Get-Content -LiteralPath $FederalAvdHandoffPath -Raw
-            $handoff = ConvertFrom-FederalAvdHandoff -Handoff $handoffJson
+            $handoff = ConvertFrom-FederalAvdHandoff -Handoff $handoffJson -VmSku $VmSku -OsDiskType $OsDiskType
             $Cloud = [string]$handoff.CloudProfile.id
-            $VmSku = $handoff.VmSku
-            $OsDiskType = $handoff.OsDiskType
+            if (-not [string]::IsNullOrWhiteSpace([string]$handoff.VmSku)) { $VmSku = [string]$handoff.VmSku }
+            if (-not [string]::IsNullOrWhiteSpace([string]$handoff.OsDiskType)) { $OsDiskType = [string]$handoff.OsDiskType }
             $JoinType = $handoff.JoinType
             $ProfileAuth = $handoff.ProfileAuth
             $ProfileStorageSku = if ($script:AllowedProfileStorageSkus -contains $handoff.ProfileStorageSku) { $handoff.ProfileStorageSku } else { 'none' }
