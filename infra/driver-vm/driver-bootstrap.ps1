@@ -14,13 +14,15 @@ Implements the Track A driver VM fleet harness for avd-benchmark Wave 2:
     LsaStorePrivateData (never in the Winlogon registry key).
   - Protects %SystemDrive%\AvdBmTmp and %ProgramData%\AvdBenchmark\Secrets with SYSTEM/Administrators ACLs,
     strict per-SID child directories, and FILE_FLAG_OPEN_REPARSE_POINT / reparse-point refusal.
-  - Verifies interactive console session (SessionId > 0 and OpenInputDesktop == "Default"), manages
-    scheduled-task Start/Poll/Collect inside a Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
-    and evaluates PerfMon self-saturation against SKU caps (driverSaturated: true on >= 30 s breach).
+  - Verifies interactive console session (SessionId > 0 and OpenInputDesktop == "Default"), enforces
+    network egress isolation (external FQDN + IP canaries blocked, internal health endpoint reachable) and
+    bundle manifest confinement before Start, manages scheduled-task Start/Poll/Collect inside a Win32
+    Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), and evaluates PerfMon self-saturation against SKU caps
+    (driverSaturated: true on >= 30 s breach).
   - Supports dependency-injected scriptblocks for $0 offline verification.
 
 .PARAMETER Action
-Harness action to run: Bootstrap, ConfigureAutoLogon, PrepareScratch, RegisterTask, Start, Poll, Collect, CheckSaturation, or Cleanup.
+Harness action to run: Bootstrap, ConfigureAutoLogon, PrepareScratch, RegisterTask, Start, Poll, Collect, CheckEgressIsolation, CheckSaturation, or Cleanup.
 
 .PARAMETER LocalUsername
 Disposable local driver account name. Strictly restricted to 'bmdriver'.
@@ -105,11 +107,44 @@ Optional dependency-injected scriptblock handling scheduled task Register/Start/
 
 .PARAMETER JobProcessRunner
 Optional dependency-injected scriptblock executing the driver workload inside a Job Object for $0 offline testing.
+
+.PARAMETER InstallRoot
+Installed driver bundle root directory verified for reparse points and manifest.sha256.json integrity before Start. Defaults to %ProgramFiles%\AvdBenchmark.
+
+.PARAMETER CanaryEndpoints
+External canary endpoints (host:port) that must fail to connect during CheckEgressIsolation. Must include at least one DNS FQDN and one raw IPv4/IPv6 endpoint.
+
+.PARAMETER InternalHealthEndpoint
+Internal batch health endpoint (host:port) that must connect during CheckEgressIsolation.
+
+.PARAMETER ScenarioId
+Optional benchmark scenario identifier (for example gpu-remoting-ux) used to enforce DXGI capture requirements.
+
+.PARAMETER PrimaryEndpoint
+Optional primary telemetry endpoint name (for example clientDecodedFps*) used to enforce DXGI capture requirements.
+
+.PARAMETER RequireDxgi
+When set, enforces GPU-capable driver VM SKU pre-spend and appends --require-dxgi to the driver capture arguments.
+
+.PARAMETER SubnetDefaultOutboundAccess
+Optional subnet defaultOutboundAccess setting asserted as $false when supplied to CheckEgressIsolation.
+
+.PARAMETER NsgEnabled
+Optional driver NIC NSG enablement flag asserted as $true when supplied to CheckEgressIsolation.
+
+.PARAMETER EgressProbe
+Optional dependency-injected scriptblock performing TCP connect probes (Endpoint, Role, TimeoutMs) for $0 offline testing.
+
+.PARAMETER CngKeyCleaner
+Optional dependency-injected scriptblock deleting CNG machine keys during Cleanup for $0 offline testing.
+
+.PARAMETER HeldInputDrainer
+Optional dependency-injected scriptblock draining HeldInputLedger files during Cleanup for $0 offline testing.
 #>
 [CmdletBinding()]
 param(
     [Parameter()]
-    [ValidateSet('Bootstrap', 'ConfigureAutoLogon', 'PrepareScratch', 'RegisterTask', 'Start', 'Poll', 'Collect', 'CheckSaturation', 'Cleanup')]
+    [ValidateSet('Bootstrap', 'ConfigureAutoLogon', 'PrepareScratch', 'RegisterTask', 'Start', 'Poll', 'Collect', 'CheckEgressIsolation', 'CheckSaturation', 'Cleanup')]
     [string]$Action = 'Bootstrap',
 
     [Parameter()]
@@ -200,7 +235,40 @@ param(
     [scriptblock]$TaskOperator,
 
     [Parameter()]
-    [scriptblock]$JobProcessRunner
+    [scriptblock]$JobProcessRunner,
+
+    [Parameter()]
+    [string]$InstallRoot = "$env:ProgramFiles\AvdBenchmark",
+
+    [Parameter()]
+    [string[]]$CanaryEndpoints = @('example.com:443'),
+
+    [Parameter()]
+    [string]$InternalHealthEndpoint = '',
+
+    [Parameter()]
+    [string]$ScenarioId = '',
+
+    [Parameter()]
+    [string]$PrimaryEndpoint = '',
+
+    [Parameter()]
+    [switch]$RequireDxgi,
+
+    [Parameter()]
+    [Nullable[bool]]$SubnetDefaultOutboundAccess = $null,
+
+    [Parameter()]
+    [Nullable[bool]]$NsgEnabled = $null,
+
+    [Parameter()]
+    [scriptblock]$EgressProbe = $null,
+
+    [Parameter()]
+    [scriptblock]$CngKeyCleaner = $null,
+
+    [Parameter()]
+    [scriptblock]$HeldInputDrainer = $null
 )
 
 Set-StrictMode -Version Latest
@@ -888,7 +956,7 @@ function Test-DriverInteractiveSession {
                     $hDesk,
                     [AvdDriverWin32.NativeMethods]::UOI_NAME,
                     $sb,
-                    [uint32]$sb.Capacity,
+                    [uint32]($sb.Capacity * 2),
                     [ref]$needed
                 )
                 if (-not $ok) {
@@ -1089,6 +1157,381 @@ function Get-DriverSessionProgressPath {
     return $file
 }
 
+function ConvertFrom-DriverEndpointString {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Endpoint
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Endpoint)) {
+        throw 'Endpoint cannot be empty.'
+    }
+    $trimmed = $Endpoint.Trim()
+    $hostPart = ''
+    $portStr = ''
+    if ($trimmed -match '^\[([^\]]+)\]:(\d{1,5})$') {
+        $hostPart = $Matches[1]
+        $portStr = $Matches[2]
+    } elseif ($trimmed -match '^([^:\s/\\]+):(\d{1,5})$') {
+        $hostPart = $Matches[1]
+        $portStr = $Matches[2]
+    } else {
+        throw "Invalid endpoint '$Endpoint'. Expected host:port or [ipv6]:port."
+    }
+
+    $port = [int]$portStr
+    if ($port -lt 1 -or $port -gt 65535) {
+        throw "Endpoint port out of range (1..65535) in '$Endpoint'."
+    }
+
+    $ipObj = $null
+    $isIp = $false
+    if ([System.Net.IPAddress]::TryParse($hostPart, [ref]$ipObj)) {
+        if ($ipObj.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            $isIp = $true
+        } elseif ($ipObj.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $hostPart -match '^\d{1,3}(?:\.\d{1,3}){3}$') {
+            $isIp = $true
+        }
+    }
+
+    if ($isIp) {
+        return [pscustomobject]@{
+            Endpoint = $trimmed
+            Host     = $hostPart
+            Port     = $port
+            Kind     = 'ip'
+        }
+    }
+
+    if ($hostPart -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$') {
+        throw "Endpoint host '$hostPart' in '$Endpoint' is neither a valid IPv4/IPv6 literal nor a DNS FQDN."
+    }
+
+    return [pscustomobject]@{
+        Endpoint = $trimmed
+        Host     = $hostPart
+        Port     = $port
+        Kind     = 'dns'
+    }
+}
+
+function Invoke-DriverTcpProbe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Endpoint,
+        [Parameter(Mandatory)][string]$HostName,
+        [Parameter(Mandatory)][int]$Port,
+        [Parameter(Mandatory)][ValidateSet('external', 'internal')][string]$Role,
+        [Parameter()][int]$TimeoutMs = 3000,
+        [Parameter()][scriptblock]$Probe = $null
+    )
+
+    if ($null -ne $Probe) {
+        $probeResult = & $Probe $Endpoint $Role $TimeoutMs $HostName $Port
+        $connected = $false
+        if ($probeResult -is [bool]) {
+            $connected = $probeResult
+        } elseif ($probeResult -is [System.Collections.IDictionary]) {
+            if ($probeResult.Contains('Connected')) {
+                $connected = [bool]$probeResult['Connected']
+            } elseif ($probeResult.Contains('connected')) {
+                $connected = [bool]$probeResult['connected']
+            } else {
+                throw "EgressProbe result for '$Endpoint' is missing the Connected key."
+            }
+        } elseif ($null -ne $probeResult -and $probeResult.PSObject.Properties['Connected']) {
+            $connected = [bool]$probeResult.Connected
+        } elseif ($null -ne $probeResult -and $probeResult.PSObject.Properties['connected']) {
+            $connected = [bool]$probeResult.connected
+        } else {
+            throw "EgressProbe returned an unsupported payload for '$Endpoint'."
+        }
+
+        return [pscustomobject]@{
+            Endpoint  = $Endpoint
+            Role      = $Role
+            TimeoutMs = $TimeoutMs
+            Connected = $connected
+        }
+    }
+
+    $connected = $false
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($HostName, $Port)
+        $completed = $task.Wait($TimeoutMs)
+        if ($task.IsFaulted) {
+            $null = $task.Exception
+        }
+        $connected = ($completed -and (-not $task.IsFaulted) -and (-not $task.IsCanceled) -and $client.Connected)
+    } catch {
+        $connected = $false
+    } finally {
+        $client.Dispose()
+    }
+
+    return [pscustomobject]@{
+        Endpoint  = $Endpoint
+        Role      = $Role
+        TimeoutMs = $TimeoutMs
+        Connected = $connected
+    }
+}
+
+function Invoke-DriverCheckEgressIsolation {
+    [CmdletBinding()]
+    param(
+        [Parameter()][string[]]$Canaries = @('example.com:443'),
+        [Parameter()][AllowEmptyString()][string]$InternalHealth = '',
+        [Parameter()][Nullable[bool]]$DefaultOutboundAccess = $null,
+        [Parameter()][Nullable[bool]]$NsgFlag = $null,
+        [Parameter()][scriptblock]$Probe = $null
+    )
+
+    if ($null -ne $DefaultOutboundAccess -and $DefaultOutboundAccess -ne $false) {
+        throw 'Egress isolation check failed: SubnetDefaultOutboundAccess must be $false.'
+    }
+    if ($null -ne $NsgFlag -and $NsgFlag -ne $true) {
+        throw 'Egress isolation check failed: NsgEnabled must be $true.'
+    }
+    if ([string]::IsNullOrWhiteSpace($InternalHealth)) {
+        throw 'Egress isolation check failed: InternalHealthEndpoint is required.'
+    }
+
+    $parsedInternal = ConvertFrom-DriverEndpointString -Endpoint $InternalHealth
+
+    $normalizedCanaries = [System.Collections.Generic.List[string]]::new()
+    foreach ($rawItem in @($Canaries)) {
+        if ([string]::IsNullOrWhiteSpace($rawItem)) { continue }
+        foreach ($part in ($rawItem -split ',')) {
+            $trimmed = $part.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                $normalizedCanaries.Add($trimmed)
+            }
+        }
+    }
+
+    if ($normalizedCanaries.Count -eq 0) {
+        throw 'Egress isolation check failed: CanaryEndpoints cannot be empty.'
+    }
+
+    $parsedCanaries = [System.Collections.Generic.List[object]]::new()
+    $dnsCount = 0
+    $ipCount = 0
+    foreach ($c in $normalizedCanaries) {
+        $parsed = ConvertFrom-DriverEndpointString -Endpoint $c
+        $parsedCanaries.Add($parsed)
+        if ($parsed.Kind -eq 'dns') {
+            $dnsCount++
+        } else {
+            $ipCount++
+        }
+    }
+
+    if ($dnsCount -lt 1 -or $ipCount -lt 1) {
+        throw "Egress isolation check failed: CanaryEndpoints must include both at least one DNS FQDN and at least one raw IPv4/IPv6 endpoint (got dns=$dnsCount, ip=$ipCount)."
+    }
+
+    $externalProbes = [System.Collections.Generic.List[object]]::new()
+    foreach ($canary in $parsedCanaries) {
+        $res = Invoke-DriverTcpProbe -Endpoint $canary.Endpoint -HostName $canary.Host -Port $canary.Port -Role 'external' -TimeoutMs 3000 -Probe $Probe
+        $externalProbes.Add($res)
+        if ($res.Connected -eq $true) {
+            throw "Egress isolation check failed: external canary '$($canary.Endpoint)' connected unexpectedly."
+        }
+    }
+
+    $internalProbe = Invoke-DriverTcpProbe -Endpoint $parsedInternal.Endpoint -HostName $parsedInternal.Host -Port $parsedInternal.Port -Role 'internal' -TimeoutMs 3000 -Probe $Probe
+    if ($internalProbe.Connected -ne $true) {
+        throw "Egress isolation check failed: internal health endpoint '$($parsedInternal.Endpoint)' failed to connect."
+    }
+
+    return [pscustomobject]@{
+        Action                      = 'CheckEgressIsolation'
+        IsolationVerified           = $true
+        DnsCanaryCount              = $dnsCount
+        IpCanaryCount               = $ipCount
+        ExternalCanariesBlocked     = $true
+        InternalHealthConnected     = $true
+        InternalHealthEndpoint      = $parsedInternal.Endpoint
+        SubnetDefaultOutboundAccess = $DefaultOutboundAccess
+        NsgEnabled                  = $NsgFlag
+        ProbeTimeoutMs              = 3000
+        ExternalProbes              = @($externalProbes)
+        InternalProbe               = $internalProbe
+    }
+}
+
+function Test-DriverBundleManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$InstallRootPath,
+        [Parameter()][string]$RunnerPath = ''
+    )
+
+    $safeInstallRoot = Assert-DriverSafePathNoReparse -Path $InstallRootPath -Purpose 'InstallRoot'
+    if (-not (Test-Path -LiteralPath $safeInstallRoot -PathType Container)) {
+        throw "InstallRoot directory not found: '$safeInstallRoot'."
+    }
+    $safeInstallRoot = Assert-DriverSafePathNoReparse -Path $safeInstallRoot -Purpose 'InstallRoot'
+
+    $manifestPath = Assert-DriverSafePathNoReparse -Path (Join-Path $safeInstallRoot 'manifest.sha256.json') -Purpose 'BundleManifestPath'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "Bundle manifest not found: '$manifestPath'."
+    }
+
+    $rawManifest = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
+    $manifestObj = $rawManifest | ConvertFrom-Json
+    if ($null -eq $manifestObj) {
+        throw 'Bundle manifest JSON parsed as null.'
+    }
+
+    $topKeys = @($manifestObj.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+    if (($topKeys -join ',') -cne 'files,schema') {
+        throw "Bundle manifest must contain exact top-level keys 'schema' and 'files' (got '$($topKeys -join ',')')."
+    }
+    if ([string]$manifestObj.schema -cne 'avd-benchmark-rpa-manifest/v1') {
+        throw "Unexpected bundle manifest schema '$($manifestObj.schema)'."
+    }
+
+    $filesProp = $manifestObj.files
+    if ($null -eq $filesProp -or ($filesProp -is [string]) -or -not ($filesProp -is [System.Collections.IEnumerable])) {
+        throw 'Bundle manifest files must be a non-empty array.'
+    }
+    $entries = @($filesProp)
+    if ($entries.Count -eq 0) {
+        throw 'Bundle manifest files array must be non-empty.'
+    }
+
+    $isWin = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+    $pathComp = if ($isWin) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $installPrefix = $safeInstallRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+
+    $verifiedMap = @{}
+    foreach ($entry in $entries) {
+        if ($null -eq $entry) {
+            throw 'Bundle manifest contains a null entry.'
+        }
+        $entryKeys = @($entry.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+        if (($entryKeys -join ',') -cne 'path,sha256') {
+            throw "Bundle manifest entry must contain exact keys 'path' and 'sha256'."
+        }
+        $rel = [string]$entry.path
+        $expectedSha = [string]$entry.sha256
+
+        if ([string]::IsNullOrEmpty($rel) -or $rel.Contains('\') -or $rel.Contains(':') -or $rel.StartsWith('/') -or $rel.StartsWith('~') -or $rel.IndexOf([char]0) -ge 0) {
+            throw "Invalid manifest file path '$rel'."
+        }
+        foreach ($seg in ($rel -split '/')) {
+            if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                throw "Invalid manifest path segment in '$rel'."
+            }
+        }
+        if ($rel -eq 'manifest.sha256.json') {
+            throw 'Bundle manifest cannot list manifest.sha256.json itself.'
+        }
+        $normRelKey = if ($isWin) { $rel.ToLowerInvariant() } else { $rel }
+        if ($verifiedMap.ContainsKey($normRelKey)) {
+            throw "Duplicate bundle manifest path '$rel'."
+        }
+        if ($expectedSha -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Invalid SHA-256 digest '$expectedSha' for '$rel'."
+        }
+
+        $relOs = $rel -replace '/', [System.IO.Path]::DirectorySeparatorChar
+        $candidatePath = Assert-DriverSafePathNoReparse -Path (Join-Path $safeInstallRoot $relOs) -Purpose "ManifestEntry($rel)"
+        if (-not $candidatePath.StartsWith($installPrefix, $pathComp)) {
+            throw "Manifest entry '$rel' escapes InstallRoot '$safeInstallRoot'."
+        }
+        if (-not (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {
+            throw "Manifest file missing on disk: '$rel'."
+        }
+        $actualSha = (Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -cne $expectedSha.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for '$rel': expected $($expectedSha.ToLowerInvariant()), got $actualSha."
+        }
+        $verifiedMap[$normRelKey] = $actualSha
+    }
+
+    $verifiedRunnerPath = ''
+    if (-not [string]::IsNullOrWhiteSpace($RunnerPath)) {
+        $safeRunner = Assert-DriverSafePathNoReparse -Path $RunnerPath -Purpose 'ScenarioRunnerPath'
+        if (-not $safeRunner.StartsWith($installPrefix, $pathComp)) {
+            throw "ScenarioRunnerPath '$safeRunner' must resolve strictly inside InstallRoot '$safeInstallRoot'."
+        }
+        if (-not (Test-Path -LiteralPath $safeRunner -PathType Leaf)) {
+            throw "ScenarioRunnerPath not found on disk: '$safeRunner'."
+        }
+        $runnerRel = $safeRunner.Substring($installPrefix.Length).Replace('\', '/')
+        $runnerKey = if ($isWin) { $runnerRel.ToLowerInvariant() } else { $runnerRel }
+        if (-not $verifiedMap.ContainsKey($runnerKey)) {
+            throw "ScenarioRunnerPath '$runnerRel' is not listed in manifest.sha256.json."
+        }
+        $verifiedRunnerPath = $safeRunner
+    }
+
+    return [pscustomobject]@{
+        InstallRoot        = $safeInstallRoot
+        ManifestPath       = $manifestPath
+        VerifiedFileCount  = $verifiedMap.Count
+        ScenarioRunnerPath = $verifiedRunnerPath
+    }
+}
+
+function Get-DriverSafeFilesMatching {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RootPath,
+        [Parameter(Mandatory)][string]$Pattern
+    )
+
+    $matched = [System.Collections.Generic.List[string]]::new()
+    $rootItem = Get-Item -LiteralPath $RootPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootItem) {
+        return @()
+    }
+    $safeRoot = Assert-DriverSafePathNoReparse -Path $RootPath -Purpose 'SafeWalkRoot'
+    if (-not ($rootItem.PSIsContainer)) {
+        return @()
+    }
+
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($safeRoot)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $null = Assert-DriverSafePathNoReparse -Path $cur -Purpose 'SafeWalkDir'
+        foreach ($child in @(Get-ChildItem -LiteralPath $cur -Force -ErrorAction Stop)) {
+            $safeChild = Assert-DriverSafePathNoReparse -Path $child.FullName -Purpose 'SafeWalkEntry'
+            if ($child.PSIsContainer) {
+                $stack.Push($safeChild)
+            } elseif ($child.Name -like $Pattern) {
+                $matched.Add($safeChild)
+            }
+        }
+    }
+    return @($matched)
+}
+
+function Assert-DriverTaskArgSafe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Value,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    foreach ($ch in $Value.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 0x20 -or ($code -ge 0x7F -and $code -le 0x9F)) {
+            throw "$Name contains disallowed control characters."
+        }
+    }
+    if ($Value -match '["`$;&|<>]') {
+        throw "$Name contains disallowed shell metacharacters."
+    }
+}
+
 function Invoke-DriverRegisterTask {
     [CmdletBinding()]
     param(
@@ -1103,6 +1546,13 @@ function Invoke-DriverRegisterTask {
         [Parameter()][string]$Batch = '',
         [Parameter()][string]$ClientPath = '',
         [Parameter()][string]$RunnerPath = '',
+        [Parameter()][string]$InstallRootPath = '',
+        [Parameter()][string[]]$CanaryEndpointList = @(),
+        [Parameter()][string]$InternalHealth = '',
+        [Parameter()][string]$Scenario = '',
+        [Parameter()][string]$Primary = '',
+        [Parameter()][bool]$DxgiRequired = $false,
+        [Parameter()][string]$Sku = '',
         [Parameter()][scriptblock]$Operator
     )
 
@@ -1114,6 +1564,21 @@ function Invoke-DriverRegisterTask {
     }
     if (-not [string]::IsNullOrWhiteSpace($RunnerPath)) {
         $null = Assert-DriverSafePathNoReparse -Path $RunnerPath -Purpose 'ScenarioRunnerPath'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InstallRootPath)) {
+        $null = Assert-DriverSafePathNoReparse -Path $InstallRootPath -Purpose 'InstallRoot'
+    }
+
+    $normalizedCanaries = [System.Collections.Generic.List[string]]::new()
+    foreach ($c in @($CanaryEndpointList)) {
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        foreach ($part in ($c -split ',')) {
+            $trimmed = $part.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                Assert-DriverTaskArgSafe -Value $trimmed -Name 'CanaryEndpoints'
+                $normalizedCanaries.Add($trimmed)
+            }
+        }
     }
 
     $argParts = [System.Collections.Generic.List[string]]::new()
@@ -1128,6 +1593,32 @@ function Invoke-DriverRegisterTask {
     if (-not [string]::IsNullOrWhiteSpace($SecretsPath)) {
         $argParts.Add("-SecretsRoot `"$SecretsPath`"")
     }
+    if (-not [string]::IsNullOrWhiteSpace($InstallRootPath)) {
+        Assert-DriverTaskArgSafe -Value $InstallRootPath -Name 'InstallRoot'
+        $argParts.Add("-InstallRoot `"$InstallRootPath`"")
+    }
+    if ($normalizedCanaries.Count -gt 0) {
+        $argParts.Add("-CanaryEndpoints `"$($normalizedCanaries -join ',')`"")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InternalHealth)) {
+        Assert-DriverTaskArgSafe -Value $InternalHealth -Name 'InternalHealthEndpoint'
+        $argParts.Add("-InternalHealthEndpoint `"$InternalHealth`"")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Scenario)) {
+        Assert-DriverTaskArgSafe -Value $Scenario -Name 'ScenarioId'
+        $argParts.Add("-ScenarioId `"$Scenario`"")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Primary)) {
+        Assert-DriverTaskArgSafe -Value $Primary -Name 'PrimaryEndpoint'
+        $argParts.Add("-PrimaryEndpoint `"$Primary`"")
+    }
+    if ($DxgiRequired) {
+        $argParts.Add('-RequireDxgi')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Sku)) {
+        Assert-DriverTaskArgSafe -Value $Sku -Name 'DriverVmSku'
+        $argParts.Add("-DriverVmSku `"$Sku`"")
+    }
     if (-not [string]::IsNullOrWhiteSpace($RunnerPath)) {
         $argParts.Add("-ScenarioRunnerPath `"$RunnerPath`"")
     }
@@ -1135,22 +1626,30 @@ function Invoke-DriverRegisterTask {
         $argParts.Add("-ClientExecutablePath `"$ClientPath`"")
     }
     if (-not [string]::IsNullOrWhiteSpace($Batch)) {
+        Assert-DriverTaskArgSafe -Value $Batch -Name 'BatchId'
         $argParts.Add("-BatchId `"$Batch`"")
     }
     $actionArg = $argParts -join ' '
 
     $taskSpec = [ordered]@{
-        taskName             = $Name
-        user                 = $Username
-        logonType            = 'Interactive'
-        sessionsPerDriverVm  = $SessionsCount
-        maxWaitSeconds       = $WaitSeconds
-        clientExecutablePath = $ClientPath
-        scenarioRunnerPath   = $RunnerPath
-        perSidScratchPath    = $PerSidPath
-        killOnJobClose       = $true
-        actionTarget         = $PSCommandPath
-        actionArgument       = $actionArg
+        taskName               = $Name
+        user                   = $Username
+        logonType              = 'Interactive'
+        sessionsPerDriverVm    = $SessionsCount
+        maxWaitSeconds         = $WaitSeconds
+        driverVmSku            = $Sku
+        installRoot            = $InstallRootPath
+        canaryEndpoints        = @($normalizedCanaries)
+        internalHealthEndpoint = $InternalHealth
+        scenarioId             = $Scenario
+        primaryEndpoint        = $Primary
+        requireDxgi            = $DxgiRequired
+        clientExecutablePath   = $ClientPath
+        scenarioRunnerPath     = $RunnerPath
+        perSidScratchPath      = $PerSidPath
+        killOnJobClose         = $true
+        actionTarget           = $PSCommandPath
+        actionArgument         = $actionArg
     }
 
     if ($null -ne $Operator) {
@@ -1233,10 +1732,41 @@ switch ($Action) {
             -Batch $BatchId `
             -ClientPath $ClientExecutablePath `
             -RunnerPath $ScenarioRunnerPath `
+            -InstallRootPath $InstallRoot `
+            -CanaryEndpointList $CanaryEndpoints `
+            -InternalHealth $InternalHealthEndpoint `
+            -Scenario $ScenarioId `
+            -Primary $PrimaryEndpoint `
+            -DxgiRequired $RequireDxgi.IsPresent `
+            -Sku $DriverVmSku `
             -Operator $TaskOperator)
     }
 
+    'CheckEgressIsolation' {
+        return (Invoke-DriverCheckEgressIsolation `
+            -Canaries $CanaryEndpoints `
+            -InternalHealth $InternalHealthEndpoint `
+            -DefaultOutboundAccess $SubnetDefaultOutboundAccess `
+            -NsgFlag $NsgEnabled `
+            -Probe $EgressProbe)
+    }
+
     'Start' {
+        $egressCheck = Invoke-DriverCheckEgressIsolation `
+            -Canaries $CanaryEndpoints `
+            -InternalHealth $InternalHealthEndpoint `
+            -DefaultOutboundAccess $SubnetDefaultOutboundAccess `
+            -NsgFlag $NsgEnabled `
+            -Probe $EgressProbe
+
+        $bundleCheck = Test-DriverBundleManifest -InstallRootPath $InstallRoot -RunnerPath $ScenarioRunnerPath
+        $needsDxgi = $RequireDxgi.IsPresent -or ($ScenarioId -eq 'gpu-remoting-ux') -or ($PrimaryEndpoint -like 'clientDecodedFps*')
+        if ($needsDxgi) {
+            if (-not $script:DriverSkuCatalog.ContainsKey($DriverVmSku) -or -not [bool]$script:DriverSkuCatalog[$DriverVmSku].gpuDecode) {
+                throw "Pre-spend GPU decode check failed: DriverVmSku '$DriverVmSku' does not have gpuDecode=true required for DXGI capture (ScenarioId='$ScenarioId', PrimaryEndpoint='$PrimaryEndpoint')."
+            }
+        }
+
         $sessionCheck = Test-DriverInteractiveSession -ExpectedSessionsPerVm $SessionsPerDriverVm -Validator $SessionValidator
         if ([string]::IsNullOrWhiteSpace($DriverSid) -or $DriverSid -notmatch '^S-1-5-(?:\d+-){2,}\d+$') {
             throw "A valid Windows DriverSid (S-1-5-...) is required for per-SID scratch isolation."
@@ -1253,8 +1783,8 @@ switch ($Action) {
         }
         $progressFile = Get-DriverSessionProgressPath -ScratchPath $ScratchRoot -Sid $DriverSid
 
-        $jobExecTarget = if (-not [string]::IsNullOrWhiteSpace($ScenarioRunnerPath)) {
-            $ScenarioRunnerPath
+        $jobExecTarget = if (-not [string]::IsNullOrWhiteSpace($bundleCheck.ScenarioRunnerPath)) {
+            $bundleCheck.ScenarioRunnerPath
         } elseif (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath)) {
             $ClientExecutablePath
         } else {
@@ -1263,20 +1793,25 @@ switch ($Action) {
 
         $jobResult = $null
         if (-not [string]::IsNullOrWhiteSpace($jobExecTarget) -or $null -ne $JobProcessRunner) {
-            $argsList = @()
+            $argsList = [System.Collections.Generic.List[string]]::new()
             if (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath) -and $jobExecTarget -ne $ClientExecutablePath) {
                 $null = Assert-DriverSafePathNoReparse -Path $ClientExecutablePath -Purpose 'ClientExecutablePath'
-                $argsList = @('--client-path', $ClientExecutablePath, '--scratch-dir', $scratchInfo.PerSidScratchPath)
-            } else {
-                $argsList = @('--scratch-dir', $scratchInfo.PerSidScratchPath)
+                $argsList.Add('--client-path')
+                $argsList.Add($ClientExecutablePath)
             }
-            $jobResult = Invoke-DriverWithKillOnCloseJob -ExecutablePath $jobExecTarget -Arguments $argsList -TimeoutSeconds $MaxWaitSeconds -Runner $JobProcessRunner
+            $argsList.Add('--scratch-dir')
+            $argsList.Add($scratchInfo.PerSidScratchPath)
+            if ($needsDxgi) {
+                $argsList.Add('--require-dxgi')
+            }
+            $jobResult = Invoke-DriverWithKillOnCloseJob -ExecutablePath $jobExecTarget -Arguments @($argsList) -TimeoutSeconds $MaxWaitSeconds -Runner $JobProcessRunner
         } elseif ($null -ne $TaskOperator) {
             $jobResult = & $TaskOperator 'Start' @{
                 taskName          = $TaskName
                 sessionId         = $sessionCheck.SessionId
                 inputDesktopName  = $sessionCheck.InputDesktopName
                 killOnJobClose    = $true
+                requireDxgi       = $needsDxgi
                 perSidScratchPath = $scratchInfo.PerSidScratchPath
             }
         } else {
@@ -1298,13 +1833,16 @@ switch ($Action) {
         [System.IO.File]::AppendAllText($progressFile, $record + "`n", $enc)
 
         return [pscustomobject]@{
-            Action           = 'Start'
-            SessionVerified  = $true
-            SessionId        = $sessionCheck.SessionId
-            InputDesktopName = $sessionCheck.InputDesktopName
-            KillOnJobClose   = $true
-            ProgressPath     = $progressFile
-            JobResult        = $jobResult
+            Action                  = 'Start'
+            SessionVerified         = $true
+            EgressIsolationVerified = $egressCheck.IsolationVerified
+            InstallRootVerified     = $true
+            RequireDxgi             = $needsDxgi
+            SessionId               = $sessionCheck.SessionId
+            InputDesktopName        = $sessionCheck.InputDesktopName
+            KillOnJobClose          = $true
+            ProgressPath            = $progressFile
+            JobResult               = $jobResult
         }
     }
 
@@ -1407,6 +1945,13 @@ switch ($Action) {
                 -Batch $BatchId `
                 -ClientPath $ClientExecutablePath `
                 -RunnerPath $ScenarioRunnerPath `
+                -InstallRootPath $InstallRoot `
+                -CanaryEndpointList $CanaryEndpoints `
+                -InternalHealth $InternalHealthEndpoint `
+                -Scenario $ScenarioId `
+                -Primary $PrimaryEndpoint `
+                -DxgiRequired $RequireDxgi.IsPresent `
+                -Sku $DriverVmSku `
                 -Operator $TaskOperator
             $taskRegistered = $true
         }
@@ -1427,49 +1972,201 @@ switch ($Action) {
     }
 
     'Cleanup' {
-        Invoke-DriverLsaSecretOperation -SecretKey 'DefaultPassword' -Clear -Writer $LsaSecretWriter
-        Set-DriverWinlogonRegistry -Values @{
-            AutoAdminLogon = '0'
-            AutoLogonCount = [int]0
-        } -Writer $RegistryWriter
+        $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+        $lsaCleared = $false
+        $autoLogonReset = $false
+        $scratchPurged = $false
 
-        if ($null -ne $TaskOperator) {
-            $null = & $TaskOperator 'Cleanup' @{ taskName = $TaskName }
-        } elseif (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
-            $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-            if ($null -ne $existingTask) {
-                Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        # 1. Drain any HeldInputLedger files under ScratchRoot
+        try {
+            $ledgerFiles = @()
+            if (-not [string]::IsNullOrWhiteSpace($ScratchRoot)) {
+                $ledgerFiles = @(Get-DriverSafeFilesMatching -RootPath $ScratchRoot -Pattern 'held-input-ledger.json')
             }
-        }
-
-        if ($null -ne $LocalAccountProvisioner) {
-            $null = & $LocalAccountProvisioner $LocalUsername 'Remove' $null
-        } elseif (Get-Command Get-LocalUser -ErrorAction SilentlyContinue) {
-            $existingUser = Get-LocalUser -Name $LocalUsername -ErrorAction SilentlyContinue
-            if ($null -ne $existingUser) {
-                Remove-LocalUser -Name $LocalUsername
-            }
-        }
-
-        foreach ($purgeTarget in @($ScratchRoot, $SecretsRoot)) {
-            if ([string]::IsNullOrWhiteSpace($purgeTarget)) { continue }
-            $targetItem = Get-Item -LiteralPath $purgeTarget -Force -ErrorAction SilentlyContinue
-            if ($null -ne $targetItem) {
-                $safePurge = Assert-DriverSafePathNoReparse -Path $purgeTarget -Purpose 'CleanupPurgeTarget'
-                $descendants = @(Get-ChildItem -LiteralPath $safePurge -Recurse -Force -ErrorAction Stop)
-                foreach ($desc in $descendants) {
-                    $null = Assert-DriverSafePathNoReparse -Path $desc.FullName -Purpose 'CleanupDescendant'
+            if ($null -ne $HeldInputDrainer) {
+                if ($ledgerFiles.Count -gt 0) {
+                    foreach ($lf in $ledgerFiles) {
+                        $null = & $HeldInputDrainer $lf
+                    }
+                } else {
+                    $null = & $HeldInputDrainer ''
                 }
-                Remove-Item -LiteralPath $safePurge -Recurse -Force
+            } elseif ($ledgerFiles.Count -gt 0) {
+                $safeInstall = Assert-DriverSafePathNoReparse -Path $InstallRoot -Purpose 'CleanupInstallRoot'
+                $drainerExe = ''
+                foreach ($candName in @('AvdBenchmark.DriverCapture.exe', 'AvdBenchmark.RpaWorker.exe')) {
+                    $candPath = Join-Path $safeInstall $candName
+                    if (Test-Path -LiteralPath $candPath -PathType Leaf) {
+                        $drainerExe = Assert-DriverSafePathNoReparse -Path $candPath -Purpose 'CleanupDrainerExe'
+                        break
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($drainerExe)) {
+                    throw "HeldInputLedger drain requires AvdBenchmark.DriverCapture.exe or AvdBenchmark.RpaWorker.exe under '$safeInstall' or an injected -HeldInputDrainer."
+                }
+                foreach ($lf in $ledgerFiles) {
+                    & $drainerExe --drain-ledger $lf
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Ledger drain exited with code $LASTEXITCODE for '$lf'."
+                    }
+                }
             }
+        } catch {
+            $cleanupErrors.Add("held-input-drain: $($_.Exception.Message)")
         }
 
-        return [pscustomobject]@{
+        # 2. Clear LSA private data DefaultPassword
+        try {
+            Invoke-DriverLsaSecretOperation -SecretKey 'DefaultPassword' -Clear -Writer $LsaSecretWriter
+            $lsaCleared = $true
+        } catch {
+            $cleanupErrors.Add("lsa-clear: $($_.Exception.Message)")
+        }
+
+        # 3. Reset Winlogon AutoAdminLogon
+        try {
+            Set-DriverWinlogonRegistry -Values @{
+                AutoAdminLogon = '0'
+                AutoLogonCount = [int]0
+            } -Writer $RegistryWriter
+            $autoLogonReset = $true
+        } catch {
+            $cleanupErrors.Add("winlogon-reset: $($_.Exception.Message)")
+        }
+
+        # 4. Unregister scheduled task
+        try {
+            if ($null -ne $TaskOperator) {
+                $null = & $TaskOperator 'Cleanup' @{ taskName = $TaskName }
+            } elseif (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+                $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                if ($null -ne $existingTask) {
+                    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+                }
+            }
+        } catch {
+            $cleanupErrors.Add("task-unregister: $($_.Exception.Message)")
+        }
+
+        # 5. Remove disposable local user
+        try {
+            if ($null -ne $LocalAccountProvisioner) {
+                $null = & $LocalAccountProvisioner $LocalUsername 'Remove' $null
+            } elseif (Get-Command Get-LocalUser -ErrorAction SilentlyContinue) {
+                $existingUser = Get-LocalUser -Name $LocalUsername -ErrorAction SilentlyContinue
+                if ($null -ne $existingUser) {
+                    Remove-LocalUser -Name $LocalUsername
+                }
+            }
+        } catch {
+            $cleanupErrors.Add("local-user-remove: $($_.Exception.Message)")
+        }
+
+        # 6. Purge SecretsRoot beacon keys and CNG machine keys
+        try {
+            $cngMetaFiles = @()
+            $beaconKeyFiles = @()
+            if (-not [string]::IsNullOrWhiteSpace($SecretsRoot)) {
+                $cngMetaFiles = @(Get-DriverSafeFilesMatching -RootPath $SecretsRoot -Pattern '*.cng.json')
+                $beaconKeyFiles = @(Get-DriverSafeFilesMatching -RootPath $SecretsRoot -Pattern '*.key')
+            }
+
+            if ($null -ne $CngKeyCleaner) {
+                if ($cngMetaFiles.Count -gt 0) {
+                    foreach ($cm in $cngMetaFiles) {
+                        $rawMeta = [System.IO.File]::ReadAllText($cm, [System.Text.Encoding]::UTF8)
+                        $metaObj = $rawMeta | ConvertFrom-Json
+                        $kName = if ($null -ne $metaObj -and $metaObj.PSObject.Properties['keyName']) { [string]$metaObj.keyName } else { '' }
+                        $kProv = if ($null -ne $metaObj -and $metaObj.PSObject.Properties['provider']) { [string]$metaObj.provider } else { '' }
+                        $null = & $CngKeyCleaner @{
+                            KeyName      = $kName
+                            Provider     = $kProv
+                            MetadataPath = $cm
+                            SecretsRoot  = $SecretsRoot
+                        }
+                    }
+                } else {
+                    $null = & $CngKeyCleaner @{
+                        KeyName      = ''
+                        Provider     = 'Microsoft Software Key Storage Provider'
+                        MetadataPath = ''
+                        SecretsRoot  = $SecretsRoot
+                    }
+                }
+            } else {
+                foreach ($cm in $cngMetaFiles) {
+                    $rawMeta = [System.IO.File]::ReadAllText($cm, [System.Text.Encoding]::UTF8)
+                    $metaObj = $rawMeta | ConvertFrom-Json
+                    if ($null -eq $metaObj -or -not $metaObj.PSObject.Properties['keyName'] -or -not $metaObj.PSObject.Properties['provider']) {
+                        throw "Invalid CNG metadata file '$cm'."
+                    }
+                    $kName = [string]$metaObj.keyName
+                    $kProv = [string]$metaObj.provider
+                    if ($kName -notmatch '^avdbm-[a-z0-9-]+$') {
+                        throw "Invalid CNG keyName '$kName' in '$cm'."
+                    }
+                    if ($kProv -cne 'Microsoft Software Key Storage Provider') {
+                        throw "Unexpected CNG provider '$kProv' in '$cm'."
+                    }
+                    $cngProv = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
+                    $cngOpt = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
+                    if ([System.Security.Cryptography.CngKey]::Exists($kName, $cngProv, $cngOpt)) {
+                        $cngKey = [System.Security.Cryptography.CngKey]::Open($kName, $cngProv, $cngOpt)
+                        try {
+                            $cngKey.Delete()
+                        } finally {
+                            $cngKey.Dispose()
+                        }
+                        if ([System.Security.Cryptography.CngKey]::Exists($kName, $cngProv, $cngOpt)) {
+                            throw "Failed to delete CNG machine key '$kName'."
+                        }
+                    }
+                }
+            }
+
+            foreach ($bk in $beaconKeyFiles) {
+                $safeBk = Assert-DriverSafePathNoReparse -Path $bk -Purpose 'CleanupBeaconKey'
+                $info = Get-Item -LiteralPath $safeBk -Force
+                if ($info.Length -gt 0 -and $info.Length -le 1048576) {
+                    $zeros = New-Object byte[] ([int]$info.Length)
+                    [System.IO.File]::WriteAllBytes($safeBk, $zeros)
+                }
+                Remove-Item -LiteralPath $safeBk -Force
+            }
+        } catch {
+            $cleanupErrors.Add("cng-secrets-purge: $($_.Exception.Message)")
+        }
+
+        # 7. Safe-purge ScratchRoot and SecretsRoot
+        try {
+            foreach ($purgeTarget in @($ScratchRoot, $SecretsRoot)) {
+                if ([string]::IsNullOrWhiteSpace($purgeTarget)) { continue }
+                $targetItem = Get-Item -LiteralPath $purgeTarget -Force -ErrorAction SilentlyContinue
+                if ($null -ne $targetItem) {
+                    $safePurge = Assert-DriverSafePathNoReparse -Path $purgeTarget -Purpose 'CleanupPurgeTarget'
+                    $null = Get-DriverSafeFilesMatching -RootPath $safePurge -Pattern '*'
+                    Remove-Item -LiteralPath $safePurge -Recurse -Force
+                }
+            }
+            $scratchPurged = $true
+        } catch {
+            $cleanupErrors.Add("scratch-secrets-purge: $($_.Exception.Message)")
+        }
+
+        $cleanupResult = [pscustomobject]@{
             Action           = 'Cleanup'
             LocalUsername    = $LocalUsername
-            LsaSecretCleared = $true
-            AutoLogonReset   = $true
-            ScratchPurged    = $true
+            LsaSecretCleared = $lsaCleared
+            AutoLogonReset   = $autoLogonReset
+            ScratchPurged    = $scratchPurged
+            Success          = ($cleanupErrors.Count -eq 0)
+            CleanupErrors    = @($cleanupErrors)
         }
+
+        if ($cleanupErrors.Count -gt 0) {
+            throw ("Driver cleanup failed with $($cleanupErrors.Count) error(s): " + ($cleanupErrors -join '; '))
+        }
+
+        return $cleanupResult
     }
 }
