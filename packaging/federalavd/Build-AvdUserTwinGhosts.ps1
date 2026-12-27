@@ -138,8 +138,8 @@ try {
         throw "Upstream LICENSE.md missing at $licensePath"
     }
     $licenseText = Get-Content -LiteralPath $licensePath -Raw
-    if ($licenseText -notmatch '(?i)\bMIT License\b') {
-        throw 'Upstream LICENSE.md verification failed: MIT License text not found.'
+    if ($licenseText -notmatch '(?is)Permission is hereby granted,\s+free of charge,\s+to any person obtaining a copy of this software') {
+        throw 'Upstream LICENSE.md verification failed: MIT permission grant text not found.'
     }
 
     $clientRel = Join-Path 'src' 'Ghosts.Client.Universal'

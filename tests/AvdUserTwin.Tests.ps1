@@ -260,7 +260,7 @@ Describe 'Build-AvdUserTwinGhosts.ps1' {
 </Project>
 '@
         function New-FakeGhostsSource {
-            param([string]$Root, [string]$LicenseBody = "MIT License`nCopyright Example")
+            param([string]$Root, [string]$LicenseBody = "MIT License`nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the ""Software""), to deal in the Software without restriction.")
             $clientDir = Join-Path $Root 'src\Ghosts.Client.Universal'
             $libDir = Join-Path $clientDir 'lib'
             $emailDir = Join-Path $clientDir 'Infrastructure\Email'
@@ -334,7 +334,7 @@ public class EmailReplyManager
     It 'fails closed when non-OSS DLL leaks into publish output or LICENSE.md is not MIT' {
         $badSrc = Join-Path $TestDrive 'ghosts-bad-license'
         New-FakeGhostsSource -Root $badSrc -LicenseBody 'Proprietary License'
-        { & $script:BuildScript -SourceDirectory $badSrc -OutputPath (Join-Path $TestDrive 'bad-lic-out') -DryRunTrimOnly } | Should -Throw '*MIT License*'
+        { & $script:BuildScript -SourceDirectory $badSrc -OutputPath (Join-Path $TestDrive 'bad-lic-out') -DryRunTrimOnly } | Should -Throw '*MIT permission grant*'
 
         $leakSrc = Join-Path $TestDrive 'ghosts-leak-src'
         $leakOut = Join-Path $TestDrive 'ghosts-leak-out'
