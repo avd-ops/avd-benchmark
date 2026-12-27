@@ -3121,7 +3121,7 @@ Optional repository root directory containing contracts/runner-assignable-roles.
         [void]$deniedIds.Add([string]$dr)
     }
 
-    $rbacAdminId = 'f58310d9-a781-492e-8548-55c8020b4f6e'
+    $rbacAdminId = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
     $isChainedRbacAdmin = ($roleGuid -ieq $rbacAdminId -and $RoleAssignmentSpec.Contains('allowChainedRbacAdmin') -and [bool]$RoleAssignmentSpec['allowChainedRbacAdmin'])
 
     if ([string]::IsNullOrWhiteSpace($roleGuid)) {

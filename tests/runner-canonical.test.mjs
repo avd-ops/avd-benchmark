@@ -328,7 +328,7 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
     'f1a07417-d97a-45cb-824c-7a7467783830',
     '8e3af657-a8ff-443c-a75c-2fe8c4bcb635',
     '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9',
-    'f58310d9-a781-492e-8548-55c8020b4f6e',
+    'f58310d9-a9f6-439a-9e8d-f62e7b41a168',
   ]);
 
   for (const rel of contractFiles) {
@@ -419,4 +419,31 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
   assert.ok(!runDriverEnum.includes('Standard_D2as_v6'));
   assert.ok(runSidecarEnum.includes('Standard_D2as_v6') && batchSidecarEnum.includes('Standard_D2as_v6'));
   assert.ok(!runSidecarEnum.includes('Standard_D4as_v6') && !batchSidecarEnum.includes('Standard_D4as_v6'));
+
+  // Regression guard: built-in RBAC Administrator role GUID and unquoted ABAC GuidNotEquals syntax
+  const validRbacAdminGuid = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168';
+  const invalidRbacAdminGuid = 'f58310d9-a781-492e-8548-55c8020b4f6e';
+  const rolesRaw = readFileSync(join(root, 'contracts/runner-assignable-roles.json'), 'utf8');
+  const targetBicepRaw = readFileSync(join(root, 'infra/guard/runner-target.bicep'), 'utf8');
+  const runnerPsm1Raw = readFileSync(join(root, 'scripts/runner/AvdBenchmarkRunner.psm1'), 'utf8');
+  for (const [label, content] of [
+    ['contracts/runner-assignable-roles.json', rolesRaw],
+    ['infra/guard/runner-target.bicep', targetBicepRaw],
+    ['scripts/runner/AvdBenchmarkRunner.psm1', runnerPsm1Raw],
+  ]) {
+    assert.ok(content.includes(validRbacAdminGuid), `${label} must reference built-in RBAC Admin GUID ${validRbacAdminGuid}`);
+    assert.ok(!content.includes(invalidRbacAdminGuid), `${label} must not reference invalid RBAC Admin GUID ${invalidRbacAdminGuid}`);
+  }
+  assert.ok(
+    targetBicepRaw.includes('@Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {${runnerPrincipalId}}'),
+    'runner-target.bicep must use ForAnyOfAllValues:GuidNotEquals for @Request self-assignment guard'
+  );
+  assert.ok(
+    targetBicepRaw.includes('@Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {${runnerPrincipalId}}'),
+    'runner-target.bicep must use ForAnyOfAllValues:GuidNotEquals for @Resource self-assignment guard'
+  );
+  assert.ok(
+    !targetBicepRaw.includes("GuidEquals \\'${runnerPrincipalId}\\'"),
+    'runner-target.bicep must not single-quote GUID literals in ABAC condition'
+  );
 });

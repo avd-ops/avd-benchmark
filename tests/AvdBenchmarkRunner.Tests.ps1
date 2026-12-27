@@ -686,6 +686,20 @@ Describe '6. Retail Prices, Cloud Profiles, ABAC Roles & New-AvdBenchmarkBatch' 
         $selfAssignSpec = $goodRole.Clone()
         $selfAssignSpec['principalId'] = $selfAssignSpec['runnerPrincipalId']
         (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $selfAssignSpec).Allowed | Should -BeFalse
+
+        $chainedNoOptIn = $goodRole.Clone()
+        $chainedNoOptIn['roleDefinitionId'] = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $chainedNoOptIn).Allowed | Should -BeFalse
+
+        $chainedValid = $goodRole.Clone()
+        $chainedValid['roleDefinitionId'] = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
+        $chainedValid['allowChainedRbacAdmin'] = $true
+        $chainedValid['condition'] = "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {55555555-5555-5555-5555-555555555555})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b24988ac-6180-42a0-ab88-20f7382dd24c} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal' AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {44444444-4444-4444-4444-444444444444} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {55555555-5555-5555-5555-555555555555}))"
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $chainedValid).Allowed | Should -BeTrue
+
+        $chainedInvalidGuid = $chainedValid.Clone()
+        $chainedInvalidGuid['roleDefinitionId'] = 'f58310d9-a781-492e-8548-55c8020b4f6e'
+        (Test-RunnerAssignableRolePolicy -RoleAssignmentSpec $chainedInvalidGuid).Allowed | Should -BeFalse
     }
 
     It 'New-AvdBenchmarkBatch.ps1 builds schema-valid benchmark-batch/v1 with runnerMaxUsd and separate sutEstimateDigest' {
