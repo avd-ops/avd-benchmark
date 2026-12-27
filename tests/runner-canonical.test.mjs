@@ -403,6 +403,9 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
     assert.ok(prices.items.some((i) => i.cloud === 'commercial' && i.meterKey === mk && i.retailPrice > 0), `commercial missing ${mk}`);
     assert.ok(prices.items.some((i) => i.cloud === 'usgov' && i.region === 'usgovvirginia' && i.meterKey === mk && i.retailPrice > 0), `usgov missing ${mk}`);
   }
+  const centralUsB2s = prices.items.find((i) => i.cloud === 'commercial' && i.region === 'centralus' && i.meterKey === 'vm:Standard_B2s');
+  assert.ok(centralUsB2s, 'commercial centralus vm:Standard_B2s entry must exist');
+  assert.equal(centralUsB2s.retailPrice, 0.0499);
 
   // Schema enum accept/reject + cross-role isolation checks for Dasv6 driver and sidecar SKUs
   const runSchemaObj = JSON.parse(readFileSync(join(root, 'contracts/benchmark-run-v2.schema.json'), 'utf8'));

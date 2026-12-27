@@ -39,6 +39,12 @@ Optional path to a PKCS#10 CSR PEM file when CsrPem is not passed inline.
 .PARAMETER CaCertificateName
 Key Vault certificate name for the batch root CA. Defaults to avdbm-batch-root-ca.
 
+.PARAMETER CaKeyId
+Optional Key Vault key identifier URI (kid) for signing CSRs when known.
+
+.PARAMETER CaCertificatePem
+Optional PEM-encoded CA certificate when signing CSRs against an existing Key Vault key.
+
 .PARAMETER AirGapKeyVaultSuffix
 Optional Key Vault DNS suffix override for air-gapped ussec/usnat clouds.
 
@@ -47,6 +53,9 @@ Optional dependency-injected scriptblock returning an Azure IMDS access token st
 
 .PARAMETER KeyVaultSigner
 Optional dependency-injected scriptblock implementing CreateCA and SignCsr over Key Vault.
+
+.PARAMETER HttpRequester
+Optional dependency-injected scriptblock executing Key Vault HTTP requests ($Method, $Uri, $Headers, $Body).
 
 .PARAMETER OfflineMock
 Uses an in-process ephemeral mock Key Vault CA for $0 offline verification without exporting the CA key.
@@ -89,6 +98,12 @@ param(
     [string]$CaCertificateName = 'avdbm-batch-root-ca',
 
     [Parameter()]
+    [string]$CaKeyId = '',
+
+    [Parameter()]
+    [string]$CaCertificatePem = '',
+
+    [Parameter()]
     [string]$AirGapKeyVaultSuffix = '',
 
     [Parameter()]
@@ -96,6 +111,9 @@ param(
 
     [Parameter()]
     [scriptblock]$KeyVaultSigner,
+
+    [Parameter()]
+    [scriptblock]$HttpRequester,
 
     [Parameter()]
     [switch]$OfflineMock
@@ -244,10 +262,373 @@ function Get-CsrExtensionsSummary {
     }
 
     return [pscustomobject]@{
-        Request = $csrReq
-        EkuOids = @($ekuOids.ToArray())
-        DnsSans = @($dnsSans.ToArray())
-        UriSans = @($uriSans.ToArray())
+        Request            = $csrReq
+        EkuOids            = @($ekuOids.ToArray())
+        DnsSans            = @($dnsSans.ToArray())
+        UriSans            = @($uriSans.ToArray())
+        HasBasicConstraint = (@($csrReq.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }).Count -gt 0)
+        RequestsCa         = (@($csrReq.CertificateExtensions | Where-Object {
+            $_.Oid.Value -eq '2.5.29.19' -and ([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]$_).CertificateAuthority
+        }).Count -gt 0)
+    }
+}
+
+function Get-BatchOptionalProp {
+    param(
+        [AllowNull()]$InputObject,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) { return $InputObject[$Name] }
+        return $null
+    }
+    $prop = $InputObject.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return $prop.Value }
+    return $null
+}
+
+function Test-BatchKeyVaultKeyUri {
+    param(
+        [Parameter(Mandatory)][string]$KeyUri,
+        [Parameter(Mandatory)][string]$ExpectedVaultUri
+    )
+    if ([string]::IsNullOrWhiteSpace($KeyUri)) {
+        throw 'Key Vault key identifier (kid) cannot be empty.'
+    }
+    $parsedKey = $null
+    if (-not [Uri]::TryCreate($KeyUri, [System.UriKind]::Absolute, [ref]$parsedKey)) {
+        throw "Invalid Key Vault kid URI: $KeyUri"
+    }
+    if ($parsedKey.Scheme -ine 'https') {
+        throw "Refusing non-HTTPS Key Vault kid URI: $KeyUri"
+    }
+    if (-not [string]::IsNullOrEmpty($parsedKey.UserInfo)) {
+        throw "Refusing Key Vault kid URI containing userinfo: $KeyUri"
+    }
+    $expected = [Uri]$ExpectedVaultUri
+    if ($parsedKey.Host -ine $expected.Host) {
+        throw "Refusing Key Vault kid URI with mismatched host '$($parsedKey.Host)' (expected '$($expected.Host)')."
+    }
+    if (-not $parsedKey.IsDefaultPort -and $parsedKey.Port -ne $expected.Port) {
+        throw "Refusing Key Vault kid URI with unexpected port '$($parsedKey.Port)'."
+    }
+    return $parsedKey
+}
+
+function Invoke-BatchKeyVaultHttp {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Get', 'Post')][string]$Method,
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][hashtable]$Headers,
+        [AllowNull()][string]$Body = $null,
+        [scriptblock]$Requester = $null,
+        [int]$TimeoutSec = 15
+    )
+    if ($null -ne $Requester) {
+        return (& $Requester $Method $Uri $Headers $Body)
+    }
+    if ($Method -eq 'Get') {
+        return Invoke-RestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec
+    }
+    return Invoke-RestMethod -Method Post -Uri $Uri -Headers $Headers -Body $Body -TimeoutSec $TimeoutSec
+}
+
+function ConvertTo-BatchBase64Url {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    return ([System.Convert]::ToBase64String($Bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-BatchBase64Url {
+    param([Parameter(Mandatory)][string]$Text)
+    $padded = $Text.Replace('-', '+').Replace('_', '/')
+    $mod = $padded.Length % 4
+    if ($mod -eq 2) { $padded += '==' }
+    elseif ($mod -eq 3) { $padded += '=' }
+    elseif ($mod -eq 1) { throw 'Invalid base64url length.' }
+    return ,([byte[]][System.Convert]::FromBase64String($padded))
+}
+
+function Convert-BatchIeeeP1363ToDerEcdsaSignature {
+    param([Parameter(Mandatory)][byte[]]$RawSignature)
+    if ($RawSignature.Length -ne 64) {
+        throw "Expected 64-byte ES256 P1363 signature from Key Vault, got $($RawSignature.Length) bytes."
+    }
+    $encodeDerInt = {
+        param([byte[]]$Slice)
+        $idx = 0
+        while ($idx -lt ($Slice.Length - 1) -and $Slice[$idx] -eq 0) {
+            $idx++
+        }
+        $trimmedLen = $Slice.Length - $idx
+        $needPad = (($Slice[$idx] -band 0x80) -ne 0)
+        $intLen = $trimmedLen + $(if ($needPad) { 1 } else { 0 })
+        $out = [byte[]]::new(2 + $intLen)
+        $out[0] = 0x02
+        $out[1] = [byte]$intLen
+        $destOffset = 2
+        if ($needPad) {
+            $out[2] = 0x00
+            $destOffset = 3
+        }
+        [System.Buffer]::BlockCopy($Slice, $idx, $out, $destOffset, $trimmedLen)
+        return ,([byte[]]$out)
+    }
+
+    $rSlice = [byte[]]::new(32)
+    $sSlice = [byte[]]::new(32)
+    [System.Buffer]::BlockCopy($RawSignature, 0, $rSlice, 0, 32)
+    [System.Buffer]::BlockCopy($RawSignature, 32, $sSlice, 0, 32)
+    [byte[]]$rDer = & $encodeDerInt $rSlice
+    [byte[]]$sDer = & $encodeDerInt $sSlice
+    $seqLen = $rDer.Length + $sDer.Length
+    $seq = [byte[]]::new(2 + $seqLen)
+    $seq[0] = 0x30
+    $seq[1] = [byte]$seqLen
+    [System.Buffer]::BlockCopy($rDer, 0, $seq, 2, $rDer.Length)
+    [System.Buffer]::BlockCopy($sDer, 0, $seq, 2 + $rDer.Length, $sDer.Length)
+    return ,([byte[]]$seq)
+}
+
+function Read-BatchDerTlv {
+    param(
+        [Parameter(Mandatory)][byte[]]$Buffer,
+        [Parameter(Mandatory)][int]$Offset
+    )
+    if ($Offset -ge $Buffer.Length) { throw 'Unexpected end of DER buffer.' }
+    $tag = $Buffer[$Offset]
+    $pos = $Offset + 1
+    if ($pos -ge $Buffer.Length) { throw 'Truncated DER length.' }
+    $lenByte = $Buffer[$pos]
+    $pos++
+    $len = 0
+    if (($lenByte -band 0x80) -eq 0) {
+        $len = [int]$lenByte
+    }
+    else {
+        $numOctets = $lenByte -band 0x7F
+        if ($numOctets -eq 0 -or $numOctets -gt 4 -or ($pos + $numOctets) -gt $Buffer.Length) {
+            throw 'Invalid DER length encoding.'
+        }
+        for ($i = 0; $i -lt $numOctets; $i++) {
+            $len = ($len -shl 8) -bor [int]$Buffer[$pos + $i]
+        }
+        $pos += $numOctets
+    }
+    if ($len -lt 0 -or ($pos + $len) -gt $Buffer.Length) {
+        throw 'DER TLV extends beyond buffer.'
+    }
+    return [pscustomobject]@{
+        Tag          = $tag
+        HeaderLength = ($pos - $Offset)
+        ValueOffset  = $pos
+        ValueLength  = $len
+        TotalLength  = ($pos - $Offset) + $len
+    }
+}
+
+function Test-BatchLeafSignedByCa {
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$LeafCert,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCert
+    )
+    $raw = $LeafCert.RawData
+    $outer = Read-BatchDerTlv -Buffer $raw -Offset 0
+    if ($outer.Tag -ne 0x30) { throw 'Leaf certificate is not a DER SEQUENCE.' }
+
+    $tbsOffset = $outer.ValueOffset
+    $tbsTlv = Read-BatchDerTlv -Buffer $raw -Offset $tbsOffset
+    $tbsBytes = [byte[]]::new($tbsTlv.TotalLength)
+    [System.Buffer]::BlockCopy($raw, $tbsOffset, $tbsBytes, 0, $tbsTlv.TotalLength)
+
+    $algOffset = $tbsOffset + $tbsTlv.TotalLength
+    $algTlv = Read-BatchDerTlv -Buffer $raw -Offset $algOffset
+    $sigOffset = $algOffset + $algTlv.TotalLength
+    $sigTlv = Read-BatchDerTlv -Buffer $raw -Offset $sigOffset
+    if ($sigTlv.Tag -ne 0x03 -or $sigTlv.ValueLength -lt 2) {
+        throw 'Leaf certificate signatureValue is not a valid BIT STRING.'
+    }
+    if ($raw[$sigTlv.ValueOffset] -ne 0x00) {
+        throw 'Leaf certificate signatureValue has non-zero unused bits.'
+    }
+    $sigDerSeq = Read-BatchDerTlv -Buffer $raw -Offset ($sigTlv.ValueOffset + 1)
+    if ($sigDerSeq.Tag -ne 0x30) {
+        throw 'ECDSA signatureValue is not a DER SEQUENCE.'
+    }
+    $rTlv = Read-BatchDerTlv -Buffer $raw -Offset $sigDerSeq.ValueOffset
+    $sTlv = Read-BatchDerTlv -Buffer $raw -Offset ($sigDerSeq.ValueOffset + $rTlv.TotalLength)
+    if ($rTlv.Tag -ne 0x02 -or $sTlv.Tag -ne 0x02) {
+        throw 'ECDSA signature SEQUENCE must contain two INTEGERs.'
+    }
+    $p1363 = [byte[]]::new(64)
+    $copyCoord = {
+        param([int]$ValOff, [int]$ValLen, [int]$DestOff)
+        $off = $ValOff
+        $len = $ValLen
+        while ($len -gt 0 -and $raw[$off] -eq 0x00) {
+            $off++
+            $len--
+        }
+        if ($len -gt 32) {
+            throw 'ECDSA signature coordinate exceeds 32 bytes.'
+        }
+        if ($len -gt 0) {
+            [System.Buffer]::BlockCopy($raw, $off, $p1363, $DestOff + (32 - $len), $len)
+        }
+    }
+    & $copyCoord $rTlv.ValueOffset $rTlv.ValueLength 0
+    & $copyCoord $sTlv.ValueOffset $sTlv.ValueLength 32
+
+    $caPub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($CaCert)
+    if ($null -eq $caPub) {
+        throw 'CA certificate does not contain an ECDSA public key.'
+    }
+    try {
+        if (-not $caPub.VerifyData($tbsBytes, $p1363, [System.Security.Cryptography.HashAlgorithmName]::SHA256)) {
+            throw 'Issued leaf certificate signature failed cryptographic verification against CA public key.'
+        }
+    }
+    finally {
+        $caPub.Dispose()
+    }
+}
+
+function Initialize-BatchKeyVaultSignerType {
+    if (-not ('AvdBm.KeyVaultEcdsaSignatureGenerator' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace AvdBm {
+    public delegate byte[] SignTbsHandler(byte[] tbsCertificate);
+
+    public sealed class KeyVaultEcdsaSignatureGenerator : X509SignatureGenerator {
+        private readonly X509SignatureGenerator _inner;
+        private readonly SignTbsHandler _signer;
+
+        public KeyVaultEcdsaSignatureGenerator(ECDsa caPublicKey, SignTbsHandler signer) {
+            _inner = X509SignatureGenerator.CreateForECDsa(caPublicKey);
+            _signer = signer;
+        }
+
+        protected override PublicKey BuildPublicKey() {
+            return _inner.PublicKey;
+        }
+
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm) {
+            return _inner.GetSignatureAlgorithmIdentifier(hashAlgorithm);
+        }
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm) {
+            return _signer(data);
+        }
+    }
+}
+'@
+    }
+}
+
+function New-BatchLeafFromKeyVaultKey {
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.CertificateRequest]$Request,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCert,
+        [Parameter(Mandatory)][string]$KeyId,
+        [Parameter(Mandatory)][string]$ExpectedVaultUri,
+        [Parameter(Mandatory)][string]$AccessToken,
+        [Parameter(Mandatory)][datetimeoffset]$NotBefore,
+        [Parameter(Mandatory)][datetimeoffset]$NotAfter,
+        [scriptblock]$Requester = $null
+    )
+    $null = Test-BatchKeyVaultKeyUri -KeyUri $KeyId -ExpectedVaultUri $ExpectedVaultUri
+    Initialize-BatchKeyVaultSignerType
+
+    $hasBc = @($Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }).Count -gt 0
+    if (-not $hasBc) {
+        $Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+        )
+    }
+    $hasKu = @($Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.15' }).Count -gt 0
+    if (-not $hasKu) {
+        $Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+                $true
+            )
+        )
+    }
+    $hasSki = @($Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.14' }).Count -gt 0
+    if (-not $hasSki) {
+        $Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($Request.PublicKey, $false)
+        )
+    }
+    $hasAki = @($Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.35' }).Count -gt 0
+    if (-not $hasAki) {
+        $caHasSki = @($CaCert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.14' }).Count -gt 0
+        $Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($CaCert, $caHasSki, -not $caHasSki)
+        )
+    }
+
+    $nb = $NotBefore
+    $na = $NotAfter
+    $caNotBefore = [datetimeoffset]$CaCert.NotBefore
+    $caNotAfter = [datetimeoffset]$CaCert.NotAfter
+    if ($caNotBefore -gt $nb -and $caNotBefore -lt $na) {
+        $nb = $caNotBefore
+    }
+    if ($caNotAfter -lt $na -and $caNotAfter -gt $nb) {
+        $na = $caNotAfter
+    }
+
+    $serial = [byte[]]::new(16)
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+    $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
+
+    $signUri = ($KeyId.TrimEnd('/')) + '/sign?api-version=7.4'
+    $caPub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($CaCert)
+    if ($null -eq $caPub) {
+        throw 'CA certificate does not expose an ECDSA public key.'
+    }
+    try {
+        $signCallback = [AvdBm.SignTbsHandler]{
+            param([byte[]]$tbsBytes)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $digest = $sha.ComputeHash($tbsBytes)
+            }
+            finally {
+                $sha.Dispose()
+            }
+            $signBody = ([ordered]@{
+                alg   = 'ES256'
+                value = (ConvertTo-BatchBase64Url -Bytes $digest)
+            }) | ConvertTo-Json -Depth 3
+            $signResp = Invoke-BatchKeyVaultHttp -Method 'Post' -Uri $signUri -Headers @{
+                Authorization  = "Bearer $AccessToken"
+                'Content-Type' = 'application/json'
+            } -Body $signBody -Requester $Requester
+            $sigB64Url = [string](Get-BatchOptionalProp -InputObject $signResp -Name 'value')
+            if ([string]::IsNullOrWhiteSpace($sigB64Url)) {
+                throw 'Key Vault sign response missing signature value.'
+            }
+            $rawSig = ConvertFrom-BatchBase64Url -Text $sigB64Url
+            return (Convert-BatchIeeeP1363ToDerEcdsaSignature -RawSignature $rawSig)
+        }
+        $sigGen = New-Object AvdBm.KeyVaultEcdsaSignatureGenerator($caPub, $signCallback)
+        $leafCert = $Request.Create($CaCert.SubjectName, $sigGen, $nb, $na, $serial)
+        try {
+            Test-BatchLeafSignedByCa -LeafCert $leafCert -CaCert $CaCert
+            return [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $leafCert.RawData))
+        }
+        finally {
+            $leafCert.Dispose()
+        }
+    }
+    finally {
+        $caPub.Dispose()
     }
 }
 
@@ -312,9 +693,11 @@ if ($Action -eq 'CreateCA') {
         policy            = $caPolicy
     }
 
+    $caKeyIdOut = $null
     if ($null -ne $KeyVaultSigner) {
         $resp = & $KeyVaultSigner 'CreateCA' $createRequest
         $caCertPem = if ($resp -is [System.Collections.IDictionary]) { [string]$resp['CaCertificatePem'] } else { [string]$resp.CaCertificatePem }
+        $caKeyIdOut = [string](Get-BatchOptionalProp -InputObject $resp -Name 'CaKeyId')
     }
     elseif ($OfflineMock) {
         $vaultEntry = Get-OrCreateOfflineMockCa -VaultKey $BatchId
@@ -322,10 +705,57 @@ if ($Action -eq 'CreateCA') {
     }
     else {
         $token = Get-BatchImdsToken -VaultSuffix $kvInfo.KeyVaultSuffix -Fetcher $ImdsTokenFetcher
+        $authHeaders = @{ Authorization = "Bearer $token"; 'Content-Type' = 'application/json' }
         $kvUri = "$($kvInfo.KeyVaultUri)/certificates/$CaCertificateName/create?api-version=7.4"
         $kvBody = @{ policy = $caPolicy } | ConvertTo-Json -Depth 10
-        $kvResp = Invoke-RestMethod -Method Post -Uri $kvUri -Headers @{ Authorization = "Bearer $token"; 'Content-Type' = 'application/json' } -Body $kvBody -TimeoutSec 15
-        $cerBytes = [System.Convert]::FromBase64String([string]$kvResp.cer)
+        $kvResp = Invoke-BatchKeyVaultHttp -Method 'Post' -Uri $kvUri -Headers $authHeaders -Body $kvBody -Requester $HttpRequester
+
+        $opStatus = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'status')
+        $cerVal = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'cer')
+        $kidVal = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'kid')
+
+        if ($opStatus -ieq 'inProgress' -or ([string]::IsNullOrWhiteSpace($cerVal) -and $opStatus -ine 'completed')) {
+            $pendingUri = "$($kvInfo.KeyVaultUri)/certificates/$CaCertificateName/pending?api-version=7.4"
+            $pollSleepMs = if ($null -ne $HttpRequester) { 10 } else { 2000 }
+            $completed = $false
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+                if ($attempt -gt 0) {
+                    Start-Sleep -Milliseconds $pollSleepMs
+                }
+                $pendingResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $pendingUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
+                $pStatus = [string](Get-BatchOptionalProp -InputObject $pendingResp -Name 'status')
+                if ($pStatus -ieq 'completed') {
+                    $completed = $true
+                    break
+                }
+                if ($pStatus -in @('failed', 'cancelled')) {
+                    $errObj = Get-BatchOptionalProp -InputObject $pendingResp -Name 'error'
+                    $errMsg = [string](Get-BatchOptionalProp -InputObject $errObj -Name 'message')
+                    throw "Key Vault CA creation failed ($pStatus): $errMsg"
+                }
+            }
+            if (-not $completed) {
+                throw "Timed out waiting for Key Vault CA certificate '$CaCertificateName' creation."
+            }
+        }
+        elseif ($opStatus -in @('failed', 'cancelled')) {
+            $errObj = Get-BatchOptionalProp -InputObject $kvResp -Name 'error'
+            $errMsg = [string](Get-BatchOptionalProp -InputObject $errObj -Name 'message')
+            throw "Key Vault CA creation failed ($opStatus): $errMsg"
+        }
+
+        if ([string]::IsNullOrWhiteSpace($cerVal) -or [string]::IsNullOrWhiteSpace($kidVal)) {
+            $certGetUri = "$($kvInfo.KeyVaultUri)/certificates/${CaCertificateName}?api-version=7.4"
+            $certResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $certGetUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
+            $cerVal = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'cer')
+            $kidVal = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'kid')
+        }
+        if ([string]::IsNullOrWhiteSpace($cerVal) -or [string]::IsNullOrWhiteSpace($kidVal)) {
+            throw "Key Vault certificate '$CaCertificateName' response missing cer or kid."
+        }
+        $null = Test-BatchKeyVaultKeyUri -KeyUri $kidVal -ExpectedVaultUri $kvInfo.KeyVaultUri
+        $caKeyIdOut = $kidVal
+        $cerBytes = [System.Convert]::FromBase64String($cerVal)
         $caCertPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $cerBytes))
     }
 
@@ -339,6 +769,7 @@ if ($Action -eq 'CreateCA') {
         KeyVaultName      = $KeyVaultName
         KeyVaultUri       = $kvInfo.KeyVaultUri
         CaCertificateName = $CaCertificateName
+        CaKeyId           = $caKeyIdOut
         Exportable        = $false
         LeafTtlHours      = $leafTtlHours
         CaCertificatePem  = $caCertPem
@@ -360,6 +791,9 @@ if ([string]::IsNullOrWhiteSpace($resolvedCsrPem)) {
 
 $roleContract = Get-RoleCertificateContract -Role $TargetRole -Batch $BatchId
 $csrInfo = Get-CsrExtensionsSummary -PemText $resolvedCsrPem
+if ($csrInfo.RequestsCa) {
+    throw 'CSR must not request BasicConstraints CA=true for a leaf certificate.'
+}
 
 if ($csrInfo.EkuOids -notcontains $roleContract.RoleEkuOid) {
     throw "CSR missing required role EKU OID '$($roleContract.RoleEkuOid)' for role '$TargetRole'."
@@ -419,10 +853,26 @@ elseif ($OfflineMock) {
     $vaultEntry = Get-OrCreateOfflineMockCa -VaultKey $BatchId
     $serial = [byte[]]::new(16)
     [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+    $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
+    if (-not $csrInfo.HasBasicConstraint) {
+        $csrInfo.Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+        )
+    }
+    $hasKu = @($csrInfo.Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.15' }).Count -gt 0
+    if (-not $hasKu) {
+        $csrInfo.Request.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+                $true
+            )
+        )
+    }
     $hasAki = @($csrInfo.Request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.35' }).Count -gt 0
     if (-not $hasAki) {
+        $caHasSki = @($vaultEntry.CaCert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.14' }).Count -gt 0
         $csrInfo.Request.CertificateExtensions.Add(
-            [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($vaultEntry.CaCert, $true, $false)
+            [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($vaultEntry.CaCert, $caHasSki, -not $caHasSki)
         )
     }
     $leafCert = $csrInfo.Request.Create($vaultEntry.CaCert, $notBeforeUtc, $notAfterUtc, $serial)
@@ -436,11 +886,41 @@ elseif ($OfflineMock) {
 }
 else {
     $token = Get-BatchImdsToken -VaultSuffix $kvInfo.KeyVaultSuffix -Fetcher $ImdsTokenFetcher
-    $signUri = "$($kvInfo.KeyVaultUri)/certificates/$CaCertificateName/sign?api-version=7.4"
-    $signBody = $signRequest | ConvertTo-Json -Depth 8
-    $kvSignResp = Invoke-RestMethod -Method Post -Uri $signUri -Headers @{ Authorization = "Bearer $token"; 'Content-Type' = 'application/json' } -Body $signBody -TimeoutSec 15
-    $leafPem = [string]$kvSignResp.leafCertificatePem
-    $caPemOut = [string]$kvSignResp.caCertificatePem
+    $resolvedKeyId = $CaKeyId
+    $resolvedCaPem = $CaCertificatePem
+    if ([string]::IsNullOrWhiteSpace($resolvedKeyId) -or [string]::IsNullOrWhiteSpace($resolvedCaPem)) {
+        $certGetUri = "$($kvInfo.KeyVaultUri)/certificates/${CaCertificateName}?api-version=7.4"
+        $certResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $certGetUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
+        if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
+            $resolvedKeyId = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'kid')
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedCaPem)) {
+            $cerB64 = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'cer')
+            if ([string]::IsNullOrWhiteSpace($cerB64)) {
+                throw "Key Vault certificate '$CaCertificateName' response missing cer."
+            }
+            $resolvedCaPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', [System.Convert]::FromBase64String($cerB64)))
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
+        throw "Key Vault certificate '$CaCertificateName' response missing kid."
+    }
+    $caCertObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($resolvedCaPem)
+    try {
+        $leafPem = New-BatchLeafFromKeyVaultKey `
+            -Request $csrInfo.Request `
+            -CaCert $caCertObj `
+            -KeyId $resolvedKeyId `
+            -ExpectedVaultUri $kvInfo.KeyVaultUri `
+            -AccessToken $token `
+            -NotBefore $notBeforeUtc `
+            -NotAfter $notAfterUtc `
+            -Requester $HttpRequester
+    }
+    finally {
+        $caCertObj.Dispose()
+    }
+    $caPemOut = $resolvedCaPem
 }
 
 if ([string]::IsNullOrWhiteSpace($leafPem) -or $leafPem -match 'PRIVATE KEY' -or $caPemOut -match 'PRIVATE KEY') {

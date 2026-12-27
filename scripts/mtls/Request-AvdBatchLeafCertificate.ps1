@@ -39,13 +39,19 @@ Directory where the local private key and issued certificates are stored. Defaul
 Planned ceiling duration in hours used to request the batch-scoped leaf TTL. Defaults to 2.0.
 
 .PARAMETER EnrollmentEndpoint
-Optional Private Endpoint enrollment URL override (defaults to https://<KeyVaultName>.<kvSuffix>).
+Optional HTTPS controller-CA enrollment endpoint URL override. When omitted, uses Key Vault key-backed signing via GET /certificates/{CaCertificateName} and POST {kid}/sign.
+
+.PARAMETER CaCertificateName
+Key Vault certificate name for the batch root CA. Defaults to avdbm-batch-root-ca.
 
 .PARAMETER ImdsTokenFetcher
 Optional dependency-injected scriptblock returning an Azure IMDS Managed Identity token.
 
 .PARAMETER CaEnrollmentClient
 Optional dependency-injected scriptblock submitting the CSR over PE using the MI bearer token.
+
+.PARAMETER HttpRequester
+Optional dependency-injected scriptblock executing HTTP requests ($Method, $Uri, $Headers, $Body).
 #>
 [CmdletBinding()]
 param(
@@ -83,10 +89,17 @@ param(
     [string]$EnrollmentEndpoint = '',
 
     [Parameter()]
+    [ValidatePattern('\A[a-zA-Z0-9-]{3,64}\z')]
+    [string]$CaCertificateName = 'avdbm-batch-root-ca',
+
+    [Parameter()]
     [scriptblock]$ImdsTokenFetcher,
 
     [Parameter()]
-    [scriptblock]$CaEnrollmentClient
+    [scriptblock]$CaEnrollmentClient,
+
+    [Parameter()]
+    [scriptblock]$HttpRequester
 )
 
 Set-StrictMode -Version Latest
@@ -279,6 +292,268 @@ function Resolve-PrivateKeyVaultEndpoint {
     }
 }
 
+function Get-LeafOptionalProp {
+    param(
+        [AllowNull()]$InputObject,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) { return $InputObject[$Name] }
+        return $null
+    }
+    $prop = $InputObject.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return $prop.Value }
+    return $null
+}
+
+function Test-LeafHttpsEndpointUri {
+    param(
+        [Parameter(Mandatory)][string]$UriString,
+        [string]$Label = 'EnrollmentEndpoint'
+    )
+    $parsed = $null
+    if (-not [Uri]::TryCreate($UriString, [System.UriKind]::Absolute, [ref]$parsed)) {
+        throw "Invalid $Label URI: $UriString"
+    }
+    if ($parsed.Scheme -ine 'https') {
+        throw "Refusing non-HTTPS $Label URI before sending bearer token: $UriString"
+    }
+    if (-not [string]::IsNullOrEmpty($parsed.UserInfo)) {
+        throw "Refusing $Label URI containing userinfo: $UriString"
+    }
+    return $parsed
+}
+
+function Test-LeafKeyVaultKeyUri {
+    param(
+        [Parameter(Mandatory)][string]$KeyUri,
+        [Parameter(Mandatory)][string]$ExpectedVaultUri
+    )
+    $parsedKey = Test-LeafHttpsEndpointUri -UriString $KeyUri -Label 'Key Vault kid'
+    $expected = [Uri]$ExpectedVaultUri
+    if ($parsedKey.Host -ine $expected.Host) {
+        throw "Refusing Key Vault kid URI with mismatched host '$($parsedKey.Host)' (expected '$($expected.Host)')."
+    }
+    if (-not $parsedKey.IsDefaultPort -and $parsedKey.Port -ne $expected.Port) {
+        throw "Refusing Key Vault kid URI with unexpected port '$($parsedKey.Port)'."
+    }
+    return $parsedKey
+}
+
+function Invoke-LeafKeyVaultHttp {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Get', 'Post')][string]$Method,
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][hashtable]$Headers,
+        [AllowNull()][string]$Body = $null,
+        [scriptblock]$Requester = $null,
+        [int]$TimeoutSec = 15
+    )
+    if ($null -ne $Requester) {
+        return (& $Requester $Method $Uri $Headers $Body)
+    }
+    if ($Method -eq 'Get') {
+        return Invoke-RestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec
+    }
+    return Invoke-RestMethod -Method Post -Uri $Uri -Headers $Headers -Body $Body -TimeoutSec $TimeoutSec
+}
+
+function ConvertTo-LeafBase64Url {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    return ([System.Convert]::ToBase64String($Bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-LeafBase64Url {
+    param([Parameter(Mandatory)][string]$Text)
+    $padded = $Text.Replace('-', '+').Replace('_', '/')
+    $mod = $padded.Length % 4
+    if ($mod -eq 2) { $padded += '==' }
+    elseif ($mod -eq 3) { $padded += '=' }
+    elseif ($mod -eq 1) { throw 'Invalid base64url length.' }
+    return ,([byte[]][System.Convert]::FromBase64String($padded))
+}
+
+function Convert-LeafIeeeP1363ToDerEcdsaSignature {
+    param([Parameter(Mandatory)][byte[]]$RawSignature)
+    if ($RawSignature.Length -ne 64) {
+        throw "Expected 64-byte ES256 P1363 signature from Key Vault, got $($RawSignature.Length) bytes."
+    }
+    $encodeDerInt = {
+        param([byte[]]$Slice)
+        $idx = 0
+        while ($idx -lt ($Slice.Length - 1) -and $Slice[$idx] -eq 0) {
+            $idx++
+        }
+        $trimmedLen = $Slice.Length - $idx
+        $needPad = (($Slice[$idx] -band 0x80) -ne 0)
+        $intLen = $trimmedLen + $(if ($needPad) { 1 } else { 0 })
+        $out = [byte[]]::new(2 + $intLen)
+        $out[0] = 0x02
+        $out[1] = [byte]$intLen
+        $destOffset = 2
+        if ($needPad) {
+            $out[2] = 0x00
+            $destOffset = 3
+        }
+        [System.Buffer]::BlockCopy($Slice, $idx, $out, $destOffset, $trimmedLen)
+        return ,([byte[]]$out)
+    }
+
+    $rSlice = [byte[]]::new(32)
+    $sSlice = [byte[]]::new(32)
+    [System.Buffer]::BlockCopy($RawSignature, 0, $rSlice, 0, 32)
+    [System.Buffer]::BlockCopy($RawSignature, 32, $sSlice, 0, 32)
+    [byte[]]$rDer = & $encodeDerInt $rSlice
+    [byte[]]$sDer = & $encodeDerInt $sSlice
+    $seqLen = $rDer.Length + $sDer.Length
+    $seq = [byte[]]::new(2 + $seqLen)
+    $seq[0] = 0x30
+    $seq[1] = [byte]$seqLen
+    [System.Buffer]::BlockCopy($rDer, 0, $seq, 2, $rDer.Length)
+    [System.Buffer]::BlockCopy($sDer, 0, $seq, 2 + $rDer.Length, $sDer.Length)
+    return ,([byte[]]$seq)
+}
+
+function Read-LeafDerTlv {
+    param(
+        [Parameter(Mandatory)][byte[]]$Buffer,
+        [Parameter(Mandatory)][int]$Offset
+    )
+    if ($Offset -ge $Buffer.Length) { throw 'Unexpected end of DER buffer.' }
+    $tag = $Buffer[$Offset]
+    $pos = $Offset + 1
+    if ($pos -ge $Buffer.Length) { throw 'Truncated DER length.' }
+    $lenByte = $Buffer[$pos]
+    $pos++
+    $len = 0
+    if (($lenByte -band 0x80) -eq 0) {
+        $len = [int]$lenByte
+    }
+    else {
+        $numOctets = $lenByte -band 0x7F
+        if ($numOctets -eq 0 -or $numOctets -gt 4 -or ($pos + $numOctets) -gt $Buffer.Length) {
+            throw 'Invalid DER length encoding.'
+        }
+        for ($i = 0; $i -lt $numOctets; $i++) {
+            $len = ($len -shl 8) -bor [int]$Buffer[$pos + $i]
+        }
+        $pos += $numOctets
+    }
+    if ($len -lt 0 -or ($pos + $len) -gt $Buffer.Length) {
+        throw 'DER TLV extends beyond buffer.'
+    }
+    return [pscustomobject]@{
+        Tag          = $tag
+        HeaderLength = ($pos - $Offset)
+        ValueOffset  = $pos
+        ValueLength  = $len
+        TotalLength  = ($pos - $Offset) + $len
+    }
+}
+
+function Test-LeafSignedByCa {
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$LeafCert,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCert
+    )
+    $raw = $LeafCert.RawData
+    $outer = Read-LeafDerTlv -Buffer $raw -Offset 0
+    if ($outer.Tag -ne 0x30) { throw 'Leaf certificate is not a DER SEQUENCE.' }
+
+    $tbsOffset = $outer.ValueOffset
+    $tbsTlv = Read-LeafDerTlv -Buffer $raw -Offset $tbsOffset
+    $tbsBytes = [byte[]]::new($tbsTlv.TotalLength)
+    [System.Buffer]::BlockCopy($raw, $tbsOffset, $tbsBytes, 0, $tbsTlv.TotalLength)
+
+    $algOffset = $tbsOffset + $tbsTlv.TotalLength
+    $algTlv = Read-LeafDerTlv -Buffer $raw -Offset $algOffset
+    $sigOffset = $algOffset + $algTlv.TotalLength
+    $sigTlv = Read-LeafDerTlv -Buffer $raw -Offset $sigOffset
+    if ($sigTlv.Tag -ne 0x03 -or $sigTlv.ValueLength -lt 2) {
+        throw 'Leaf certificate signatureValue is not a valid BIT STRING.'
+    }
+    if ($raw[$sigTlv.ValueOffset] -ne 0x00) {
+        throw 'Leaf certificate signatureValue has non-zero unused bits.'
+    }
+    $sigDerSeq = Read-LeafDerTlv -Buffer $raw -Offset ($sigTlv.ValueOffset + 1)
+    if ($sigDerSeq.Tag -ne 0x30) {
+        throw 'ECDSA signatureValue is not a DER SEQUENCE.'
+    }
+    $rTlv = Read-LeafDerTlv -Buffer $raw -Offset $sigDerSeq.ValueOffset
+    $sTlv = Read-LeafDerTlv -Buffer $raw -Offset ($sigDerSeq.ValueOffset + $rTlv.TotalLength)
+    if ($rTlv.Tag -ne 0x02 -or $sTlv.Tag -ne 0x02) {
+        throw 'ECDSA signature SEQUENCE must contain two INTEGERs.'
+    }
+    $p1363 = [byte[]]::new(64)
+    $copyCoord = {
+        param([int]$ValOff, [int]$ValLen, [int]$DestOff)
+        $off = $ValOff
+        $len = $ValLen
+        while ($len -gt 0 -and $raw[$off] -eq 0x00) {
+            $off++
+            $len--
+        }
+        if ($len -gt 32) {
+            throw 'ECDSA signature coordinate exceeds 32 bytes.'
+        }
+        if ($len -gt 0) {
+            [System.Buffer]::BlockCopy($raw, $off, $p1363, $DestOff + (32 - $len), $len)
+        }
+    }
+    & $copyCoord $rTlv.ValueOffset $rTlv.ValueLength 0
+    & $copyCoord $sTlv.ValueOffset $sTlv.ValueLength 32
+
+    $caPub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($CaCert)
+    if ($null -eq $caPub) {
+        throw 'CA certificate does not contain an ECDSA public key.'
+    }
+    try {
+        if (-not $caPub.VerifyData($tbsBytes, $p1363, [System.Security.Cryptography.HashAlgorithmName]::SHA256)) {
+            throw 'Issued leaf certificate signature failed cryptographic verification against CA public key.'
+        }
+    }
+    finally {
+        $caPub.Dispose()
+    }
+}
+
+function Initialize-LeafKeyVaultSignerType {
+    if (-not ('AvdBm.KeyVaultEcdsaSignatureGenerator' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace AvdBm {
+    public delegate byte[] SignTbsHandler(byte[] tbsCertificate);
+
+    public sealed class KeyVaultEcdsaSignatureGenerator : X509SignatureGenerator {
+        private readonly X509SignatureGenerator _inner;
+        private readonly SignTbsHandler _signer;
+
+        public KeyVaultEcdsaSignatureGenerator(ECDsa caPublicKey, SignTbsHandler signer) {
+            _inner = X509SignatureGenerator.CreateForECDsa(caPublicKey);
+            _signer = signer;
+        }
+
+        protected override PublicKey BuildPublicKey() {
+            return _inner.PublicKey;
+        }
+
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm) {
+            return _inner.GetSignatureAlgorithmIdentifier(hashAlgorithm);
+        }
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm) {
+            return _signer(data);
+        }
+    }
+}
+'@
+    }
+}
+
 $resolvedSecretsRoot = if ([string]::IsNullOrWhiteSpace($SecretsRoot)) {
     if ($IsWindows) {
         Join-Path $env:ProgramData 'AvdBenchmark\Secrets'
@@ -324,6 +599,19 @@ try {
         [System.Security.Cryptography.HashAlgorithmName]::SHA256
     )
 
+    $certReq.CertificateExtensions.Add(
+        [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+    )
+    $certReq.CertificateExtensions.Add(
+        [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+            [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+            $true
+        )
+    )
+    $certReq.CertificateExtensions.Add(
+        [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($certReq.PublicKey, $false)
+    )
+
     $sanBuilder = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
     $sanBuilder.AddDnsName($dnsSan)
     $sanBuilder.AddUri([Uri]$uriSan)
@@ -347,11 +635,13 @@ finally {
 }
 
 $kvInfo = Resolve-PrivateKeyVaultEndpoint -VaultName $KeyVaultName -Cloud $CloudProfile -OverrideSuffix $AirGapKeyVaultSuffix
-$targetUri = if ([string]::IsNullOrWhiteSpace($EnrollmentEndpoint)) {
-    "$($kvInfo.VaultUri)/certificates/avdbm-batch-root-ca/sign?api-version=7.4"
+$hasCustomEndpoint = -not [string]::IsNullOrWhiteSpace($EnrollmentEndpoint)
+$targetUri = if ($hasCustomEndpoint) {
+    $null = Test-LeafHttpsEndpointUri -UriString $EnrollmentEndpoint -Label 'EnrollmentEndpoint'
+    $EnrollmentEndpoint
 }
 else {
-    $EnrollmentEndpoint
+    "$($kvInfo.VaultUri)/certificates/${CaCertificateName}?api-version=7.4"
 }
 
 $miToken = if ($null -ne $ImdsTokenFetcher) {
@@ -366,10 +656,21 @@ if ([string]::IsNullOrWhiteSpace($miToken)) {
     throw 'Managed Identity token acquisition returned an empty access token.'
 }
 
-$enrollResp = if ($null -ne $CaEnrollmentClient) {
-    & $CaEnrollmentClient $csrPem $Role $miToken $kvInfo.VaultUri
+$leafPem = $null
+$caPem = $null
+
+if ($null -ne $CaEnrollmentClient) {
+    $enrollResp = & $CaEnrollmentClient $csrPem $Role $miToken $kvInfo.VaultUri
+    $leafPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'LeafCertificatePem')
+    if ([string]::IsNullOrWhiteSpace($leafPem)) {
+        $leafPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'leafCertificatePem')
+    }
+    $caPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'CaCertificatePem')
+    if ([string]::IsNullOrWhiteSpace($caPem)) {
+        $caPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'caCertificatePem')
+    }
 }
-else {
+elseif ($hasCustomEndpoint) {
     $bodyJson = ([ordered]@{
         role         = $Role
         batchId      = $BatchId
@@ -377,11 +678,102 @@ else {
         leafTtlHours = $leafTtlHours
         csrPem       = $csrPem
     }) | ConvertTo-Json -Depth 6
-    Invoke-RestMethod -Method Post -Uri $targetUri -Headers @{ Authorization = "Bearer $miToken"; 'Content-Type' = 'application/json' } -Body $bodyJson -TimeoutSec 15
+    $enrollResp = Invoke-LeafKeyVaultHttp -Method 'Post' -Uri $targetUri -Headers @{
+        Authorization  = "Bearer $miToken"
+        'Content-Type' = 'application/json'
+    } -Body $bodyJson -Requester $HttpRequester
+    $leafPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'LeafCertificatePem')
+    if ([string]::IsNullOrWhiteSpace($leafPem)) {
+        $leafPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'leafCertificatePem')
+    }
+    $caPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'CaCertificatePem')
+    if ([string]::IsNullOrWhiteSpace($caPem)) {
+        $caPem = [string](Get-LeafOptionalProp -InputObject $enrollResp -Name 'caCertificatePem')
+    }
 }
+else {
+    $certResp = Invoke-LeafKeyVaultHttp -Method 'Get' -Uri $targetUri -Headers @{
+        Authorization = "Bearer $miToken"
+    } -Requester $HttpRequester
+    $cerB64 = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'cer')
+    $keyId = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'kid')
+    if ([string]::IsNullOrWhiteSpace($cerB64) -or [string]::IsNullOrWhiteSpace($keyId)) {
+        throw "Key Vault certificate '$CaCertificateName' response missing cer or kid."
+    }
+    $null = Test-LeafKeyVaultKeyUri -KeyUri $keyId -ExpectedVaultUri $kvInfo.VaultUri
+    $caDer = [System.Convert]::FromBase64String($cerB64)
+    $caPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $caDer))
 
-$leafPem = if ($enrollResp -is [System.Collections.IDictionary]) { [string]$enrollResp['LeafCertificatePem'] } else { [string]$enrollResp.LeafCertificatePem }
-$caPem = if ($enrollResp -is [System.Collections.IDictionary]) { [string]$enrollResp['CaCertificatePem'] } else { [string]$enrollResp.CaCertificatePem }
+    Initialize-LeafKeyVaultSignerType
+    $caCertObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($caPem)
+    try {
+        $caHasSki = @($caCertObj.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.14' }).Count -gt 0
+        $certReq.CertificateExtensions.Add(
+            [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($caCertObj, $caHasSki, -not $caHasSki)
+        )
+        $notBeforeUtc = [DateTimeOffset]::UtcNow.AddMinutes(-1)
+        $notAfterUtc = $notBeforeUtc.AddHours($leafTtlHours).AddMinutes(1)
+        $caNotBefore = [datetimeoffset]$caCertObj.NotBefore
+        $caNotAfter = [datetimeoffset]$caCertObj.NotAfter
+        if ($caNotBefore -gt $notBeforeUtc -and $caNotBefore -lt $notAfterUtc) {
+            $notBeforeUtc = $caNotBefore
+        }
+        if ($caNotAfter -lt $notAfterUtc -and $caNotAfter -gt $notBeforeUtc) {
+            $notAfterUtc = $caNotAfter
+        }
+
+        $serial = [byte[]]::new(16)
+        [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+        $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
+
+        $signKeyUri = ($keyId.TrimEnd('/')) + '/sign?api-version=7.4'
+        $caPub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($caCertObj)
+        if ($null -eq $caPub) {
+            throw 'Key Vault CA certificate does not contain an ECDSA public key.'
+        }
+        try {
+            $signCallback = [AvdBm.SignTbsHandler]{
+                param([byte[]]$tbsBytes)
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $digest = $sha.ComputeHash($tbsBytes)
+                }
+                finally {
+                    $sha.Dispose()
+                }
+                $signBody = ([ordered]@{
+                    alg   = 'ES256'
+                    value = (ConvertTo-LeafBase64Url -Bytes $digest)
+                }) | ConvertTo-Json -Depth 3
+                $signResp = Invoke-LeafKeyVaultHttp -Method 'Post' -Uri $signKeyUri -Headers @{
+                    Authorization  = "Bearer $miToken"
+                    'Content-Type' = 'application/json'
+                } -Body $signBody -Requester $HttpRequester
+                $sigB64Url = [string](Get-LeafOptionalProp -InputObject $signResp -Name 'value')
+                if ([string]::IsNullOrWhiteSpace($sigB64Url)) {
+                    throw 'Key Vault sign response missing signature value.'
+                }
+                $rawSig = ConvertFrom-LeafBase64Url -Text $sigB64Url
+                return (Convert-LeafIeeeP1363ToDerEcdsaSignature -RawSignature $rawSig)
+            }
+            $sigGen = New-Object AvdBm.KeyVaultEcdsaSignatureGenerator($caPub, $signCallback)
+            $signedLeaf = $certReq.Create($caCertObj.SubjectName, $sigGen, $notBeforeUtc, $notAfterUtc, $serial)
+            try {
+                Test-LeafSignedByCa -LeafCert $signedLeaf -CaCert $caCertObj
+                $leafPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $signedLeaf.RawData))
+            }
+            finally {
+                $signedLeaf.Dispose()
+            }
+        }
+        finally {
+            $caPub.Dispose()
+        }
+    }
+    finally {
+        $caCertObj.Dispose()
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($leafPem) -or [string]::IsNullOrWhiteSpace($caPem)) {
     throw 'Enrollment response missing LeafCertificatePem or CaCertificatePem.'
@@ -391,7 +783,9 @@ if ($leafPem -match 'PRIVATE KEY' -or $caPem -match 'PRIVATE KEY') {
 }
 
 $leafCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($leafPem)
+$caVerifyCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($caPem)
 try {
+    Test-LeafSignedByCa -LeafCert $leafCert -CaCert $caVerifyCert
     $certPub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($leafCert)
     if ($null -eq $certPub) {
         throw 'Issued leaf certificate does not match local ECDSA keypair.'
@@ -444,6 +838,7 @@ try {
     }
 }
 finally {
+    $caVerifyCert.Dispose()
     $leafCert.Dispose()
 }
 
