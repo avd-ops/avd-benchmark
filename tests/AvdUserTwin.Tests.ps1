@@ -143,7 +143,7 @@ Describe 'ConvertTo-AvdUserTwinMitOnlyCsproj' {
 '@
     }
 
-    It 'strips non-OSS packages, references, and DLL content while preserving MIT packages and OutlookHelper.cs' {
+    It 'strips non-OSS packages, references, and DLL content while preserving MIT packages, OutlookHelper.cs, and EmailContent.cs' {
         $res = ConvertTo-AvdUserTwinMitOnlyCsproj -CsprojXml $script:SampleCsproj
         $res.RemovedPackages | Should -Contain 'AutoItX.Dotnet.Latest'
         $res.RemovedPackages | Should -Contain 'Microsoft.Office.Interop.Outlook'
@@ -155,7 +155,7 @@ Describe 'ConvertTo-AvdUserTwinMitOnlyCsproj' {
         $res.ExcludedCompileFiles | Should -Contain 'Handlers\Outlookv2.cs'
         $res.ExcludedCompileFiles | Should -Contain 'Handlers\Rdp.cs'
         $res.ExcludedCompileFiles | Should -Contain 'Infrastructure\Email\RedemptionLoader.cs'
-        $res.ExcludedCompileFiles | Should -Contain 'Infrastructure\Email\EmailContent.cs'
+        $res.ExcludedCompileFiles | Should -Not -Contain 'Infrastructure\Email\EmailContent.cs'
         $res.ExcludedCompileFiles | Should -Not -Contain 'Handlers\OutlookHelper.cs'
         $res.CsprojXml | Should -Match 'CommandLineParser'
         $res.CsprojXml | Should -Match 'Selenium\.WebDriver'
@@ -163,6 +163,79 @@ Describe 'ConvertTo-AvdUserTwinMitOnlyCsproj' {
         $res.CsprojXml | Should -Not -Match 'Redemption64\.dll'
         $res.CsprojXml | Should -Not -Match 'AutoItX\.Dotnet'
         $res.CsprojXml | Should -Not -Match 'OutlookHelper\.cs'
+    }
+}
+
+Describe 'ConvertTo-AvdUserTwinMitOnlyEmailContent' {
+    BeforeAll {
+        $script:SampleEmailContentCs = @'
+namespace Ghosts.Client.Universal.Infrastructure.Email;
+
+public class EmailContentManager
+{
+    public string Subject { private set; get; }
+}
+
+public class EmailReplyManager
+{
+    public string Reply { private set; get; }
+
+    public Microsoft.Office.Interop.Outlook.MailItem CreateReply(Microsoft.Office.Interop.Outlook.MailItem original, string from)
+    {
+        var reply = original.Reply();
+        try
+        {
+            // Braces inside comments { } and strings "{ }" must not terminate scan early.
+            var quote = RedemptionLoader.new_SafeMailItem();
+            quote.Item = reply;
+            var marker = "{ not a close brace }";
+            reply.Body = marker;
+            return reply;
+        }
+        catch
+        {
+            reply.Delete();
+            throw;
+        }
+    }
+
+    internal static string InsertIntoHtmlBody(string html, string text)
+    {
+        return html + text;
+    }
+
+    public EmailReplyManager()
+    {
+        Reply = string.Empty;
+    }
+}
+
+internal class EmailContent { public string Id { get; set; } }
+internal class EmailReply { public string Reply { get; set; } }
+'@
+    }
+
+    It 'strips CreateReply while preserving MIT email content helpers' {
+        $res = ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode $script:SampleEmailContentCs
+        $res.RemovedMethods | Should -Contain 'EmailReplyManager.CreateReply'
+        $res.SourceCode | Should -Match 'public class EmailContentManager'
+        $res.SourceCode | Should -Match 'public EmailReplyManager\(\)'
+        $res.SourceCode | Should -Match 'internal static string InsertIntoHtmlBody'
+        $res.SourceCode | Should -Match 'internal class EmailContent'
+        $res.SourceCode | Should -Match 'internal class EmailReply'
+        $res.SourceCode | Should -Not -Match 'CreateReply'
+        $res.SourceCode | Should -Not -Match 'Redemption'
+        $res.SourceCode | Should -Not -Match 'Microsoft\.Office\.Interop\.Outlook'
+    }
+
+    It 'fails closed on residual Redemption or Outlook references, missing signature, or unbalanced braces' {
+        $residual = $script:SampleEmailContentCs + "`n// RedemptionLoader leftover`n"
+        { ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode $residual } | Should -Throw '*residual Redemption or Outlook Interop*'
+
+        { ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode 'public class Empty { }' } | Should -Throw '*Could not locate*'
+
+        $unbalanced = "public class X {`n    public Microsoft.Office.Interop.Outlook.MailItem CreateReply(object a) {`n        return null;`n"
+        { ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode $unbalanced } | Should -Throw '*Unbalanced braces*'
     }
 }
 
@@ -190,11 +263,24 @@ Describe 'Build-AvdUserTwinGhosts.ps1' {
             param([string]$Root, [string]$LicenseBody = "MIT License`nCopyright Example")
             $clientDir = Join-Path $Root 'src\Ghosts.Client.Universal'
             $libDir = Join-Path $clientDir 'lib'
-            New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+            $emailDir = Join-Path $clientDir 'Infrastructure\Email'
+            New-Item -ItemType Directory -Path $libDir, $emailDir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $Root 'LICENSE.md') -Value $LicenseBody -Encoding ascii
             Set-Content -LiteralPath (Join-Path $clientDir 'Ghosts.Client.Universal.csproj') -Value $script:SampleCsproj -Encoding ascii
             Set-Content -LiteralPath (Join-Path $libDir 'Redemption.dll') -Value 'non-oss' -Encoding ascii
             Set-Content -LiteralPath (Join-Path $libDir 'Redemption64.dll') -Value 'non-oss' -Encoding ascii
+            $fakeEmailCs = @"
+namespace Ghosts.Client.Universal.Infrastructure.Email;
+public class EmailReplyManager
+{
+    public Microsoft.Office.Interop.Outlook.MailItem CreateReply(Microsoft.Office.Interop.Outlook.MailItem original, string from)
+    {
+        return RedemptionLoader.new_SafeMailItem();
+    }
+    public EmailReplyManager() { }
+}
+"@
+            Set-Content -LiteralPath (Join-Path $emailDir 'EmailContent.cs') -Value $fakeEmailCs -Encoding ascii
         }
     }
 
@@ -208,6 +294,7 @@ Describe 'Build-AvdUserTwinGhosts.ps1' {
         $res.BuildProfile | Should -Be 'mit-only'
         Test-Path -LiteralPath $res.TrimmedCsprojPath | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $fakeSrc 'src\Ghosts.Client.Universal\lib\Redemption64.dll') | Should -BeTrue
+        (Get-Content -LiteralPath (Join-Path $fakeSrc 'src\Ghosts.Client.Universal\Infrastructure\Email\EmailContent.cs') -Raw) | Should -Match 'CreateReply'
     }
 
     It 'stages offline application.json, upstream license, and MIT-only manifest via mocked DotnetExecutor' {
@@ -215,18 +302,25 @@ Describe 'Build-AvdUserTwinGhosts.ps1' {
         $buildOut = Join-Path $TestDrive 'ghosts-build-out'
         New-FakeGhostsSource -Root $fakeSrc
 
+        $captured = @{ StagedEmailContent = '' }
         $mockDotnet = {
             param($proj, $pubDir, $tfm, $rid, $cfg)
-            $null = $proj; $null = $tfm; $null = $rid; $null = $cfg
+            $null = $tfm; $null = $rid; $null = $cfg
+            $stagedEmail = Join-Path (Split-Path -Parent $proj) 'Infrastructure\Email\EmailContent.cs'
+            $captured.StagedEmailContent = Get-Content -LiteralPath $stagedEmail -Raw
             $cfgDir = Join-Path $pubDir 'config'
             New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $pubDir 'ghosts.exe') -Value 'fake-binary' -Encoding ascii
             Set-Content -LiteralPath (Join-Path $cfgDir 'application.json') -Value '{"Sockets":{"IsEnabled":true}}' -Encoding ascii
             Set-Content -LiteralPath (Join-Path $cfgDir 'application.example.yaml') -Value 'stale' -Encoding ascii
-        }
+        }.GetNewClosure()
 
         $res = & $script:BuildScript -SourceDirectory $fakeSrc -OutputPath $buildOut -DotnetExecutor $mockDotnet
         $res.BuildProfile | Should -Be 'mit-only'
+        $captured.StagedEmailContent | Should -Not -Match 'CreateReply'
+        $captured.StagedEmailContent | Should -Not -Match 'Redemption'
+        $captured.StagedEmailContent | Should -Match 'public EmailReplyManager\(\)'
+        (Get-Content -LiteralPath (Join-Path $fakeSrc 'src\Ghosts.Client.Universal\Infrastructure\Email\EmailContent.cs') -Raw) | Should -Match 'CreateReply'
         Test-Path -LiteralPath (Join-Path $buildOut 'UPSTREAM-GHOSTS-LICENSE.md') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $buildOut 'config\application.example.yaml') | Should -BeFalse
 

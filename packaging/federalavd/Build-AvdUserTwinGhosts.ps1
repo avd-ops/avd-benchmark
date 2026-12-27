@@ -168,6 +168,13 @@ try {
     $trimResult = ConvertTo-AvdUserTwinMitOnlyCsproj -CsprojXml $origCsproj
     Set-Content -LiteralPath $csprojPath -Value $trimResult.CsprojXml -Encoding utf8NoBOM
 
+    $emailContentPath = Join-Path $stageClientDir 'Infrastructure' 'Email' 'EmailContent.cs'
+    if (Test-Path -LiteralPath $emailContentPath -PathType Leaf) {
+        $origEmailContent = Get-Content -LiteralPath $emailContentPath -Raw
+        $trimmedEmail = ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode $origEmailContent
+        Set-Content -LiteralPath $emailContentPath -Value $trimmedEmail.SourceCode -Encoding utf8NoBOM
+    }
+
     $stageLibDir = Join-Path $stageClientDir 'lib'
     if (Test-Path -LiteralPath $stageLibDir -PathType Container) {
         foreach ($libFile in @(Get-ChildItem -LiteralPath $stageLibDir -File -Force)) {
