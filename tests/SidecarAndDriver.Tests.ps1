@@ -486,6 +486,25 @@ Describe '3. Decoupled Monotonic Clock Calibration (SUT Primary & Optional Sidec
         }
     }
 
+    It 'Enables TCP_NODELAY and coalesces HTTP header/body writes on SUT and sidecar responders' {
+        $sutScript = Join-Path $script:RepoRoot 'scripts' 'calibration' 'Start-AvdSutClockResponder.ps1'
+        $sutRaw = Get-Content -LiteralPath $sutScript -Raw
+        $sutRaw | Should -Match '\$client\.NoDelay\s*=\s*\$true'
+        $sutFnMatch = [regex]::Match($sutRaw, '(?s)function Write-SutHttpJsonResponse\s*\{.*?\r?\n\}')
+        $sutFnMatch.Success | Should -BeTrue
+        $sutFnBody = $sutFnMatch.Value
+        $sutFnBody | Should -Match '\[System\.Buffer\]::BlockCopy'
+        ([regex]::Matches($sutFnBody, '\$Stream\.Write\(')).Count | Should -Be 1
+
+        $sidecarScript = Join-Path $script:RepoRoot 'infra' 'sidecar-vm' 'mock_responder.py'
+        $sidecarRaw = Get-Content -LiteralPath $sidecarScript -Raw
+        $sidecarRaw | Should -Match 'disable_nagle_algorithm\s*=\s*True'
+        $sendJsonMatch = [regex]::Match($sidecarRaw, '(?s)def _send_json\(.*?(?=\r?\n    def )')
+        $sendJsonMatch.Success | Should -BeTrue
+        ([regex]::Matches($sendJsonMatch.Value, 'self\.wfile\.write\(')).Count | Should -Be 1
+        $sendJsonMatch.Value | Should -Not -Match 'self\.end_headers\('
+    }
+
     It 'Completes live loopback HTTPS mTLS calibration without ProbeInvoker' {
         $sutScript = Join-Path $script:RepoRoot 'scripts' 'calibration' 'Start-AvdSutClockResponder.ps1'
         $calScript = Join-Path $script:RepoRoot 'scripts' 'calibration' 'Measure-AvdClockCalibration.ps1'

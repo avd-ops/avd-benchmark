@@ -697,8 +697,10 @@ function Write-SutHttpJsonResponse {
     $connHdr = if ($CloseConnection) { 'close' } else { 'keep-alive' }
     $headerText = "HTTP/1.1 $StatusCode $ReasonPhrase`r`nContent-Type: application/json; charset=utf-8`r`nContent-Length: $($bodyBytes.Length)`r`nCache-Control: no-store`r`nConnection: $connHdr`r`n`r`n"
     $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($headerText)
-    $Stream.Write($headerBytes, 0, $headerBytes.Length)
-    $Stream.Write($bodyBytes, 0, $bodyBytes.Length)
+    $responseBytes = [byte[]]::new($headerBytes.Length + $bodyBytes.Length)
+    [System.Buffer]::BlockCopy($headerBytes, 0, $responseBytes, 0, $headerBytes.Length)
+    [System.Buffer]::BlockCopy($bodyBytes, 0, $responseBytes, $headerBytes.Length, $bodyBytes.Length)
+    $Stream.Write($responseBytes, 0, $responseBytes.Length)
     $Stream.Flush()
 }
 
@@ -808,6 +810,7 @@ try {
         $client = $acceptTask.GetAwaiter().GetResult()
         $acceptTask = $null
         try {
+            $client.NoDelay = $true
             $client.ReceiveTimeout = 5000
             $client.SendTimeout = 5000
             $netStream = $client.GetStream()
