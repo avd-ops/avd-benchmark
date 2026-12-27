@@ -343,34 +343,56 @@ function New-AvdV2KeyedBeaconTag {
 function Test-AvdV2KeyedBeaconTag {
     <#
     .SYNOPSIS
-        Verifies keyed beacon HMAC tag and strict monotonic stepSeq progression.
+        Verifies keyed beacon HMAC tag and monotonic (stepSeq, phaseFlag) progression.
+    .DESCRIPTION
+        Enforces the 0..2147483647 ([int]::MaxValue) step sequence domain, verifies strict
+        StepSeq > PreviousStepSeq progression when PreviousPhase is omitted or lexicographical
+        (StepSeq, PhaseFlag) progression when PreviousPhase is supplied, and compares the
+        computed HMAC-SHA256 truncated tag against KeyedMacTag.
     .PARAMETER SessionKey
         Per-session secret key (minimum 16 bytes).
     .PARAMETER StepSeq
-        Current step sequence number.
+        Current step sequence number (0..2147483647).
     .PARAMETER PhaseFlag
-        Beacon phase identifier.
+        Beacon phase identifier (START, INPUT_RECV, READY, or EVAL_DONE).
     .PARAMETER KeyedMacTag
         Observed 16-character hexadecimal HMAC tag.
     .PARAMETER PreviousStepSeq
         Previous observed step sequence number for monotonicity verification.
+    .PARAMETER PreviousPhase
+        Optional previous beacon phase identifier for lexicographical (stepSeq, phaseFlag) monotonicity.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][byte[]]$SessionKey,
-        [Parameter(Mandatory)][int]$StepSeq,
+        [Parameter(Mandatory)][long]$StepSeq,
         [Parameter(Mandatory)][string]$PhaseFlag,
         [Parameter(Mandatory)][string]$KeyedMacTag,
-        [int]$PreviousStepSeq = -1
+        [long]$PreviousStepSeq = -1,
+        [string]$PreviousPhase = ''
     )
 
-    if ($StepSeq -le $PreviousStepSeq) {
+    if ($StepSeq -lt 0 -or $StepSeq -gt [int]::MaxValue) {
         return $false
     }
     if ($script:AllowedBeaconPhases -notcontains $PhaseFlag) {
         return $false
     }
-    $expected = New-AvdV2KeyedBeaconTag -SessionKey $SessionKey -StepSeq $StepSeq -PhaseFlag $PhaseFlag
+    if ([string]::IsNullOrEmpty($PreviousPhase)) {
+        if ($StepSeq -le $PreviousStepSeq) {
+            return $false
+        }
+    } else {
+        if ($script:AllowedBeaconPhases -notcontains $PreviousPhase) {
+            return $false
+        }
+        $currIdx = [array]::IndexOf($script:AllowedBeaconPhases, $PhaseFlag)
+        $prevIdx = [array]::IndexOf($script:AllowedBeaconPhases, $PreviousPhase)
+        if (-not ($StepSeq -gt $PreviousStepSeq -or ($StepSeq -eq $PreviousStepSeq -and $currIdx -gt $prevIdx))) {
+            return $false
+        }
+    }
+    $expected = New-AvdV2KeyedBeaconTag -SessionKey $SessionKey -StepSeq ([int]$StepSeq) -PhaseFlag $PhaseFlag
     return ($expected.KeyedMacTag -ceq $KeyedMacTag.ToLowerInvariant())
 }
 
