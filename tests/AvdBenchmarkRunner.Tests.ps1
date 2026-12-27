@@ -792,6 +792,10 @@ Describe '6. Retail Prices, Cloud Profiles, ABAC Roles & New-AvdBenchmarkBatch' 
 Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
     BeforeAll {
         $script:GateScript = Join-Path $script:RunnerDir 'Test-AvdDetachedGate.ps1'
+        $script:FastGateRepoRoot = Join-Path $TestDrive 'gate-fast-repo'
+        $fastRunnerDir = Join-Path $script:FastGateRepoRoot 'scripts' 'runner'
+        New-Item -ItemType Directory -Path $fastRunnerDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1') -Destination (Join-Path $fastRunnerDir 'Invoke-AvdBenchmarkBatch.ps1') -Force
     }
 
     It 'Passes all P1-P10 checks, writes redacted gate JSON, and never writes approval.json' {
@@ -828,7 +832,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns @() -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns @() -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rEmptyCi.ExitCode | Should -Be 1
 
@@ -837,7 +841,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -AirGapOfflineChecks -AirGapAttestation 'offline-signed' -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -AirGapOfflineChecks -AirGapAttestation 'offline-signed' -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rAirGapOnComm.ExitCode | Should -Be 1
     }
@@ -861,7 +865,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
 "@
         $rG2.ExitCode | Should -Be 0 -Because $rG2.Output
 
@@ -881,7 +885,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rHold.ExitCode | Should -Be 1
     }
@@ -903,7 +907,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$rbacBadPath' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rP8.ExitCode | Should -Be 1
 
@@ -918,7 +922,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$rbacOwnerPath' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rP8Owner.ExitCode | Should -Be 1
         (Read-RunnerJsonSafe -Path $gateOut)['checks']['P8']['passed'] | Should -BeFalse
@@ -934,7 +938,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$rbacGuardScopePath' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$($inp.QuotaPath)' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rP8GuardScope.ExitCode | Should -Be 1
         (Read-RunnerJsonSafe -Path $gateOut)['checks']['P8']['passed'] | Should -BeFalse
@@ -951,7 +955,7 @@ Describe '7. Pre-Flight $0 Gate P1-P10 (Test-AvdDetachedGate.ps1)' {
 `$wi = Get-Content -Raw '$($inp.WhatIfPath)' | ConvertFrom-Json -AsHashtable
 `$rbac = Get-Content -Raw '$($inp.RbacPath)' | ConvertFrom-Json -AsHashtable
 `$quota = Get-Content -Raw '$quotaLagPath' | ConvertFrom-Json -AsHashtable
-& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:RepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+& '$($script:GateScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RepoRoot '$($script:FastGateRepoRoot)' -AttendedRecordsPath '$($inp.AttendedDir)' -HoldDirectory '$($inp.HoldDir)' -CiCheckRuns `$ci -WhatIfResult `$wi -RbacTopologyState `$rbac -LiveQuotaHealthState `$quota -GateOutputPath '$gateOut' -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rP9.ExitCode | Should -Be 1
     }
@@ -1050,7 +1054,7 @@ Describe '9. Dual-Mode Batch Engine & Reverse Step D Teardown (Invoke-AvdBenchma
 
         $rDup = Invoke-RunnerPwsh -ScriptBody @"
 `$ErrorActionPreference = 'Stop'
-& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ClaimHandler { return `$false }
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ClaimHandler { return `$false } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rDup.ExitCode | Should -Not -Be 0
 
@@ -1073,7 +1077,7 @@ Describe '9. Dual-Mode Batch Engine & Reverse Step D Teardown (Invoke-AvdBenchma
 `$kql = { `$ops.Add('kql'); return @{} }
 `$tear = { param(`$args) `$ops.Add('teardown'); return `$true }
 `$rgdiff = { `$ops.Add('rg-diff'); return @{ leftovers = @() } }
-& '$($script:EngineScript)' -BatchFile '$($inpExt.BatchPath)' -ApprovalFile '$($inpExt.ApprovalPath)' -GroupId 'g1-density' -ManifestOutputPath '$extMan' -RedactedArtifactDir '$extArtDir' -ClaimHandler `$claim -StageRegistrar `$reg -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff | Out-Null
+& '$($script:EngineScript)' -BatchFile '$($inpExt.BatchPath)' -ApprovalFile '$($inpExt.ApprovalPath)' -GroupId 'g1-density' -ManifestOutputPath '$extMan' -RedactedArtifactDir '$extArtDir' -ClaimHandler `$claim -StageRegistrar `$reg -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
 `$ops | ConvertTo-Json | Set-Content -LiteralPath '$extTrace' -Encoding utf8
 "@
         $rExt.ExitCode | Should -Be 0 -Because $rExt.Output
@@ -1088,7 +1092,7 @@ Describe '9. Dual-Mode Batch Engine & Reverse Step D Teardown (Invoke-AvdBenchma
 
         $rMissingTenant = Invoke-RunnerPwsh -ScriptBody @"
 `$ErrorActionPreference = 'Stop'
-& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$true } -StageRegistrar { `$true } -WorkloadExecutor { Set-Content -LiteralPath (Join-Path '$chArtDir' 'r.json') -Value '{"ok":true}'; @{ exitCode = 0 } } -SutUninstaller { `$true } -SutDeallocator { `$true } -KqlCollector { @{ WVDConnections = 'ok' } } -TeardownExecutor { `$true } -ResourceGraphDiffer { @{ leftovers = @() } }
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$true } -StageRegistrar { `$true } -WorkloadExecutor { Set-Content -LiteralPath (Join-Path '$chArtDir' 'r.json') -Value '{"ok":true}'; @{ exitCode = 0 } } -SutUninstaller { `$true } -SutDeallocator { `$true } -KqlCollector { @{ WVDConnections = 'ok' } } -TeardownExecutor { `$true } -ResourceGraphDiffer { @{ leftovers = @() } } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 "@
         $rMissingTenant.ExitCode | Should -Not -Be 0
 
@@ -1101,7 +1105,7 @@ Describe '9. Dual-Mode Batch Engine & Reverse Step D Teardown (Invoke-AvdBenchma
 `$kql = { `$ops.Add('d3-kql'); return @{ WVDConnections = 'row1' } }
 `$tear = { param(`$ctx) `$ops.Add("d`$(if (`$ctx['scope'] -eq 'batch-rg') { '4' } else { '5' })-`$(`$ctx['scope'])"); return `$true }
 `$rgdiff = { `$ops.Add('d6-rgdiff'); return @{ leftovers = @('/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/avd-bm-batch-leftover') } }
-& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -TenantId '66666666-6666-6666-6666-666666666666' -ApprovedSubscriptions @('22222222-2222-2222-2222-222222222222') -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$ops.Add('claim'); `$true } -StageRegistrar { `$ops.Add('register'); `$true } -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -RequireUnattended -TenantId '66666666-6666-6666-6666-666666666666' -ApprovedSubscriptions @('22222222-2222-2222-2222-222222222222') -ManifestOutputPath '$chMan' -RedactedArtifactDir '$chArtDir' -ClaimHandler { `$ops.Add('claim'); `$true } -StageRegistrar { `$ops.Add('register'); `$true } -WorkloadExecutor `$work -SutUninstaller `$uninst -SutDeallocator `$dealloc -KqlCollector `$kql -TeardownExecutor `$tear -ResourceGraphDiffer `$rgdiff -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
 `$rc = `$LASTEXITCODE
 `$ops | ConvertTo-Json | Set-Content -LiteralPath '$chTrace' -Encoding utf8
 exit `$rc
