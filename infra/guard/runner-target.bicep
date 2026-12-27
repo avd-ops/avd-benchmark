@@ -56,7 +56,7 @@ var readerRoleId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
 var vmContributorRoleId = '9980e02c-c2be-4d73-94e8-173b1dc7cf3c'
 var ownerRoleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
 var userAccessAdminRoleId = '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9'
-var rbacAdminRoleId = 'f58310d9-a781-492e-8548-55c8020b4f6e'
+var rbacAdminRoleId = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
 
 // Allowlisted role GUIDs aligned with contracts/runner-assignable-roles.json (excludes Owner, User Access Admin, RBAC Admin).
 var allowlistedRoleGuids = 'b24988ac-6180-42a0-ab88-20f7382dd24c, acdd72a7-3385-48ef-bd42-f606fba81ae7, ba92f5b4-2d11-453d-a403-e96b0029c9fe, 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1, 4633458b-17de-408a-b874-0445c86b69e6, 14b46e9e-c2b7-41b4-b07b-48a6ebf60603, 9980e02c-c2be-4d73-94e8-173b1dc7cf3c, 4d97b98b-1d4f-4787-a291-c67834d212e7, f1a07417-d97a-45cb-824c-7a7467783830'
@@ -64,7 +64,7 @@ var approvedAssigneeGuidList = join(approvedAssigneePrincipalIds, ', ')
 
 // Exact Microsoft Learn two-clause ABAC format: write uses ONLY @Request[...]; delete uses ONLY @Resource[...].
 // Scope isolation is enforced via RG-scoped deployments and Azure Policy Deny (no invalid resourceGroups:name attribute).
-var rbacAbacCondition = '(!(ActionMatches{\'Microsoft.Authorization/roleAssignments/write\'}) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowlistedRoleGuids}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase \'ServicePrincipal\' AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {${approvedAssigneeGuidList}} AND !(@Request[Microsoft.Authorization/roleAssignments:PrincipalId] GuidEquals \'${runnerPrincipalId}\'))) AND (!(ActionMatches{\'Microsoft.Authorization/roleAssignments/delete\'}) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowlistedRoleGuids}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase \'ServicePrincipal\' AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {${approvedAssigneeGuidList}} AND !(@Resource[Microsoft.Authorization/roleAssignments:PrincipalId] GuidEquals \'${runnerPrincipalId}\')))'
+var rbacAbacCondition = '((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/write\'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowlistedRoleGuids}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase \'ServicePrincipal\' AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {${approvedAssigneeGuidList}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {${runnerPrincipalId}})) AND ((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/delete\'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowlistedRoleGuids}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase \'ServicePrincipal\' AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {${approvedAssigneeGuidList}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {${runnerPrincipalId}}))'
 
 var baseDeadlineActions = [
   'Microsoft.Resources/subscriptions/resourceGroups/read'
