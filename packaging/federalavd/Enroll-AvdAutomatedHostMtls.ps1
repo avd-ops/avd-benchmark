@@ -29,6 +29,14 @@
     Optional HTTPS controller-CA enrollment endpoint override. When omitted, uses Key Vault key-backed signing via GET /certificates/{CaCertificateName} and POST {kid}/sign.
 .PARAMETER CaCertificateName
     Key Vault certificate name for the batch root CA. Defaults to avdbm-batch-root-ca.
+.PARAMETER Action
+    Lifecycle action: Enroll (default) generates and enrolls the key/certificate, or Purge deletes the CNG machine key and metadata.
+.PARAMETER KeyStorageMode
+    Private key storage backend: empty string (defaults to CngMachineKey on Windows, PemFile on non-Windows), CngMachineKey, or PemFile.
+.PARAMETER AllowInsecurePemForOfflineTest
+    Explicitly permits PemFile storage on Windows for offline Pester tests only.
+.PARAMETER CngKeyOperator
+    Optional dependency-injected scriptblock handling CNG key operations ($Operation, $KeyName, $CreationParams, $Provider, $OpenOptions) for offline tests.
 .PARAMETER ImdsTokenFetcher
     Optional dependency-injected scriptblock returning an IMDS access token for offline testing.
 .PARAMETER CaEnrollmentClient
@@ -75,6 +83,20 @@ param(
     [string]$CaCertificateName = 'avdbm-batch-root-ca',
 
     [Parameter()]
+    [ValidateSet('Enroll', 'Purge')]
+    [string]$Action = 'Enroll',
+
+    [Parameter()]
+    [ValidateSet('', 'CngMachineKey', 'PemFile')]
+    [string]$KeyStorageMode = '',
+
+    [Parameter()]
+    [switch]$AllowInsecurePemForOfflineTest,
+
+    [Parameter()]
+    [scriptblock]$CngKeyOperator = $null,
+
+    [Parameter()]
     [scriptblock]$ImdsTokenFetcher = $null,
 
     [Parameter()]
@@ -87,8 +109,149 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Test-IsWindowsPlatform {
+    return ($PSVersionTable.PSEdition -eq 'Desktop') -or ($env:OS -eq 'Windows_NT')
+}
+
+if ((Test-IsWindowsPlatform) -and -not ('AvdBm.EnrollReparseGuard' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace AvdBm {
+    public static class EnrollReparseGuard {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint FILE_READ_ATTRIBUTES = 0x0080;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_ALL = 0x00000007;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x0010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(
+            IntPtr hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static void AssertNotReparsePoint(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                    return;
+                }
+                throw new InvalidOperationException("Failed safe open on path (" + err + "): " + path);
+            }
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on path (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+            }
+            finally {
+                CloseHandle(handle);
+            }
+        }
+
+        public static string ReadUtf8TextSafe(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("Failed safe read open on path (" + err + "): " + path);
+            }
+            BY_HANDLE_FILE_INFORMATION info;
+            try {
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on file (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    throw new InvalidOperationException("Expected file but found directory: " + path);
+                }
+            }
+            catch {
+                CloseHandle(handle);
+                throw;
+            }
+            using (var safeHandle = new SafeFileHandle(handle, true))
+            using (var fs = new FileStream(safeHandle, FileAccess.Read))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                return sr.ReadToEnd();
+            }
+        }
+    }
+}
+'@
+}
+
 function Test-ReparsePointEntry {
     param([Parameter(Mandatory)][string]$Path)
+    if (Test-IsWindowsPlatform) {
+        [AvdBm.EnrollReparseGuard]::AssertNotReparsePoint($Path)
+        return $false
+    }
     $item = Get-Item -LiteralPath $Path -Force
     return (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
 }
@@ -132,17 +295,16 @@ function Assert-SafeSecretPath {
     foreach ($seg in ($rel -split '[\\/]+')) {
         if ([string]::IsNullOrEmpty($seg)) { continue }
         $cur = if ([string]::IsNullOrEmpty($cur)) { $seg } else { Join-Path $cur $seg }
-        if (Test-Path -LiteralPath $cur) {
+        if (Test-IsWindowsPlatform) {
+            [AvdBm.EnrollReparseGuard]::AssertNotReparsePoint($cur)
+        }
+        elseif (Test-Path -LiteralPath $cur) {
             if (Test-ReparsePointEntry -Path $cur) {
                 throw "Refusing reparse point in $Label path chain: $cur"
             }
         }
     }
     return $full
-}
-
-function Test-IsWindowsPlatform {
-    return ($PSVersionTable.PSEdition -eq 'Desktop') -or ($env:OS -eq 'Windows_NT')
 }
 
 function Test-IsElevatedWindows {
@@ -618,7 +780,181 @@ namespace AvdBm {
     }
 }
 
+function Invoke-EnrollCngExists {
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngProvider]$Provider,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngKeyOpenOptions]$OpenOptions,
+        [scriptblock]$Operator = $null
+    )
+    if ($null -ne $Operator) {
+        return [bool](& $Operator 'Exists' $KeyName $null $Provider $OpenOptions)
+    }
+    return [System.Security.Cryptography.CngKey]::Exists($KeyName, $Provider, $OpenOptions)
+}
+
+function Invoke-EnrollCngCreate {
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngKeyCreationParameters]$CreationParams,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngProvider]$Provider,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngKeyOpenOptions]$OpenOptions,
+        [scriptblock]$Operator = $null
+    )
+    if ($null -ne $Operator) {
+        $res = & $Operator 'Create' $KeyName $CreationParams $Provider $OpenOptions
+        if ($res -is [System.Security.Cryptography.CngKey]) {
+            if ($res.Provider.Provider -cne 'Microsoft Software Key Storage Provider') {
+                throw "Unexpected CNG provider '$($res.Provider.Provider)'."
+            }
+            return [pscustomobject]@{
+                Ecdsa     = (New-Object System.Security.Cryptography.ECDsaCng($res))
+                OwnsEcdsa = $true
+            }
+        }
+        return [pscustomobject]@{
+            Ecdsa     = $res
+            OwnsEcdsa = $false
+        }
+    }
+    $cngKey = [System.Security.Cryptography.CngKey]::Create(
+        [System.Security.Cryptography.CngAlgorithm]::ECDsaP256,
+        $KeyName,
+        $CreationParams
+    )
+    if ($cngKey.Provider.Provider -cne 'Microsoft Software Key Storage Provider') {
+        try { $cngKey.Delete() } catch {}
+        throw "Unexpected CNG provider '$($cngKey.Provider.Provider)'."
+    }
+    return [pscustomobject]@{
+        Ecdsa     = (New-Object System.Security.Cryptography.ECDsaCng($cngKey))
+        OwnsEcdsa = $true
+    }
+}
+
+function Invoke-EnrollCngDelete {
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngProvider]$Provider,
+        [Parameter(Mandatory)][System.Security.Cryptography.CngKeyOpenOptions]$OpenOptions,
+        [scriptblock]$Operator = $null
+    )
+    if ($null -ne $Operator) {
+        [void](& $Operator 'Delete' $KeyName $null $Provider $OpenOptions)
+        return
+    }
+    if ([System.Security.Cryptography.CngKey]::Exists($KeyName, $Provider, $OpenOptions)) {
+        $k = [System.Security.Cryptography.CngKey]::Open($KeyName, $Provider, $OpenOptions)
+        $k.Delete()
+    }
+}
+
+$isWin = Test-IsWindowsPlatform
+$resolvedKeyStorageMode = if ([string]::IsNullOrWhiteSpace($KeyStorageMode)) {
+    if ($isWin) { 'CngMachineKey' } else { 'PemFile' }
+} else {
+    $KeyStorageMode
+}
+
+if ($isWin -and $resolvedKeyStorageMode -ceq 'PemFile' -and -not $AllowInsecurePemForOfflineTest) {
+    throw 'KeyStorageMode PemFile is disallowed on Windows without -AllowInsecurePemForOfflineTest.'
+}
+if ((-not $isWin) -and $resolvedKeyStorageMode -ceq 'CngMachineKey') {
+    throw 'KeyStorageMode CngMachineKey is supported on Windows only.'
+}
+if ($isWin -and $resolvedKeyStorageMode -ceq 'CngMachineKey' -and $null -eq $CngKeyOperator -and -not (Test-IsElevatedWindows)) {
+    throw 'CngMachineKey requires elevated SYSTEM or Administrators context.'
+}
+
+$role = 'sut'
+$cngProviderName = 'Microsoft Software Key Storage Provider'
+$cngProvider = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
+$cngOpenOptions = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
+$cngKeyName = ''
+if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
+    if ($BatchId -cnotmatch '^[a-z0-9-]+$') {
+        throw "BatchId '$BatchId' must match ^[a-z0-9-]+$ under CngMachineKey."
+    }
+    if ($role -cnotmatch '^[a-z0-9-]+$') {
+        throw "Role '$role' must match ^[a-z0-9-]+$ under CngMachineKey."
+    }
+    if ($HostId -cnotmatch '^[a-z0-9-]+$') {
+        throw "HostId '$HostId' must match ^[a-z0-9-]+$ under CngMachineKey."
+    }
+    $cngKeyName = "avdbm-$BatchId-$role-$HostId"
+    if ($cngKeyName -cnotmatch '^avdbm-[a-z0-9-]+$') {
+        throw "Invalid CNG keyName '$cngKeyName': must match ^avdbm-[a-z0-9-]+$."
+    }
+}
+
 $safeSecrets = Assert-SafeSecretPath -Path $SecretsRoot -Label 'SecretsRoot'
+
+if ($Action -ceq 'Purge') {
+    if ($resolvedKeyStorageMode -cne 'CngMachineKey') {
+        throw 'Action Purge is supported only for CngMachineKey storage mode.'
+    }
+    $cngMetaPath = Join-Path $safeSecrets "$role.cng.json"
+    $null = Assert-SafeSecretPath -Path $cngMetaPath -Label 'CngMetadataPath'
+    foreach ($cleanupFile in @("$role.crt", "$role-enrollment.json")) {
+        $null = Assert-SafeSecretPath -Path (Join-Path $safeSecrets $cleanupFile) -Label 'CleanupPath'
+    }
+    $targetKeyName = $cngKeyName
+    if (Test-Path -LiteralPath $cngMetaPath) {
+        $metaRaw = if ($isWin) {
+            [AvdBm.EnrollReparseGuard]::ReadUtf8TextSafe($cngMetaPath)
+        } else {
+            Get-Content -LiteralPath $cngMetaPath -Raw
+        }
+        $metaObj = $metaRaw | ConvertFrom-Json
+        if ([string]$metaObj.schema -cne 'avdbm-cng-key-ref/v1') {
+            throw "Refusing purge for unsupported CNG metadata schema '$($metaObj.schema)'."
+        }
+        if ([string]$metaObj.provider -cne $cngProviderName) {
+            throw "Refusing purge for unexpected CNG provider '$($metaObj.provider)'."
+        }
+        if ([string]$metaObj.keyName -cnotmatch '^avdbm-[a-z0-9-]+$') {
+            throw "Refusing purge for invalid CNG keyName '$($metaObj.keyName)'."
+        }
+        $targetKeyName = [string]$metaObj.keyName
+    }
+
+    $deleteErrors = New-Object System.Collections.Generic.List[string]
+    if (Invoke-EnrollCngExists -KeyName $targetKeyName -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator) {
+        try {
+            Invoke-EnrollCngDelete -KeyName $targetKeyName -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator
+        } catch {
+            [void]$deleteErrors.Add($_.Exception.Message)
+        }
+    }
+
+    if (Test-Path -LiteralPath $cngMetaPath) {
+        $null = Assert-SafeSecretPath -Path $cngMetaPath -Label 'CngMetadataPath'
+        Remove-Item -LiteralPath $cngMetaPath -Force
+    }
+    foreach ($cleanupFile in @("$role.crt", "$role-enrollment.json")) {
+        $cleanupPath = Join-Path $safeSecrets $cleanupFile
+        if (Test-Path -LiteralPath $cleanupPath) {
+            $null = Assert-SafeSecretPath -Path $cleanupPath -Label 'CleanupPath'
+            Remove-Item -LiteralPath $cleanupPath -Force
+        }
+    }
+
+    if (Invoke-EnrollCngExists -KeyName $targetKeyName -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator) {
+        $extra = if ($deleteErrors.Count -gt 0) { ' (' + ($deleteErrors -join '; ') + ')' } else { '' }
+        throw "Purge failed closed: CNG machine key '$targetKeyName' still exists after delete$extra."
+    }
+
+    return [pscustomobject]@{
+        Purged         = $true
+        Action         = 'Purge'
+        KeyStorageMode = $resolvedKeyStorageMode
+        KeyName        = $targetKeyName
+        Role           = $role
+        BatchId        = $BatchId
+        SecretsRoot    = $safeSecrets
+    }
+}
+
 if (-not (Test-Path -LiteralPath $safeSecrets -PathType Container)) {
     New-Item -ItemType Directory -Path $safeSecrets -Force | Out-Null
 }
@@ -626,23 +962,50 @@ $null = Assert-SafeSecretPath -Path $safeSecrets -Label 'SecretsRoot'
 
 $kvSuffix = Resolve-KeyVaultDnsSuffix -Cloud $CloudProfile -ExplicitSuffix $KeyVaultSuffix
 $kvBaseUri = "https://$KeyVaultName.$kvSuffix"
-$role = 'sut'
 $dnsSan = "$role.$BatchId.avdbm.local"
 $uriSan = "urn:avdbm:role:${role}:$BatchId"
 $subjectCn = "CN=$role-$HostId.$BatchId"
 $ekuOids = @('1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2', '1.3.6.1.4.1.61111.1.2')
 
+$cngCreated = $false
 $ecKey = $null
-if ($PSVersionTable.PSEdition -eq 'Desktop') {
-    $ecKey = New-Object System.Security.Cryptography.ECDsaCng([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+$ownsEcKey = $true
+$pkcs8Der = $null
+$keyPem = $null
+
+if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
+    if (Invoke-EnrollCngExists -KeyName $cngKeyName -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator) {
+        throw "Refusing to overwrite existing CNG machine key '$cngKeyName'."
+    }
+    $rawSd = New-Object System.Security.AccessControl.RawSecurityDescriptor('D:P(A;;GA;;;SY)(A;;GA;;;BA)')
+    $sdBytes = New-Object byte[] $rawSd.BinaryLength
+    $rawSd.GetBinaryForm($sdBytes, 0)
+    $secOpts = ([System.Security.Cryptography.CngPropertyOptions]::Persist -bor [System.Security.Cryptography.CngPropertyOptions]4)
+    $secProp = New-Object System.Security.Cryptography.CngProperty('Security Descr', $sdBytes, $secOpts)
+    $creationParams = New-Object System.Security.Cryptography.CngKeyCreationParameters
+    $creationParams.Provider = $cngProvider
+    $creationParams.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::None
+    $creationParams.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+    $creationParams.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::Signing
+    [void]$creationParams.Parameters.Add($secProp)
+
+    $created = Invoke-EnrollCngCreate -KeyName $cngKeyName -CreationParams $creationParams -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator
+    $ecKey = $created.Ecdsa
+    $ownsEcKey = $created.OwnsEcdsa
+    $cngCreated = $true
 } else {
-    $ecKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $ecKey = New-Object System.Security.Cryptography.ECDsaCng([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    } else {
+        $ecKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    }
+    $ownsEcKey = $true
 }
 
 $csrDer = $null
-$pkcs8Der = $null
 $localEcPoint = $null
 $req = $null
+try {
 try {
     $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
         $subjectCn,
@@ -675,10 +1038,13 @@ try {
     $req.CertificateExtensions.Add($sanBuilder.Build($false))
 
     $csrDer = $req.CreateSigningRequest()
-    if ($null -ne $ecKey.PSObject.Methods['ExportPkcs8PrivateKey']) {
-        $pkcs8Der = $ecKey.ExportPkcs8PrivateKey()
-    } else {
-        $pkcs8Der = $ecKey.Key.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+    if ($resolvedKeyStorageMode -ceq 'PemFile') {
+        if ($null -ne $ecKey.PSObject.Methods['ExportPkcs8PrivateKey']) {
+            $pkcs8Der = $ecKey.ExportPkcs8PrivateKey()
+        } else {
+            $pkcs8Der = $ecKey.Key.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+        }
+        $keyPem = Format-PemBlock -Label 'PRIVATE KEY' -DerBytes $pkcs8Der
     }
 
     $ecParams = $ecKey.ExportParameters($false)
@@ -687,11 +1053,10 @@ try {
     [System.Buffer]::BlockCopy($ecParams.Q.X, 0, $localEcPoint, 1, $ecParams.Q.X.Length)
     [System.Buffer]::BlockCopy($ecParams.Q.Y, 0, $localEcPoint, 1 + $ecParams.Q.X.Length, $ecParams.Q.Y.Length)
 } finally {
-    if ($null -ne $ecKey) { $ecKey.Dispose() }
+    if ($ownsEcKey -and $null -ne $ecKey) { $ecKey.Dispose() }
 }
 
 $csrPem = Format-PemBlock -Label 'CERTIFICATE REQUEST' -DerBytes $csrDer
-$keyPem = Format-PemBlock -Label 'PRIVATE KEY' -DerBytes $pkcs8Der
 
 $hasCustomEndpoint = -not [string]::IsNullOrWhiteSpace($EnrollmentEndpoint)
 $leafTtlHours = [Math]::Max(1, $PlannedCeilingHours)
@@ -863,9 +1228,11 @@ if ($signedCertPem -match 'PRIVATE KEY' -or ($null -ne $caCertPem -and $caCertPe
     throw 'Security invariant violated: CA response must never contain private key material.'
 }
 
+$leafThumbprint = ''
 $verifyLeafCert = ConvertFrom-PemCertificate -PemText $signedCertPem
 $verifyCaCert = if (-not [string]::IsNullOrWhiteSpace($caCertPem)) { ConvertFrom-PemCertificate -PemText $caCertPem } else { $null }
 try {
+    $leafThumbprint = $verifyLeafCert.Thumbprint.ToLowerInvariant()
     Test-EnrollLeafCertificate `
         -LeafCert $verifyLeafCert `
         -CaCert $verifyCaCert `
@@ -878,19 +1245,27 @@ try {
     $verifyLeafCert.Dispose()
 }
 
-$keyPath = Join-Path $safeSecrets "$role.key"
 $certPath = Join-Path $safeSecrets "$role.crt"
 $caCertPath = if (-not [string]::IsNullOrWhiteSpace($caCertPem)) { Join-Path $safeSecrets 'ca.crt' } else { $null }
 $metaPath = Join-Path $safeSecrets "$role-enrollment.json"
-$targetFiles = @($keyPath, $certPath, $metaPath)
+$keyOrCngPath = if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
+    Join-Path $safeSecrets "$role.cng.json"
+} else {
+    Join-Path $safeSecrets "$role.key"
+}
+$targetFiles = @($keyOrCngPath, $certPath, $metaPath)
 if ($null -ne $caCertPath) {
     $targetFiles += $caCertPath
 }
 foreach ($targetFile in $targetFiles) {
-    $existingItem = Get-Item -LiteralPath $targetFile -Force -ErrorAction SilentlyContinue
-    if ($null -ne $existingItem) {
-        if (Test-ReparsePointEntry -Path $targetFile) {
-            throw "Refusing to write to reparse point: $targetFile"
+    if (Test-IsWindowsPlatform) {
+        [AvdBm.EnrollReparseGuard]::AssertNotReparsePoint($targetFile)
+    } else {
+        $existingItem = Get-Item -LiteralPath $targetFile -Force -ErrorAction SilentlyContinue
+        if ($null -ne $existingItem) {
+            if (Test-ReparsePointEntry -Path $targetFile) {
+                throw "Refusing to write to reparse point: $targetFile"
+            }
         }
     }
 }
@@ -906,19 +1281,40 @@ $metaObj = [ordered]@{
     uriSan            = $uriSan
     ekuOids           = $ekuOids
     ttlHours          = $leafTtlHours
+    keyStorageMode    = $resolvedKeyStorageMode
     keyVaultEndpoint  = $kvBaseUri
     caCertificatePath = $caCertPath
     enrolledAtUtc     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 $metaJson = $metaObj | ConvertTo-Json -Depth 5
 
-try {
-    [System.IO.File]::WriteAllText($keyPath, $keyPem, $utf8NoBom)
+$cngMetaJson = $null
+if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
+    $cngMetaJson = ([ordered]@{
+        schema     = 'avdbm-cng-key-ref/v1'
+        keyName    = $cngKeyName
+        provider   = $cngProviderName
+        thumbprint = $leafThumbprint
+        role       = $role
+        batchId    = $BatchId
+    }) | ConvertTo-Json -Depth 4
+}
+
+$writeContent = {
+    if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
+        [System.IO.File]::WriteAllText($keyOrCngPath, $cngMetaJson, $utf8NoBom)
+    } else {
+        [System.IO.File]::WriteAllText($keyOrCngPath, $keyPem, $utf8NoBom)
+    }
     [System.IO.File]::WriteAllText($certPath, $signedCertPem, $utf8NoBom)
     if ($null -ne $caCertPath) {
         [System.IO.File]::WriteAllText($caCertPath, $caCertPem, $utf8NoBom)
     }
     [System.IO.File]::WriteAllText($metaPath, $metaJson, $utf8NoBom)
+}
+
+try {
+    & $writeContent
 } catch [System.UnauthorizedAccessException] {
     if ((Test-IsWindowsPlatform) -and -not (Test-IsElevatedWindows)) {
         $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -928,12 +1324,7 @@ try {
         $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $ownerAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', $inherit, $prop, 'Allow')))
         Set-DirectoryAclCompat -DirectoryPath $safeSecrets -Acl $ownerAcl
-        [System.IO.File]::WriteAllText($keyPath, $keyPem, $utf8NoBom)
-        [System.IO.File]::WriteAllText($certPath, $signedCertPem, $utf8NoBom)
-        if ($null -ne $caCertPath) {
-            [System.IO.File]::WriteAllText($caCertPath, $caCertPem, $utf8NoBom)
-        }
-        [System.IO.File]::WriteAllText($metaPath, $metaJson, $utf8NoBom)
+        & $writeContent
     } else {
         throw
     }
@@ -951,9 +1342,22 @@ try {
     UriSan            = $uriSan
     EkuOids           = $ekuOids
     TtlHours          = $leafTtlHours
+    KeyStorageMode    = $resolvedKeyStorageMode
+    KeyName           = $(if ($resolvedKeyStorageMode -ceq 'CngMachineKey') { $cngKeyName } else { $null })
+    CngMetadataPath   = $(if ($resolvedKeyStorageMode -ceq 'CngMachineKey') { $keyOrCngPath } else { $null })
     CertificatePath   = $certPath
     CaCertificatePath = $caCertPath
-    PrivateKeyPath    = $keyPath
+    PrivateKeyPath    = $(if ($resolvedKeyStorageMode -ceq 'PemFile') { $keyOrCngPath } else { $null })
     MetadataPath      = $metaPath
     KeyVaultEndpoint  = $kvBaseUri
+}
+} catch {
+    if ($cngCreated) {
+        try {
+            Invoke-EnrollCngDelete -KeyName $cngKeyName -Provider $cngProvider -OpenOptions $cngOpenOptions -Operator $CngKeyOperator
+        } catch {
+            Write-Verbose ("CNG key rollback failed: " + $_.Exception.Message)
+        }
+    }
+    throw
 }

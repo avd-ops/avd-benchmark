@@ -597,6 +597,7 @@ Describe '4. Ephemeral Per-Batch Key Vault CA & mTLS Enrollment' {
         $secretsDir = Join-Path $TestDrive 'enroll-secrets'
         $leafResult = & $enrollScript -Role 'driver' -BatchId 'b20261226-0900' -HostId 'driver-01' `
             -KeyVaultName 'kv-bm-test' -CloudProfile 'commercial' -SecretsRoot $secretsDir -PlannedCeilingHours 2.2 `
+            -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
             -ImdsTokenFetcher { return 'mock-mi-token' } `
             -CaEnrollmentClient {
                 param($CsrPem, $Role, $Token, $VaultUri)
@@ -627,6 +628,7 @@ Describe '4. Ephemeral Per-Batch Key Vault CA & mTLS Enrollment' {
             $rDir = Join-Path $TestDrive ("enroll-" + $roleSpec.Role)
             $rRes = & $enrollScript -Role $roleSpec.Role -BatchId 'b20261226-0900' -HostId "$($roleSpec.Role)-01" `
                 -KeyVaultName 'kv-bm-test' -CloudProfile 'commercial' -SecretsRoot $rDir -PlannedCeilingHours 720 `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-mi-token' } `
                 -CaEnrollmentClient {
                     param($CsrPem, $Role, $Token, $VaultUri)
@@ -684,6 +686,7 @@ Describe '4. Ephemeral Per-Batch Key Vault CA & mTLS Enrollment' {
             {
                 & $enrollScript -Role 'driver' -BatchId 'b20261226-0900' -HostId 'driver-01' `
                     -KeyVaultName 'kv-bm-test' -CloudProfile 'commercial' -SecretsRoot $dangSecLink `
+                    -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                     -ImdsTokenFetcher { return 'mock-mi-token' } -CaEnrollmentClient { param($c, $r, $t, $v) }
             } | Should -Throw '*reparse*'
         }
@@ -752,6 +755,7 @@ Describe '5. FederalAVD Guest Packaging & Automated Pool VM App' {
         $sec1 = Join-Path $TestDrive 'auto-enroll-e2e'
         $e2eRes = & $enrollHost -BatchId 'b20261226-0900' -KeyVaultName 'kv-bm-test' -HostId 'sut-01' `
             -SecretsRoot $sec1 -CloudProfile 'commercial' -PlannedCeilingHours 4 `
+            -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
             -ImdsTokenFetcher { return 'mock-mi-token' } `
             -CaEnrollmentClient {
                 param($req)
@@ -767,6 +771,7 @@ Describe '5. FederalAVD Guest Packaging & Automated Pool VM App' {
         $sec2 = Join-Path $TestDrive 'auto-enroll-cer'
         $cerRes = & $enrollHost -BatchId 'b20261226-0900' -KeyVaultName 'kv-bm-test' -HostId 'sut-02' `
             -SecretsRoot $sec2 -CloudProfile 'commercial' -PlannedCeilingHours 4 `
+            -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
             -ImdsTokenFetcher { return 'mock-mi-token' } `
             -CaEnrollmentClient {
                 param($req)
