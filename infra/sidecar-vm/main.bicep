@@ -61,6 +61,7 @@ param adminUsername string = 'bmsidecar'
 @description('SSH public key for Linux administration; password authentication is disabled.')
 param sshPublicKey string
 
+@secure()
 @description('Optional base64-encoded cloud-init customData (< 64 KiB).')
 param customDataBase64 string = ''
 

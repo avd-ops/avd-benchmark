@@ -761,12 +761,20 @@ function Invoke-DriverProvisionLocalAccount {
 
     $existing = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
     if ($null -eq $existing) {
-        $created = New-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral AVD benchmark driver session account'
-        return [string]$created.SID.Value
+        $userObj = New-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral AVD benchmark driver session account'
+    } else {
+        Set-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword $true
+        $userObj = $existing
     }
 
-    Set-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword $true
-    return [string]$existing.SID.Value
+    if (Get-Command Get-LocalGroupMember -ErrorAction SilentlyContinue) {
+        $members = @(Get-LocalGroupMember -Group 'Users' -ErrorAction SilentlyContinue)
+        $isMember = @($members | Where-Object { $_.SID -and $_.SID.Value -eq $userObj.SID.Value }).Count -gt 0
+        if (-not $isMember) {
+            Add-LocalGroupMember -Group 'Users' -Member $Username
+        }
+    }
+    return [string]$userObj.SID.Value
 }
 
 function Set-DriverWinlogonRegistry {
@@ -789,7 +797,9 @@ function Set-DriverWinlogonRegistry {
         throw "Winlogon registry key not found: $($script:WinlogonRegistryPath)"
     }
     foreach ($k in $Values.Keys) {
-        Set-ItemProperty -LiteralPath $script:WinlogonRegistryPath -Name $k -Value $Values[$k] -Force
+        $val = $Values[$k]
+        $propType = if ($val -is [int]) { 'DWord' } else { 'String' }
+        $null = New-ItemProperty -LiteralPath $script:WinlogonRegistryPath -Name $k -Value $val -PropertyType $propType -Force
     }
 }
 
@@ -1153,7 +1163,11 @@ function Invoke-DriverRegisterTask {
         }
     }
 
-    $schedAction = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument $actionArg
+    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $pwshExe -PathType Leaf)) {
+        $pwshExe = 'pwsh.exe'
+    }
+    $schedAction = New-ScheduledTaskAction -Execute $pwshExe -Argument $actionArg
     $principal = New-ScheduledTaskPrincipal -UserId $Username -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $WaitSeconds) -MultipleInstances IgnoreNew
     $null = Register-ScheduledTask -TaskName $Name -Action $schedAction -Principal $principal -Settings $settings -Force
@@ -1190,7 +1204,7 @@ switch ($Action) {
             AutoAdminLogon    = '1'
             DefaultUserName   = $LocalUsername
             DefaultDomainName = '.'
-            AutoLogonCount    = "$AutoLogonCount"
+            AutoLogonCount    = [int]$AutoLogonCount
         }
         Set-DriverWinlogonRegistry -Values $winlogonProps -Writer $RegistryWriter
         Invoke-DriverLsaSecretOperation -SecretKey 'DefaultPassword' -SecretValue $secretSecure -Writer $LsaSecretWriter
@@ -1224,7 +1238,19 @@ switch ($Action) {
 
     'Start' {
         $sessionCheck = Test-DriverInteractiveSession -ExpectedSessionsPerVm $SessionsPerDriverVm -Validator $SessionValidator
-        $scratchInfo = Invoke-DriverPrepareScratch -ScratchPath $ScratchRoot -SecretsPath $SecretsRoot -Sid $DriverSid
+        if ([string]::IsNullOrWhiteSpace($DriverSid) -or $DriverSid -notmatch '^S-1-5-(?:\d+-){2,}\d+$') {
+            throw "A valid Windows DriverSid (S-1-5-...) is required for per-SID scratch isolation."
+        }
+        $perSidDir = Assert-DriverSafePathNoReparse -Path (Join-Path $ScratchRoot $DriverSid) -Purpose 'DriverSidScratchDir'
+        if (-not (Test-Path -LiteralPath $perSidDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $perSidDir -Force | Out-Null
+            $perSidDir = Assert-DriverSafePathNoReparse -Path $perSidDir -Purpose 'DriverSidScratchDir'
+        }
+        $scratchInfo = [pscustomobject]@{
+            ScratchRoot       = $ScratchRoot
+            SecretsRoot       = $SecretsRoot
+            PerSidScratchPath = $perSidDir
+        }
         $progressFile = Get-DriverSessionProgressPath -ScratchPath $ScratchRoot -Sid $DriverSid
 
         $jobExecTarget = if (-not [string]::IsNullOrWhiteSpace($ScenarioRunnerPath)) {
@@ -1362,7 +1388,7 @@ switch ($Action) {
             AutoAdminLogon    = '1'
             DefaultUserName   = $LocalUsername
             DefaultDomainName = '.'
-            AutoLogonCount    = "$AutoLogonCount"
+            AutoLogonCount    = [int]$AutoLogonCount
         } -Writer $RegistryWriter
 
         Invoke-DriverLsaSecretOperation -SecretKey 'DefaultPassword' -SecretValue $secretSecure -Writer $LsaSecretWriter
@@ -1404,7 +1430,7 @@ switch ($Action) {
         Invoke-DriverLsaSecretOperation -SecretKey 'DefaultPassword' -Clear -Writer $LsaSecretWriter
         Set-DriverWinlogonRegistry -Values @{
             AutoAdminLogon = '0'
-            AutoLogonCount = '0'
+            AutoLogonCount = [int]0
         } -Writer $RegistryWriter
 
         if ($null -ne $TaskOperator) {

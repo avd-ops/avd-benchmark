@@ -750,13 +750,37 @@ if ($null -ne $CaEnrollmentClient) {
     } | ConvertTo-Json -Depth 4
     $rawResp = Invoke-EnrollHttp -Method 'Post' -Uri $enrollEndpoint -Headers $headers -Body $bodyJson -Requester $HttpRequester
 } else {
-    $certResp = Invoke-EnrollHttp -Method 'Get' -Uri $enrollEndpoint -Headers @{
-        Authorization = "Bearer $accessToken"
-    } -Requester $HttpRequester
-    $cerB64 = [string](Get-OptionalPropertyValue -InputObject $certResp -Name 'cer')
-    $keyId = [string](Get-OptionalPropertyValue -InputObject $certResp -Name 'kid')
+    $cerB64 = ''
+    $keyId = ''
+    $publicSecretUri = "$kvBaseUri/secrets/$CaCertificateName-public`?api-version=$EnrollmentApiVersion"
+    try {
+        $secResp = Invoke-EnrollHttp -Method 'Get' -Uri $publicSecretUri -Headers @{
+            Authorization = "Bearer $accessToken"
+        } -Requester $HttpRequester
+        $secVal = [string](Get-OptionalPropertyValue -InputObject $secResp -Name 'value')
+        if (-not [string]::IsNullOrWhiteSpace($secVal)) {
+            $parsedMeta = $secVal | ConvertFrom-Json
+            $candCer = [string](Get-OptionalPropertyValue -InputObject $parsedMeta -Name 'cer')
+            $candKid = [string](Get-OptionalPropertyValue -InputObject $parsedMeta -Name 'kid')
+            if (-not [string]::IsNullOrWhiteSpace($candCer) -and -not [string]::IsNullOrWhiteSpace($candKid)) {
+                $cerB64 = $candCer
+                $keyId = $candKid
+                $enrollEndpoint = $publicSecretUri
+            }
+        }
+    } catch {
+        # Fall back to the legacy certificate endpoint when the key-backed public CA secret is absent.
+    }
+
     if ([string]::IsNullOrWhiteSpace($cerB64) -or [string]::IsNullOrWhiteSpace($keyId)) {
-        throw "Key Vault certificate '$CaCertificateName' response missing cer or kid."
+        $certResp = Invoke-EnrollHttp -Method 'Get' -Uri $enrollEndpoint -Headers @{
+            Authorization = "Bearer $accessToken"
+        } -Requester $HttpRequester
+        $cerB64 = [string](Get-OptionalPropertyValue -InputObject $certResp -Name 'cer')
+        $keyId = [string](Get-OptionalPropertyValue -InputObject $certResp -Name 'kid')
+    }
+    if ([string]::IsNullOrWhiteSpace($cerB64) -or [string]::IsNullOrWhiteSpace($keyId)) {
+        throw "Key Vault CA '$CaCertificateName' response missing cer or kid."
     }
     $null = Test-KeyVaultKeyUri -KeyUri $keyId -ExpectedVaultUri $kvBaseUri
     $caDer = [System.Convert]::FromBase64String($cerB64)
