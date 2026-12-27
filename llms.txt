@@ -1,0 +1,47 @@
+# avd-benchmark: Active Tier 1 AVD benchmark harness and explorer
+
+> Active Tier 1 synthetic and control-plane benchmark harness, dual-ended benchmark runner, `Azure/FederalAVD` offline guest kit, and interactive Benchmark Explorer portal for Azure Virtual Desktop.
+
+Part of [avd-ops](https://avd-ops.dev/), the open toolkit for Azure Virtual Desktop. Personal community research project, provided "as is" under the MIT License without warranty of any kind, not for production use, and not affiliated with, endorsed by, or supported by the author's employer or Microsoft. Do not run active synthetic load profiles on production session hosts; cloud provisioning or host-start modes require explicit `-SandboxBatchApproval "go batch <id> $<total>"`. Output is not a production-readiness certification, compliance attestation, or security audit.
+
+## Entry points
+
+- [README](README.md): Overview, five Tier 1 benchmark profiles, four-cloud alignment, and `C25` redaction guard
+- [PowerShell harness](Invoke-AvdBenchmark.ps1): Primary Tier 1 benchmark runner (`OfflineFixture`, `ExistingHostPool`, and gated `SandboxBatch` modes)
+- [Bash harness](scripts/run-benchmark.sh): Cross-platform Bash wrapper for benchmark execution
+- [Core module](scripts/AvdBenchmark.psm1): Profile execution, `Test-AvdBenchmarkResult` `C25` schema/leak validator, and `ConvertFrom-FederalAvdHandoff`
+- [Benchmark v2 module](scripts/AvdBenchmarkV2.psm1): Dual-ended correlated benchmark engine
+- [Live benchmark module](scripts/AvdBenchmarkLive.psm1): Live lab and sandbox batch execution helpers
+- [Pinned corpus metadata](PINS.json): Pinned `avd-assess` release and SHA-256 manifest references
+- [Platform registry](platforms.json): Supported platform and target adapter metadata
+
+## Contracts and scenarios
+
+- [C25 result schema](contracts/benchmark-result.schema.json): Redacted `avd-benchmark-result/v2` contract schema
+- [Benchmark run v2 schema](contracts/benchmark-run-v2.schema.json): Dual-ended correlated benchmark run schema
+- [Benchmark batch schema](contracts/benchmark-batch.schema.json): Multi-run batch execution schema
+- [Scenario schema](contracts/scenario.schema.json): Declarative benchmark scenario definition schema
+- [Cloud profiles](contracts/cloud-profiles.json): Four-cloud profiles (`commercial`, `usgov`, `ussec`, `usnat`)
+- [FederalAVD handoff schema](contracts/federalavd-handoff.schema.json): Sanitized `ExternalAttach` deployment handoff contract
+- [Target adapter schema](contracts/target-adapter.schema.json): Target environment adapter contract
+- [User Twin config schema](contracts/user-twin-config.schema.json): Windows User Digital Twin workload configuration schema
+- [User Twin timeline schema](contracts/user-twin-timeline.schema.json): Windows User Digital Twin event timeline schema
+- [Approval schema](contracts/approval.schema.json): Sandbox batch approval gate schema
+- [Knowledge worker scenario](scenarios/knowledge-worker-multiapp.json): Multi-app knowledge-worker benchmark scenario
+- [GPU remoting UX scenario](scenarios/gpu-remoting-ux.json): GPU-accelerated remoting UX benchmark scenario
+
+## FederalAVD packaging and lab infrastructure
+
+- [FederalAVD packaging README](packaging/federalavd/README.md): Air-gapped offline artifact bundle and VM-App installation guide
+- [Offline bundle builder](packaging/federalavd/New-AvdBenchmarkOfflineBundle.ps1): Builds SHA-256-verified air-gapped staging bundles
+- [Guest installer](packaging/federalavd/Install-AvdBenchmarkGuest.ps1): ASCII-safe PowerShell 5.1+ guest install/verify/uninstall script
+- [Driver VM Bicep](infra/driver-vm/main.bicep): Hardened benchmark driver VM (`TrustedLaunch`/`ConfidentialVM`, host encryption, accelerated networking)
+- [Sidecar VM Bicep](infra/sidecar-vm/main.bicep): Benchmark sidecar VM template
+- [Guard infrastructure Bicep](infra/guard/main.bicep): Lab budget, policy, and RBAC guard template
+
+## Portal and project metadata
+
+- [Benchmark Explorer portal](site/portal/index.html): Static side-by-side SKU explorer, command generator, and `C25` validator (`avd-ops.app/benchmark/`)
+- [Portal corpus snapshot](site/portal/corpus.json): Bundled public `C25` benchmark corpus snapshot
+- [Changelog](CHANGELOG.md): Release history and merged change log
+- [License](LICENSE): MIT License
