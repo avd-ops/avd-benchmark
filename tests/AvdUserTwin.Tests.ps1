@@ -5,6 +5,7 @@ BeforeAll {
     $repoRoot = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $repoRoot 'scripts' 'twin' 'AvdUserTwin.psm1') -Force
     Import-Module (Join-Path $repoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
+    Import-Module (Join-Path $repoRoot 'scripts' 'AvdBenchmark.psm1') -Force
     $script:RepoRoot = $repoRoot
 }
 
@@ -83,9 +84,9 @@ Describe 'Test-AvdUserTwinManifestMitOnly' {
         (Test-AvdUserTwinManifestMitOnly -Manifest $withDriver -RequireWebDriver).IsValid | Should -BeTrue
     }
 
-    It 'rejects Redemption.dll, Redemption64.dll, and AutoItX binaries' {
+    It 'rejects Redemption.dll, Redemption64.dll, Interop.Redemption.dll, Interop.AutoItX3Lib.dll, and AutoItX binaries' {
         $digest = 'b' * 64
-        foreach ($badFile in @('lib/Redemption.dll', 'lib/Redemption64.dll', 'bin/AutoItX3_x64.dll')) {
+        foreach ($badFile in @('lib/Redemption.dll', 'lib/Redemption64.dll', 'lib/Interop.Redemption.dll', 'lib/Interop.AutoItX3Lib.dll', 'bin/AutoItX3_x64.dll')) {
             $m = [pscustomobject]@{
                 files = @(
                     [pscustomobject]@{ path = $badFile; sha256 = $digest }
@@ -95,6 +96,296 @@ Describe 'Test-AvdUserTwinManifestMitOnly' {
             $res.IsValid | Should -BeFalse
             ($res.Errors -join ' ') | Should -Match 'Non-OSS binary disallowed'
         }
+    }
+}
+
+Describe 'ConvertTo-AvdUserTwinMitOnlyCsproj' {
+    BeforeAll {
+        $script:SampleCsproj = @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net11.0-windows</TargetFrameworks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommandLineParser" Version="2.9.1" />
+    <PackageReference Include="Selenium.WebDriver" Version="4.49.0" />
+    <PackageReference Include="Microsoft.Office.Interop.Outlook" Version="15.0.4797.1004">
+      <EmbedInteropTypes>true</EmbedInteropTypes>
+    </PackageReference>
+    <PackageReference Include="AutoItX.Dotnet.Latest">
+      <Version>3.3.16.1</Version>
+    </PackageReference>
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Interop.Redemption">
+      <HintPath>lib\Interop.Redemption.dll</HintPath>
+      <EmbedInteropTypes>True</EmbedInteropTypes>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Interop.AutoItX3Lib">
+      <HintPath>lib\Interop.AutoItX3Lib.dll</HintPath>
+      <EmbedInteropTypes>True</EmbedInteropTypes>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="config\application.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <Content Include="lib\Redemption.dll">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <Content Include="lib\Redemption64.dll">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+</Project>
+'@
+    }
+
+    It 'strips non-OSS packages, references, and DLL content while preserving MIT packages and OutlookHelper.cs' {
+        $res = ConvertTo-AvdUserTwinMitOnlyCsproj -CsprojXml $script:SampleCsproj
+        $res.RemovedPackages | Should -Contain 'AutoItX.Dotnet.Latest'
+        $res.RemovedPackages | Should -Contain 'Microsoft.Office.Interop.Outlook'
+        $res.RemovedReferences | Should -Contain 'Interop.Redemption'
+        $res.RemovedReferences | Should -Contain 'Interop.AutoItX3Lib'
+        $res.RemovedContent | Should -Contain 'lib\Redemption.dll'
+        $res.RemovedContent | Should -Contain 'lib\Redemption64.dll'
+        $res.ExcludedCompileFiles | Should -Contain 'Handlers\Outlook.cs'
+        $res.ExcludedCompileFiles | Should -Contain 'Handlers\Outlookv2.cs'
+        $res.ExcludedCompileFiles | Should -Contain 'Handlers\Rdp.cs'
+        $res.ExcludedCompileFiles | Should -Contain 'Infrastructure\Email\RedemptionLoader.cs'
+        $res.ExcludedCompileFiles | Should -Contain 'Infrastructure\Email\EmailContent.cs'
+        $res.ExcludedCompileFiles | Should -Not -Contain 'Handlers\OutlookHelper.cs'
+        $res.CsprojXml | Should -Match 'CommandLineParser'
+        $res.CsprojXml | Should -Match 'Selenium\.WebDriver'
+        $res.CsprojXml | Should -Not -Match 'Redemption\.dll'
+        $res.CsprojXml | Should -Not -Match 'Redemption64\.dll'
+        $res.CsprojXml | Should -Not -Match 'AutoItX\.Dotnet'
+        $res.CsprojXml | Should -Not -Match 'OutlookHelper\.cs'
+    }
+}
+
+Describe 'Build-AvdUserTwinGhosts.ps1' {
+    BeforeAll {
+        $script:BuildScript = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'Build-AvdUserTwinGhosts.ps1'
+        $script:SampleCsproj = @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="CommandLineParser" Version="2.9.1" />
+    <PackageReference Include="Microsoft.Office.Interop.Outlook" Version="15.0.4797.1004" />
+    <PackageReference Include="AutoItX.Dotnet.Latest" Version="3.3.16.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Interop.Redemption"><HintPath>lib\Interop.Redemption.dll</HintPath></Reference>
+    <Reference Include="Interop.AutoItX3Lib"><HintPath>lib\Interop.AutoItX3Lib.dll</HintPath></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="lib\Redemption.dll" />
+    <Content Include="lib\Redemption64.dll" />
+  </ItemGroup>
+</Project>
+'@
+        function New-FakeGhostsSource {
+            param([string]$Root, [string]$LicenseBody = "MIT License`nCopyright Example")
+            $clientDir = Join-Path $Root 'src\Ghosts.Client.Universal'
+            $libDir = Join-Path $clientDir 'lib'
+            New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $Root 'LICENSE.md') -Value $LicenseBody -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $clientDir 'Ghosts.Client.Universal.csproj') -Value $script:SampleCsproj -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $libDir 'Redemption.dll') -Value 'non-oss' -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $libDir 'Redemption64.dll') -Value 'non-oss' -Encoding ascii
+        }
+    }
+
+    It 'supports -DryRunTrimOnly without mutating source directory or invoking dotnet' {
+        $fakeSrc = Join-Path $TestDrive 'ghosts-dryrun-src'
+        $dryOut = Join-Path $TestDrive 'ghosts-dryrun-out'
+        New-FakeGhostsSource -Root $fakeSrc
+
+        $res = & $script:BuildScript -SourceDirectory $fakeSrc -OutputPath $dryOut -DryRunTrimOnly
+        $res.LicenseVerified | Should -BeTrue
+        $res.BuildProfile | Should -Be 'mit-only'
+        Test-Path -LiteralPath $res.TrimmedCsprojPath | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $fakeSrc 'src\Ghosts.Client.Universal\lib\Redemption64.dll') | Should -BeTrue
+    }
+
+    It 'stages offline application.json, upstream license, and MIT-only manifest via mocked DotnetExecutor' {
+        $fakeSrc = Join-Path $TestDrive 'ghosts-build-src'
+        $buildOut = Join-Path $TestDrive 'ghosts-build-out'
+        New-FakeGhostsSource -Root $fakeSrc
+
+        $mockDotnet = {
+            param($proj, $pubDir, $tfm, $rid, $cfg)
+            $null = $proj; $null = $tfm; $null = $rid; $null = $cfg
+            $cfgDir = Join-Path $pubDir 'config'
+            New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $pubDir 'ghosts.exe') -Value 'fake-binary' -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $cfgDir 'application.json') -Value '{"Sockets":{"IsEnabled":true}}' -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $cfgDir 'application.example.yaml') -Value 'stale' -Encoding ascii
+        }
+
+        $res = & $script:BuildScript -SourceDirectory $fakeSrc -OutputPath $buildOut -DotnetExecutor $mockDotnet
+        $res.BuildProfile | Should -Be 'mit-only'
+        Test-Path -LiteralPath (Join-Path $buildOut 'UPSTREAM-GHOSTS-LICENSE.md') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $buildOut 'config\application.example.yaml') | Should -BeFalse
+
+        $stagedCfg = Get-Content -LiteralPath (Join-Path $buildOut 'config\application.json') -Raw | ConvertFrom-Json
+        (Test-AvdUserTwinConfig -Config $stagedCfg).IsValid | Should -BeTrue
+
+        $manifest = Get-Content -LiteralPath $res.ManifestPath -Raw | ConvertFrom-Json
+        (Test-AvdUserTwinManifestMitOnly -Manifest $manifest).IsValid | Should -BeTrue
+    }
+
+    It 'fails closed when non-OSS DLL leaks into publish output or LICENSE.md is not MIT' {
+        $badSrc = Join-Path $TestDrive 'ghosts-bad-license'
+        New-FakeGhostsSource -Root $badSrc -LicenseBody 'Proprietary License'
+        { & $script:BuildScript -SourceDirectory $badSrc -OutputPath (Join-Path $TestDrive 'bad-lic-out') -DryRunTrimOnly } | Should -Throw '*MIT License*'
+
+        $leakSrc = Join-Path $TestDrive 'ghosts-leak-src'
+        $leakOut = Join-Path $TestDrive 'ghosts-leak-out'
+        New-FakeGhostsSource -Root $leakSrc
+        $leakDotnet = {
+            param($proj, $pubDir, $tfm, $rid, $cfg)
+            $null = $proj; $null = $tfm; $null = $rid; $null = $cfg
+            Set-Content -LiteralPath (Join-Path $pubDir 'ghosts.exe') -Value 'fake-binary' -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $pubDir 'AutoItX3_x64.dll') -Value 'leaked' -Encoding ascii
+        }
+        { & $script:BuildScript -SourceDirectory $leakSrc -OutputPath $leakOut -DotnetExecutor $leakDotnet } | Should -Throw '*non-OSS binary leaked*'
+        Test-Path -LiteralPath $leakOut | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-AvdUserTwinWorkload.ps1' {
+    BeforeAll {
+        $script:WorkloadScript = Join-Path $script:RepoRoot 'scripts' 'twin' 'Invoke-AvdUserTwinWorkload.ps1'
+        $script:MockPerfSampler = {
+            param($Paths)
+            $null = $Paths
+            return @(
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = 18.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 22.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = 24.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 28.0 }
+            )
+        }
+    }
+
+    It 'runs deterministic OneShot steps without browsers, records right-censored timeouts, and round-trips through C25 v2' {
+        $scratch = Join-Path $TestDrive 'twin-scratch-oneshot'
+        $outJson = Join-Path $TestDrive 'twin-out\measured.json'
+        $state = @{
+            StepCallIndex = 0
+            SeenHandlers  = [System.Collections.Generic.List[string]]::new()
+        }
+
+        $mockStep = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $timeoutSec; $null = $workDir; $null = $stopFile
+            $state.StepCallIndex++
+            $hIdx = [array]::IndexOf($argList, '--handle')
+            if ($hIdx -ge 0) { $state.SeenHandlers.Add([string]$argList[$hIdx + 1]) }
+            if ($state.StepCallIndex -eq 3) {
+                return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; StdinClosed = $true; DurationMs = 30005.0; Stdout = ''; Stderr = ''; JobObjectUsed = $true }
+            }
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; StdinClosed = $true; DurationMs = (100.0 * $state.StepCallIndex); Stdout = '{"success":true}'; Stderr = ''; JobObjectUsed = $true }
+        }.GetNewClosure()
+
+        $measured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'medium' `
+            -ExecutionMode 'OneShot' `
+            -SessionSid 'S-1-5-21-1000-2000-3000-5001' `
+            -ScratchRoot $scratch `
+            -StepCount 5 `
+            -Seed 123 `
+            -StepTimeoutSec 30 `
+            -PerfMonSampleCount 2 `
+            -PerfMonSampleIntervalMs 100 `
+            -SampleHostsCount 1 `
+            -SampleSessionsCount 2 `
+            -OutputPath $outJson `
+            -StepExecutor $mockStep `
+            -PerfMonSampler $script:MockPerfSampler `
+            -CleanupScratch
+
+        $state.SeenHandlers.Count | Should -Be 5
+        $state.SeenHandlers | Should -Not -Contain 'browseredge'
+        $measured.metrics.actionLatencyMs.n | Should -Be 5
+        $measured.metrics.actionLatencyMs.censoredCount | Should -Be 1
+        $measured.metrics.actionLatencyMs.censoredLowerBound | Should -Be 30000
+        $measured.metrics.actionLatencyMs.stepTimeoutSec | Should -Be 30
+        $measured.metrics.stepSuccessRatePct | Should -Be 80.0
+        $measured.metrics.stepTimeoutRatePct | Should -Be 20.0
+        $measured.metrics.inputDelayMs.n | Should -Be 2
+        $measured.extensions.generator.kind | Should -Be 'user-twin'
+        $measured.telemetryIntegrity.allLogsUsed | Should -BeTrue
+        $measured.gate | Should -Be 'warn'
+
+        $rawOut = Get-Content -LiteralPath $outJson -Raw
+        $rawOut | Should -Not -Match 'S-1-5-21'
+        Test-Path -LiteralPath (Join-Path $scratch 'S-1-5-21-1000-2000-3000-5001') | Should -BeFalse
+
+        $c25 = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'multisession-density' `
+            -Mode 'SandboxBatch' `
+            -SandboxBatchApproval 'go batch twin-test $1.00' `
+            -MeasuredDataPath $outJson
+
+        $val = Test-AvdBenchmarkResult -InputObject $c25
+        $val.IsValid | Should -BeTrue -Because ($val.Errors -join '; ')
+        $c25.extensions.generator.kind | Should -Be 'user-twin'
+        $c25.profile.manifestCommit | Should -Be '5f630d870c1759727d8d20e44ecc7d0e34e9236c'
+        $c25.telemetryIntegrity.dailyCapTruncated | Should -BeFalse
+        $c25.metrics.actionLatencyMs.censoredCount | Should -Be 1
+    }
+
+    It 'rejects -AllowBrowserHandlers without -BrowserPreflightPassed' {
+        { & $script:WorkloadScript `
+            -Persona 'light' `
+            -AllowBrowserHandlers `
+            -OutputPath (Join-Path $TestDrive 'no-preflight.json') `
+            -StepExecutor { param($a,$b,$c,$d,$e) [pscustomobject]@{ ExitCode = 0; TimedOut = $false; DurationMs = 10; Stdout = ''; Stderr = '' } } `
+            -PerfMonSampler $script:MockPerfSampler
+        } | Should -Throw '*BrowserPreflightPassed*'
+    }
+
+    It 'stages config, timeline, and stop.txt in Timeline mode and cleans scratch on -CleanupScratch' {
+        $scratch = Join-Path $TestDrive 'twin-scratch-tl'
+        $outJson = Join-Path $TestDrive 'twin-out-tl\measured.json'
+        $obs = @{
+            StopExists = $false
+            CfgExists  = $false
+        }
+
+        $mockTl = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $argList; $null = $timeoutSec
+            $obs.StopExists = (Test-Path -LiteralPath $stopFile -PathType Leaf)
+            $obs.CfgExists = (Test-Path -LiteralPath (Join-Path $workDir 'config\application.json') -PathType Leaf)
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; StdinClosed = $true; DurationMs = 1500.0; Stdout = ''; Stderr = ''; JobObjectUsed = $true }
+        }.GetNewClosure()
+
+        $measured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'light' `
+            -ExecutionMode 'Timeline' `
+            -SessionSid 'session-tl-01' `
+            -ScratchRoot $scratch `
+            -RunDurationSec 15 `
+            -PerfMonSampleCount 2 `
+            -PerfMonSampleIntervalMs 100 `
+            -OutputPath $outJson `
+            -StepExecutor $mockTl `
+            -PerfMonSampler $script:MockPerfSampler `
+            -CleanupScratch
+
+        $obs.StopExists | Should -BeTrue
+        $obs.CfgExists | Should -BeTrue
+        $measured.metrics.actionLatencyMs.n | Should -Be 1
+        $measured.metrics.actionLatencyMs.censoredCount | Should -Be 0
+        $measured.gate | Should -Be 'pass'
+        Test-Path -LiteralPath (Join-Path $scratch 'session-tl-01') | Should -BeFalse
     }
 }
 
@@ -131,6 +422,7 @@ Describe 'Install-AvdBenchmarkGuest.ps1 & New-AvdBenchmarkOfflineBundle.ps1' {
         $bundleDir = Join-Path $TestDrive 'twin-bundle'
         $out = & $script:BundlerPath -OutputPath $bundleDir -IncludeUserTwinTemplates
         $out.FileCount | Should -BeGreaterOrEqual 11
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
         $prov = Test-AvdV2ManifestProvenance -RootPath $bundleDir -ManifestPath $out.ManifestPath
         $prov.IsValid | Should -BeTrue -Because ($prov.Errors -join '; ')
 

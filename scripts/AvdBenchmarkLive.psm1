@@ -971,6 +971,53 @@ function Import-AvdMeasuredData {
             if ($obj.ContainsKey('sampleSessionsCount')) { $result['sampleSessionsCount'] = [int]$obj['sampleSessionsCount'] }
             if ($obj.ContainsKey('windowHours')) { $result['windowHours'] = [double]$obj['windowHours'] }
             if ($obj.ContainsKey('claims')) { $result['claims'] = @($obj['claims']) }
+            if ($obj.ContainsKey('manifestCommit') -and $null -ne $obj['manifestCommit']) {
+                $mc = [string]$obj['manifestCommit']
+                if ($mc -cnotmatch '^[0-9a-f]{40}$') {
+                    throw "Invalid manifestCommit in measured JSON input: expected 40-char lowercase hex SHA (got '$mc')."
+                }
+                $result['manifestCommit'] = $mc
+            }
+            if ($obj.ContainsKey('workloadClass') -and $null -ne $obj['workloadClass']) {
+                $wc = [string]$obj['workloadClass']
+                if (@('light', 'medium', 'heavy', 'power') -notcontains $wc) {
+                    throw "Invalid workloadClass in measured JSON input: '$wc'."
+                }
+                $result['workloadClass'] = $wc
+            }
+            if ($obj.ContainsKey('extensions') -and $obj['extensions'] -is [System.Collections.IDictionary]) {
+                $cleanExtensions = [ordered]@{}
+                if ($obj['extensions'].Contains('generator') -and $obj['extensions']['generator'] -is [System.Collections.IDictionary]) {
+                    $genIn = $obj['extensions']['generator']
+                    $genKind = if ($genIn.Contains('kind')) { [string]$genIn['kind'] } else { '' }
+                    if (@('native', 'euc-score-byo', 'user-twin') -notcontains $genKind) {
+                        throw "Invalid extensions.generator.kind in measured JSON input: '$genKind'."
+                    }
+                    $cleanGen = [ordered]@{ kind = $genKind }
+                    foreach ($gk in @('version', 'persona', 'licenseSelfDeclared', 'exportSha256')) {
+                        if ($genIn.Contains($gk) -and $null -ne $genIn[$gk]) {
+                            $cleanGen[$gk] = [string]$genIn[$gk]
+                        }
+                    }
+                    $cleanExtensions['generator'] = $cleanGen
+                }
+                if ($cleanExtensions.Count -gt 0) {
+                    $result['extensions'] = $cleanExtensions
+                }
+            }
+            if ($obj.ContainsKey('telemetryIntegrity') -and $obj['telemetryIntegrity'] -is [System.Collections.IDictionary]) {
+                $ti = $obj['telemetryIntegrity']
+                foreach ($reqTiKey in @('dailyCapTruncated', 'ingestionFlushComplete', 'allLogsUsed')) {
+                    if (-not $ti.Contains($reqTiKey) -or ($ti[$reqTiKey] -isnot [bool])) {
+                        throw "telemetryIntegrity.$reqTiKey in measured JSON input must be a boolean."
+                    }
+                }
+                $result['telemetryIntegrity'] = [ordered]@{
+                    dailyCapTruncated      = [bool]$ti['dailyCapTruncated']
+                    ingestionFlushComplete = [bool]$ti['ingestionFlushComplete']
+                    allLogsUsed            = [bool]$ti['allLogsUsed']
+                }
+            }
             return $result
         }
 
