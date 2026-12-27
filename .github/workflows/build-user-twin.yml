@@ -82,24 +82,30 @@ jobs:
             throw "Test-AvdUserTwinManifestMitOnly failed: $($mit.Errors -join '; ')"
           }
 
-          $ghostsExe = Join-Path $bundleRoot 'twin\ghosts.exe'
-          $twinWorkDir = Join-Path $bundleRoot 'twin'
-          $verRes = Invoke-AvdUserTwinWatchdog -FilePath $ghostsExe -ArgumentList @('--version') -TimeoutSeconds 30 -WorkingDirectory $twinWorkDir
-          if ($verRes.TimedOut -or $verRes.ExitCode -ne 0 -or $verRes.Stdout -notmatch '9\.9\.2') {
-            throw "ghosts.exe --version smoke test failed (exit=$($verRes.ExitCode), timedOut=$($verRes.TimedOut), stderr=$($verRes.Stderr), stdout=$($verRes.Stdout))"
-          }
+          $smokeDir = Join-Path (Get-Location).Path 'out/smoke-twin'
+          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          Copy-Item -LiteralPath (Join-Path $bundleRoot 'twin') -Destination $smokeDir -Recurse -Force
+          try {
+            $ghostsExe = Join-Path $smokeDir 'ghosts.exe'
+            $verRes = Invoke-AvdUserTwinWatchdog -FilePath $ghostsExe -ArgumentList @('--version') -TimeoutSeconds 30 -WorkingDirectory $smokeDir
+            if ($verRes.TimedOut -or $verRes.ExitCode -ne 0 -or $verRes.Stdout -notmatch '9\.9\.2') {
+              throw "ghosts.exe --version smoke test failed (exit=$($verRes.ExitCode), timedOut=$($verRes.TimedOut), stderr=$($verRes.Stderr), stdout=$($verRes.Stdout))"
+            }
 
-          $psRes = Invoke-AvdUserTwinWatchdog `
-            -FilePath $ghostsExe `
-            -ArgumentList @('--handle', 'powershell', '--command', 'Write-Output TWIN_CI_OK', '--json') `
-            -TimeoutSeconds 30 `
-            -WorkingDirectory $twinWorkDir
-          if ($psRes.TimedOut -or $psRes.ExitCode -ne 0) {
-            throw "ghosts.exe one-shot smoke test failed (exit=$($psRes.ExitCode), timedOut=$($psRes.TimedOut), stderr=$($psRes.Stderr), stdout=$($psRes.Stdout))"
-          }
-          $psJson = $psRes.Stdout | ConvertFrom-Json
-          if ($psJson.success -ne $true) {
-            throw "ghosts.exe one-shot JSON did not report success=true: $($psRes.Stdout)"
+            $psRes = Invoke-AvdUserTwinWatchdog `
+              -FilePath $ghostsExe `
+              -ArgumentList @('--handle', 'powershell', '--command', 'Write-Output TWIN_CI_OK', '--json') `
+              -TimeoutSeconds 30 `
+              -WorkingDirectory $smokeDir
+            if ($psRes.TimedOut -or $psRes.ExitCode -ne 0) {
+              throw "ghosts.exe one-shot smoke test failed (exit=$($psRes.ExitCode), timedOut=$($psRes.TimedOut), stderr=$($psRes.Stderr), stdout=$($psRes.Stdout))"
+            }
+            $psJson = $psRes.Stdout | ConvertFrom-Json
+            if ($psJson.success -ne $true) {
+              throw "ghosts.exe one-shot JSON did not report success=true: $($psRes.Stdout)"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force -ErrorAction SilentlyContinue }
           }
           Write-Output 'PASS bundle verify, manifest provenance, MIT-only check, and ghosts.exe smoke tests.'
 
