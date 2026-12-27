@@ -19,7 +19,7 @@
     Allows operator-supplied Redemption.dll or Redemption64.dll in AdditionalBinaryPaths for licensed external labs only.
 .PARAMETER TwinBinaryDirectory
     Optional directory containing a trimmed MIT-only Ghosts.Client.Universal publish tree to stage under twin/ in the bundle.
-    Skips root manifest.sha256.json and enforces the 64-character relative path limit required by Test-AvdV2ManifestProvenance.
+    Skips root manifest.sha256.json and enforces the 128-character relative path limit required by Test-AvdV2ManifestProvenance.
 .PARAMETER WebDriverPath
     Optional path to a pre-staged msedgedriver.exe or chromedriver.exe binary staged directly under twin/ beside ghosts.exe.
 .PARAMETER ExpectedWebDriverSha256
@@ -149,8 +149,8 @@ if (-not [string]::IsNullOrWhiteSpace($TwinBinaryDirectory)) {
                 throw "Proprietary binary disallowed in MIT-only TwinBinaryDirectory: $innerRel (use -AllowExternalByoRedemption only for licensed external labs)"
             }
             $bundleRel = "twin/$innerRel"
-            if ($bundleRel -notmatch '^[A-Za-z0-9._/-]{1,64}$') {
-                throw "Twin bundle relative path exceeds 64-character or character-set limit: $bundleRel"
+            if ($bundleRel -notmatch '^[A-Za-z0-9._/-]{1,128}$') {
+                throw "Twin bundle relative path exceeds 128-character or character-set limit: $bundleRel"
             }
             $copyMap += @{ Src = $child.FullName; Rel = $bundleRel }
         }
@@ -186,8 +186,8 @@ if (-not [string]::IsNullOrWhiteSpace($WebDriverPath)) {
         }
     }
     $wdRel = "twin/$wdLeaf"
-    if ($wdRel -notmatch '^[A-Za-z0-9._/-]{1,64}$') {
-        throw "WebDriver bundle relative path exceeds 64-character limit: $wdRel"
+    if ($wdRel -notmatch '^[A-Za-z0-9._/-]{1,128}$') {
+        throw "WebDriver bundle relative path exceeds 128-character limit: $wdRel"
     }
     $copyMap = @($copyMap | Where-Object { $_.Rel -ine $wdRel })
     $copyMap += @{ Src = $wdItem.FullName; Rel = $wdRel }

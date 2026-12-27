@@ -21,6 +21,17 @@ Describe 'Test-AvdV2ScratchSubpath' {
         Test-AvdV2ScratchSubpath -Subpath '\\server\share' | Should -BeFalse
         Test-AvdV2ScratchSubpath -Subpath '/etc/passwd' | Should -BeFalse
         Test-AvdV2ScratchSubpath -Subpath 'bad space/dir' | Should -BeFalse
+        Test-AvdV2ScratchSubpath -Subpath ('a' * 65) | Should -BeFalse
+    }
+}
+
+Describe 'Test-AvdV2ManifestPath' {
+    It 'accepts 67-char .NET 11 manifest paths while rejecting over-128-char and unsafe paths' {
+        Test-AvdV2ManifestPath -RelativePath 'twin/Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions.dll' | Should -BeTrue
+        Test-AvdV2ManifestPath -RelativePath ('a' * 128) | Should -BeTrue
+        Test-AvdV2ManifestPath -RelativePath ('a' * 129) | Should -BeFalse
+        Test-AvdV2ManifestPath -RelativePath '..\escape.dll' | Should -BeFalse
+        Test-AvdV2ManifestPath -RelativePath 'twin/bad space.dll' | Should -BeFalse
     }
 }
 

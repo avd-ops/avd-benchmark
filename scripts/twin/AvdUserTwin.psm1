@@ -583,9 +583,10 @@ function ConvertTo-AvdUserTwinMitOnlyCsproj {
         Transforms a Ghosts.Client.Universal.csproj XML document into an MIT-only build profile.
     .DESCRIPTION
         Removes non-OSS PackageReference, Reference, and Content/None entries for Outlook Redemption,
-        Microsoft.Office.Interop.Outlook, and AutoItX, and adds Compile Remove exclusions for the five
+        Microsoft.Office.Interop.Outlook, and AutoItX, and adds Compile Remove exclusions for the four
         non-OSS-dependent source files verified against cmu-sei/GHOSTS@5f630d87. Leaves OutlookHelper.cs
-        intact because BrowserBase.cs references it with zero non-OSS dependencies. Fails closed if
+        (referenced by BrowserBase.cs) and EmailContent.cs (stripped via ConvertTo-AvdUserTwinMitOnlyEmailContent)
+        intact because they carry zero non-OSS dependencies once CreateReply is removed. Fails closed if
         any Redemption or AutoItX token remains in the transformed XML.
     .PARAMETER CsprojXml
         Raw XML content of upstream src/Ghosts.Client.Universal/Ghosts.Client.Universal.csproj.
@@ -663,8 +664,7 @@ function ConvertTo-AvdUserTwinMitOnlyCsproj {
         'Handlers\Outlook.cs',
         'Handlers\Outlookv2.cs',
         'Handlers\Rdp.cs',
-        'Infrastructure\Email\RedemptionLoader.cs',
-        'Infrastructure\Email\EmailContent.cs'
+        'Infrastructure\Email\RedemptionLoader.cs'
     )
 
     $existingExcl = $doc.SelectSingleNode("/Project/ItemGroup[@Label='AvdBenchmarkMitOnlyExclusions']")
@@ -712,6 +712,159 @@ function ConvertTo-AvdUserTwinMitOnlyCsproj {
         RemovedReferences    = @($removedReferences)
         RemovedContent       = @($removedContent)
         ExcludedCompileFiles = $excludedCompileFiles
+    }
+}
+
+function ConvertTo-AvdUserTwinMitOnlyEmailContent {
+    <#
+    .SYNOPSIS
+        Strips the non-OSS EmailReplyManager.CreateReply method from Infrastructure\Email\EmailContent.cs.
+    .DESCRIPTION
+        EmailConfiguration.cs and OutlookHelper.cs depend on EmailContentManager and EmailReplyManager
+        from Infrastructure\Email\EmailContent.cs, while only CreateReply references Outlook Interop
+        and RedemptionLoader (and is only called by the excluded Handlers\Outlookv2.cs). Removes the
+        CreateReply method block using balanced brace scanning that skips strings and comments, then
+        fails closed if any Redemption or Microsoft.Office.Interop.Outlook reference remains.
+    .PARAMETER SourceCode
+        Raw C# source text of upstream src/Ghosts.Client.Universal/Infrastructure/Email/EmailContent.cs.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SourceCode
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SourceCode)) {
+        throw 'SourceCode must not be empty.'
+    }
+
+    $sigPattern = '(?m)^[ \t]*public[ \t]+Microsoft\.Office\.Interop\.Outlook\.MailItem[ \t]+CreateReply[ \t]*\('
+    $match = [regex]::Match($SourceCode, $sigPattern)
+    if (-not $match.Success) {
+        throw 'Could not locate EmailReplyManager.CreateReply signature in EmailContent.cs.'
+    }
+
+    $openBraceIdx = $SourceCode.IndexOf('{', $match.Index + $match.Length)
+    if ($openBraceIdx -lt 0) {
+        throw 'Could not locate opening brace for EmailReplyManager.CreateReply in EmailContent.cs.'
+    }
+
+    $len = $SourceCode.Length
+    $depth = 0
+    $i = $openBraceIdx
+    $inLineComment = $false
+    $inBlockComment = $false
+    $inString = $false
+    $inVerbatimString = $false
+    $inChar = $false
+    $closeBraceIdx = -1
+
+    while ($i -lt $len) {
+        $ch = $SourceCode[$i]
+        $next = if ($i + 1 -lt $len) { $SourceCode[$i + 1] } else { [char]0 }
+
+        if ($inLineComment) {
+            if ($ch -eq "`n") { $inLineComment = $false }
+            $i++
+            continue
+        }
+        if ($inBlockComment) {
+            if ($ch -eq '*' -and $next -eq '/') {
+                $inBlockComment = $false
+                $i += 2
+                continue
+            }
+            $i++
+            continue
+        }
+        if ($inVerbatimString) {
+            if ($ch -eq '"') {
+                if ($next -eq '"') {
+                    $i += 2
+                    continue
+                }
+                $inVerbatimString = $false
+            }
+            $i++
+            continue
+        }
+        if ($inString) {
+            if ($ch -eq '\') {
+                $i += 2
+                continue
+            }
+            if ($ch -eq '"') { $inString = $false }
+            $i++
+            continue
+        }
+        if ($inChar) {
+            if ($ch -eq '\') {
+                $i += 2
+                continue
+            }
+            if ($ch -eq "'") { $inChar = $false }
+            $i++
+            continue
+        }
+
+        if ($ch -eq '/' -and $next -eq '/') {
+            $inLineComment = $true
+            $i += 2
+            continue
+        }
+        if ($ch -eq '/' -and $next -eq '*') {
+            $inBlockComment = $true
+            $i += 2
+            continue
+        }
+        if ($ch -eq '@' -and $next -eq '"') {
+            $inVerbatimString = $true
+            $i += 2
+            continue
+        }
+        if ($ch -eq '"') {
+            $inString = $true
+            $i++
+            continue
+        }
+        if ($ch -eq "'") {
+            $inChar = $true
+            $i++
+            continue
+        }
+
+        if ($ch -eq '{') {
+            $depth++
+        } elseif ($ch -eq '}') {
+            $depth--
+            if ($depth -eq 0) {
+                $closeBraceIdx = $i
+                break
+            }
+        }
+        $i++
+    }
+
+    if ($closeBraceIdx -lt 0) {
+        throw 'Unbalanced braces while scanning EmailReplyManager.CreateReply in EmailContent.cs.'
+    }
+
+    $removeEnd = $closeBraceIdx + 1
+    if ($removeEnd -lt $len -and $SourceCode[$removeEnd] -eq "`r") { $removeEnd++ }
+    if ($removeEnd -lt $len -and $SourceCode[$removeEnd] -eq "`n") { $removeEnd++ }
+    # Remove one optional trailing blank line left between CreateReply and the next member.
+    $after = $removeEnd
+    if ($after -lt $len -and $SourceCode[$after] -eq "`r") { $after++ }
+    if ($after -lt $len -and $SourceCode[$after] -eq "`n") { $removeEnd = $after + 1 }
+
+    $trimmed = $SourceCode.Remove($match.Index, $removeEnd - $match.Index)
+    if ($trimmed -match '(?i)(redemption|microsoft\.office\.interop\.outlook)') {
+        throw 'MIT-only EmailContent.cs transform failed closed: residual Redemption or Outlook Interop reference remains.'
+    }
+
+    return [pscustomobject]@{
+        SourceCode     = $trimmed
+        RemovedMethods = @('EmailReplyManager.CreateReply')
     }
 }
 
@@ -823,6 +976,7 @@ Export-ModuleMember -Function @(
     'Test-AvdUserTwinManifestMitOnly',
     'Test-AvdUserTwinWebDriverStaging',
     'ConvertTo-AvdUserTwinMitOnlyCsproj',
+    'ConvertTo-AvdUserTwinMitOnlyEmailContent',
     'Resolve-AvdUserTwinPaths',
     'Invoke-AvdUserTwinWatchdog'
 )

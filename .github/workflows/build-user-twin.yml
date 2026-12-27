@@ -1,0 +1,302 @@
+name: Build User Twin Bundle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/federalavd/Build-AvdUserTwinGhosts.ps1'
+      - 'packaging/federalavd/New-AvdBenchmarkOfflineBundle.ps1'
+      - 'scripts/twin/**'
+      - 'templates/user-twin/**'
+      - 'scripts/ci/verify_user_twin_bundle.py'
+      - '.github/workflows/build-user-twin.yml'
+  pull_request:
+    paths:
+      - 'packaging/federalavd/Build-AvdUserTwinGhosts.ps1'
+      - 'packaging/federalavd/New-AvdBenchmarkOfflineBundle.ps1'
+      - 'scripts/twin/**'
+      - 'templates/user-twin/**'
+      - 'scripts/ci/verify_user_twin_bundle.py'
+      - '.github/workflows/build-user-twin.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-user-twin-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      bundle_zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Build MIT-only Ghosts.Client.Universal (win-x64)
+        shell: pwsh
+        run: |
+          .\packaging\federalavd\Build-AvdUserTwinGhosts.ps1 -OutputPath out/ghosts-mit-only
+
+      - name: Package offline bundle
+        shell: pwsh
+        run: |
+          .\packaging\federalavd\New-AvdBenchmarkOfflineBundle.ps1 `
+            -OutputPath out/offline-bundle `
+            -IncludeUserTwinTemplates `
+            -TwinBinaryDirectory out/ghosts-mit-only
+
+      - name: Run bundle and binary self-tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verifyOut = .\packaging\federalavd\Install-AvdBenchmarkGuest.ps1 -Action Verify -SourcePath out/offline-bundle
+          if ($verifyOut -ne 'VERIFIED') {
+            throw "Install-AvdBenchmarkGuest.ps1 -Action Verify returned '$verifyOut'"
+          }
+
+          Import-Module .\scripts\AvdBenchmarkV2.psm1 -Force
+          Import-Module .\scripts\twin\AvdUserTwin.psm1 -Force
+          $bundleRoot = (Resolve-Path -LiteralPath 'out/offline-bundle').Path
+          $manifestPath = Join-Path $bundleRoot 'manifest.sha256.json'
+
+          $prov = Test-AvdV2ManifestProvenance -RootPath $bundleRoot -ManifestPath $manifestPath
+          if (-not $prov.IsValid) {
+            throw "Test-AvdV2ManifestProvenance failed: $($prov.Errors -join '; ')"
+          }
+          $manifestObj = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $mit = Test-AvdUserTwinManifestMitOnly -Manifest $manifestObj
+          if (-not $mit.IsValid) {
+            throw "Test-AvdUserTwinManifestMitOnly failed: $($mit.Errors -join '; ')"
+          }
+
+          $smokeDir = Join-Path (Get-Location).Path 'out/smoke-twin'
+          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          Copy-Item -LiteralPath (Join-Path $bundleRoot 'twin') -Destination $smokeDir -Recurse -Force
+          try {
+            $ghostsExe = Join-Path $smokeDir 'ghosts.exe'
+            $verRes = Invoke-AvdUserTwinWatchdog -FilePath $ghostsExe -ArgumentList @('--version') -TimeoutSeconds 30 -WorkingDirectory $smokeDir
+            if ($verRes.TimedOut -or $verRes.ExitCode -ne 0 -or $verRes.Stdout -notmatch '9\.9\.2') {
+              throw "ghosts.exe --version smoke test failed (exit=$($verRes.ExitCode), timedOut=$($verRes.TimedOut), stderr=$($verRes.Stderr), stdout=$($verRes.Stdout))"
+            }
+
+            $psRes = Invoke-AvdUserTwinWatchdog `
+              -FilePath $ghostsExe `
+              -ArgumentList @('--handle', 'powershell', '--command', 'Write-Output TWIN_CI_OK', '--json') `
+              -TimeoutSeconds 30 `
+              -WorkingDirectory $smokeDir
+            if ($psRes.TimedOut -or $psRes.ExitCode -ne 0) {
+              throw "ghosts.exe one-shot smoke test failed (exit=$($psRes.ExitCode), timedOut=$($psRes.TimedOut), stderr=$($psRes.Stderr), stdout=$($psRes.Stdout))"
+            }
+            $psJson = $psRes.Stdout | ConvertFrom-Json
+            if ($psJson.success -ne $true) {
+              throw "ghosts.exe one-shot JSON did not report success=true: $($psRes.Stdout)"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          Write-Output 'PASS bundle verify, manifest provenance, MIT-only check, and ghosts.exe smoke tests.'
+
+      - name: Archive offline bundle and compute digests
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $bundleRoot = (Resolve-Path -LiteralPath 'out/offline-bundle').Path
+          $releaseDir = Join-Path (Get-Location).Path 'out/user-twin-release'
+          if (Test-Path -LiteralPath $releaseDir) {
+            Remove-Item -LiteralPath $releaseDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+          $zipName = 'avd-user-twin-offline-bundle-win-x64.zip'
+          $zipPath = Join-Path $releaseDir $zipName
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $bundleRoot,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifestPath = Join-Path $bundleRoot 'manifest.sha256.json'
+          $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaFilePath = Join-Path $releaseDir "$zipName.sha256"
+          [System.IO.File]::WriteAllText($shaFilePath, "$zipSha  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          "zip_sha256=$zipSha" >> $env:GITHUB_OUTPUT
+          "manifest_sha256=$manifestSha" >> $env:GITHUB_OUTPUT
+
+          @(
+            '### User Digital Twin Offline Bundle (MIT-only, win-x64)'
+            ''
+            '| Field | Value |'
+            '|---|---|'
+            "| Archive | ``$zipName`` |"
+            "| ``USER_TWIN_BUNDLE_SHA256`` | ``$zipSha`` |"
+            "| ``manifest.sha256.json`` SHA-256 | ``$manifestSha`` |"
+            '| Pinned `cmu-sei/GHOSTS` commit | `5f630d870c1759727d8d20e44ecc7d0e34e9236c` |'
+          ) -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
+
+      - name: Verify offline bundle zip (PR and push)
+        shell: pwsh
+        env:
+          EXPECTED_ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ steps.package.outputs.manifest_sha256 }}
+        run: python scripts/ci/verify_user_twin_bundle.py --bundle-zip out/user-twin-release/avd-user-twin-offline-bundle-win-x64.zip
+
+      - name: Upload user-twin offline bundle
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: user-twin-offline-bundle-win-x64
+          path: out/user-twin-release
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated OIDC provenance attestation job (zero actions/checkout; main push or dispatch only).
+  attest:
+    needs: build
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download user-twin offline bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: user-twin-offline-bundle-win-x64
+          path: out/user-twin-release
+          merge-multiple: false
+
+      - name: Verify downloaded bundle zip against build digests
+        env:
+          EXPECTED_ZIP_SHA256: ${{ needs.build.outputs.bundle_zip_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, posixpath, re, stat, sys, zipfile
+          from pathlib import Path
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          non_oss = re.compile(
+              r"^(?:interop\.)?(?:redemption(?:64)?\.dll|autoitx.*\.(?:dll|exe))$",
+              re.IGNORECASE,
+          )
+          required = {
+              "Install-AvdBenchmarkGuest.ps1",
+              "twin/ghosts.exe",
+              "twin/config/application.json",
+              "twin/UPSTREAM-GHOSTS-LICENSE.md",
+          }
+          expected_zip = os.environ["EXPECTED_ZIP_SHA256"].strip().lower()
+          expected_manifest = os.environ["EXPECTED_MANIFEST_SHA256"].strip().lower()
+          if not hex64.fullmatch(expected_zip) or not hex64.fullmatch(expected_manifest):
+              sys.exit("ERROR: invalid expected SHA-256 environment values")
+
+          zip_name = "avd-user-twin-offline-bundle-win-x64.zip"
+          zip_path = Path("out/user-twin-release") / zip_name
+          sha_path = Path("out/user-twin-release") / f"{zip_name}.sha256"
+          for p in (zip_path, sha_path):
+              st = os.lstat(p)
+              if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                  sys.exit(f"ERROR: artifact file must be regular non-symlink: {p}")
+
+          def sha256_file(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          actual_zip = sha256_file(zip_path)
+          if actual_zip != expected_zip:
+              sys.exit(f"ERROR: zip SHA-256 mismatch: expected {expected_zip}, got {actual_zip}")
+
+          sha_line = sha_path.read_text(encoding="utf-8").strip()
+          if sha_line != f"{expected_zip}  {zip_name}":
+              sys.exit(f"ERROR: companion .sha256 mismatch: {sha_line!r}")
+
+          def validate_rel(rel: str, allow_manifest: bool) -> None:
+              if not rel or "\\" in rel or ":" in rel or rel.startswith(("/", "~")) or "\x00" in rel:
+                  sys.exit(f"ERROR: invalid path {rel!r}")
+              if any(seg in ("", ".", "..") for seg in rel.split("/")):
+                  sys.exit(f"ERROR: invalid path segment {rel!r}")
+              if not allow_manifest and rel == "manifest.sha256.json":
+                  sys.exit("ERROR: manifest must not list itself")
+              if non_oss.fullmatch(posixpath.basename(rel)):
+                  sys.exit(f"ERROR: non-OSS binary disallowed: {rel}")
+
+          entries = {}
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  if ((info.external_attr >> 16) & 0o170000) == stat.S_IFLNK:
+                      sys.exit(f"ERROR: symlink forbidden in zip: {info.filename!r}")
+                  if info.is_dir():
+                      continue
+                  validate_rel(info.filename, allow_manifest=True)
+                  if info.filename in entries:
+                      sys.exit(f"ERROR: duplicate zip entry: {info.filename!r}")
+                  entries[info.filename] = zf.read(info)
+
+          if "manifest.sha256.json" not in entries:
+              sys.exit("ERROR: missing manifest.sha256.json in zip")
+          m_raw = entries["manifest.sha256.json"]
+          actual_m = hashlib.sha256(m_raw).hexdigest()
+          if actual_m != expected_manifest:
+              sys.exit(f"ERROR: manifest SHA-256 mismatch: expected {expected_manifest}, got {actual_m}")
+
+          data = json.loads(m_raw.decode("utf-8-sig"))
+          if not isinstance(data, dict) or data.get("schema") != "avd-benchmark-manifest/v1":
+              sys.exit("ERROR: invalid manifest schema")
+          if not set(data.keys()).issubset({"schema", "generatedAt", "files"}):
+              sys.exit("ERROR: unexpected manifest top-level keys")
+          files = data.get("files")
+          if not isinstance(files, list) or not files:
+              sys.exit("ERROR: manifest files must be non-empty array")
+
+          manifest_map = {}
+          for e in files:
+              if not isinstance(e, dict) or set(e.keys()) != {"path", "sha256"}:
+                  sys.exit("ERROR: invalid manifest entry")
+              rel, dg = e["path"], e["sha256"]
+              if not isinstance(rel, str) or not isinstance(dg, str) or not hex64.fullmatch(dg):
+                  sys.exit(f"ERROR: invalid manifest entry {e!r}")
+              validate_rel(rel, allow_manifest=False)
+              if rel in manifest_map:
+                  sys.exit(f"ERROR: duplicate manifest entry {rel!r}")
+              manifest_map[rel] = dg
+
+          want = set(manifest_map.keys()) | {"manifest.sha256.json"}
+          got = set(entries.keys())
+          if got != want:
+              sys.exit(f"ERROR: zip mismatch missing={sorted(want - got)} extra={sorted(got - want)}")
+          if not required.issubset(got):
+              sys.exit(f"ERROR: missing required files: {sorted(required - got)}")
+          for rel, dg in sorted(manifest_map.items()):
+              actual = hashlib.sha256(entries[rel]).hexdigest()
+              if actual != dg:
+                  sys.exit(f"ERROR: digest mismatch for {rel}: expected {dg}, got {actual}")
+          print(f"Verified {len(manifest_map)} zipped bundle file(s) and zip SHA-256 {actual_zip}.")
+          PY
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'out/user-twin-release/avd-user-twin-offline-bundle-win-x64.zip'

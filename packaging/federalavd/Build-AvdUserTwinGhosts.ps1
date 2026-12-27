@@ -138,8 +138,8 @@ try {
         throw "Upstream LICENSE.md missing at $licensePath"
     }
     $licenseText = Get-Content -LiteralPath $licensePath -Raw
-    if ($licenseText -notmatch '(?i)\bMIT License\b') {
-        throw 'Upstream LICENSE.md verification failed: MIT License text not found.'
+    if ($licenseText -notmatch '(?is)Permission is hereby granted,\s+free of charge,\s+to any person obtaining a copy of this software') {
+        throw 'Upstream LICENSE.md verification failed: MIT permission grant text not found.'
     }
 
     $clientRel = Join-Path 'src' 'Ghosts.Client.Universal'
@@ -167,6 +167,13 @@ try {
     $origCsproj = Get-Content -LiteralPath $csprojPath -Raw
     $trimResult = ConvertTo-AvdUserTwinMitOnlyCsproj -CsprojXml $origCsproj
     Set-Content -LiteralPath $csprojPath -Value $trimResult.CsprojXml -Encoding utf8NoBOM
+
+    $emailContentPath = Join-Path $stageClientDir 'Infrastructure' 'Email' 'EmailContent.cs'
+    if (Test-Path -LiteralPath $emailContentPath -PathType Leaf) {
+        $origEmailContent = Get-Content -LiteralPath $emailContentPath -Raw
+        $trimmedEmail = ConvertTo-AvdUserTwinMitOnlyEmailContent -SourceCode $origEmailContent
+        Set-Content -LiteralPath $emailContentPath -Value $trimmedEmail.SourceCode -Encoding utf8NoBOM
+    }
 
     $stageLibDir = Join-Path $stageClientDir 'lib'
     if (Test-Path -LiteralPath $stageLibDir -PathType Container) {
