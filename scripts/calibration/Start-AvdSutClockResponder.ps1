@@ -26,7 +26,13 @@ Path to the batch root CA certificate PEM file used for CustomRootTrust verifica
 Path to the SUT server certificate PEM (or PFX) file.
 
 .PARAMETER ServerKeyPath
-Path to the SUT server private key PEM file when ServerCertificatePath is a PEM certificate.
+Path to the SUT server private key PEM file (or .cng.json key reference) when ServerCertificatePath is a PEM certificate.
+
+.PARAMETER ServerCngMetadataPath
+Optional explicit path to the SUT server CNG key reference JSON file (<role>.cng.json).
+
+.PARAMETER CngKeyLoader
+Optional dependency-injected scriptblock loading a CNG key ($KeyName, $Provider, $OpenOptions) for offline tests.
 
 .PARAMETER CaCertificate
 Optional pre-loaded X509Certificate2 root CA certificate for in-memory loopback verification.
@@ -72,6 +78,12 @@ param(
 
     [Parameter()]
     [string]$ServerKeyPath = '',
+
+    [Parameter()]
+    [string]$ServerCngMetadataPath = '',
+
+    [Parameter()]
+    [scriptblock]$CngKeyLoader = $null,
 
     [Parameter()]
     [System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCertificate,
@@ -201,6 +213,168 @@ namespace AvdBm {
 '@
 }
 
+if ($IsWindows -and -not ('AvdBm.ClockReparseGuard' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace AvdBm {
+    public static class ClockReparseGuard {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint FILE_READ_ATTRIBUTES = 0x0080;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_ALL = 0x00000007;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x0010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(
+            IntPtr hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static void AssertNotReparsePoint(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                    return;
+                }
+                throw new InvalidOperationException("Failed safe open on path (" + err + "): " + path);
+            }
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on path (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+            }
+            finally {
+                CloseHandle(handle);
+            }
+        }
+
+        public static string ReadUtf8TextSafe(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("Failed safe read open on path (" + err + "): " + path);
+            }
+            BY_HANDLE_FILE_INFORMATION info;
+            try {
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on file (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    throw new InvalidOperationException("Expected file but found directory: " + path);
+                }
+            }
+            catch {
+                CloseHandle(handle);
+                throw;
+            }
+            using (var safeHandle = new SafeFileHandle(handle, true))
+            using (var fs = new FileStream(safeHandle, FileAccess.Read))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                return sr.ReadToEnd();
+            }
+        }
+    }
+}
+'@
+}
+
+function Assert-SutSafePath {
+    param([Parameter(Mandatory)][string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $TargetPath }
+    $full = [System.IO.Path]::GetFullPath($TargetPath)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $rel = if (-not [string]::IsNullOrEmpty($root) -and $full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $full.Substring($root.Length)
+    }
+    else {
+        $full
+    }
+    $cur = $root
+    foreach ($seg in ($rel -split '[\\/]+')) {
+        if ([string]::IsNullOrEmpty($seg)) { continue }
+        $cur = if ([string]::IsNullOrEmpty($cur)) { $seg } else { Join-Path $cur $seg }
+        if ($IsWindows) {
+            [AvdBm.ClockReparseGuard]::AssertNotReparsePoint($cur)
+        }
+        else {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                if ($IsMacOS -and $cur -in @('/var', '/tmp')) { continue }
+                throw "Refusing reparse point in path: $cur"
+            }
+        }
+    }
+    return $full
+}
+
 function Get-SutMonotonicNs {
     $ticks = [System.Diagnostics.Stopwatch]::GetTimestamp()
     return [long][Math]::Round(($ticks * 1000000000.0) / [double][System.Diagnostics.Stopwatch]::Frequency)
@@ -210,6 +384,23 @@ function ConvertTo-SutExportableX509 {
     param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
     if (-not $Cert.HasPrivateKey) {
         return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Cert.RawData)
+    }
+    $ecKey = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($Cert)
+    if ($null -ne $ecKey) {
+        if ($ecKey -is [System.Security.Cryptography.ECDsaCng]) {
+            $exportFlags = [System.Security.Cryptography.CngExportPolicies]::AllowExport -bor [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+            $allowExport = (($ecKey.Key.ExportPolicy -band $exportFlags) -ne 0)
+            if (-not $allowExport -or -not $ecKey.Key.IsEphemeral) {
+                $pubOnly = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Cert.RawData)
+                try {
+                    return [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::CopyWithPrivateKey($pubOnly, $ecKey)
+                }
+                finally {
+                    $pubOnly.Dispose()
+                }
+            }
+        }
+        $ecKey.Dispose()
     }
     $pfxBytes = $Cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, '')
     return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
@@ -222,26 +413,135 @@ function ConvertTo-SutExportableX509 {
 function Import-SutX509WithKey {
     param(
         [Parameter(Mandatory)][string]$CertPath,
-        [string]$KeyPath
+        [string]$KeyPath,
+        [string]$CngMetadataPath = '',
+        [scriptblock]$KeyLoader = $null,
+        [System.Collections.Generic.List[System.IDisposable]]$OwnedHandles = $null
     )
-    if (-not (Test-Path -LiteralPath $CertPath -PathType Leaf)) {
+    $safeCertPath = Assert-SutSafePath -TargetPath $CertPath
+    if (-not (Test-Path -LiteralPath $safeCertPath -PathType Leaf)) {
         throw "Certificate file not found: $CertPath"
     }
-    if ($CertPath.EndsWith('.pfx', [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ($safeCertPath.EndsWith('.pfx', [System.StringComparison]::OrdinalIgnoreCase)) {
         return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-            $CertPath,
+            $safeCertPath,
             '',
             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
         )
     }
-    $certPem = Get-Content -LiteralPath $CertPath -Raw -Encoding utf8
+    $certPem = if ($IsWindows) {
+        [AvdBm.ClockReparseGuard]::ReadUtf8TextSafe($safeCertPath)
+    }
+    else {
+        Get-Content -LiteralPath $safeCertPath -Raw -Encoding utf8
+    }
+
+    $resolvedCngPath = if (-not [string]::IsNullOrWhiteSpace($CngMetadataPath)) {
+        $CngMetadataPath
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($KeyPath) -and $KeyPath.EndsWith('.cng.json', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $KeyPath
+    }
+    else {
+        ''
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($resolvedCngPath)) {
+        $safeCngPath = Assert-SutSafePath -TargetPath $resolvedCngPath
+        if (-not (Test-Path -LiteralPath $safeCngPath -PathType Leaf)) {
+            throw "CNG key metadata file not found: $resolvedCngPath"
+        }
+        $metaJson = if ($IsWindows) {
+            [AvdBm.ClockReparseGuard]::ReadUtf8TextSafe($safeCngPath)
+        }
+        else {
+            Get-Content -LiteralPath $safeCngPath -Raw -Encoding utf8
+        }
+        $meta = $metaJson | ConvertFrom-Json -AsHashtable
+        if ([string]$meta.schema -cne 'avdbm-cng-key-ref/v1') {
+            throw "Unsupported CNG metadata schema '$($meta.schema)'."
+        }
+        $cngKeyName = [string]$meta.keyName
+        $cngProviderName = [string]$meta.provider
+        if ($cngKeyName -cnotmatch '\Aavdbm-[a-z0-9-]+\z') {
+            throw "Invalid CNG keyName '$cngKeyName' in $safeCngPath."
+        }
+        if ($cngProviderName -cne 'Microsoft Software Key Storage Provider') {
+            throw "Unexpected CNG provider '$cngProviderName' in $safeCngPath."
+        }
+        $provider = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
+        $openOptions = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
+        $ecdsaKey = $null
+        if ($null -ne $KeyLoader) {
+            $loaded = & $KeyLoader $cngKeyName $provider $openOptions
+            if ($loaded -is [System.Security.Cryptography.CngKey]) {
+                if ($loaded.Provider.Provider -cne 'Microsoft Software Key Storage Provider') {
+                    throw "Unexpected loaded CNG provider '$($loaded.Provider.Provider)'."
+                }
+                $ecdsaKey = [System.Security.Cryptography.ECDsaCng]::new($loaded)
+                if ($null -ne $OwnedHandles) {
+                    $OwnedHandles.Add($ecdsaKey)
+                    $OwnedHandles.Add($loaded)
+                }
+            }
+            else {
+                $ecdsaKey = $loaded
+            }
+        }
+        else {
+            if (-not $IsWindows) {
+                throw 'CNG machine keys are supported on Windows only.'
+            }
+            $cngKey = [System.Security.Cryptography.CngKey]::Open($cngKeyName, $provider, $openOptions)
+            if ($cngKey.Provider.Provider -cne 'Microsoft Software Key Storage Provider') {
+                $cngKey.Dispose()
+                throw "Unexpected opened CNG provider '$($cngKey.Provider.Provider)'."
+            }
+            $ecdsaKey = [System.Security.Cryptography.ECDsaCng]::new($cngKey)
+            if ($null -ne $OwnedHandles) {
+                $OwnedHandles.Add($ecdsaKey)
+                $OwnedHandles.Add($cngKey)
+            }
+        }
+
+        $pubCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($certPem)
+        try {
+            $bound = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::CopyWithPrivateKey($pubCert, $ecdsaKey)
+            $exportFlags = [System.Security.Cryptography.CngExportPolicies]::AllowExport -bor [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+            $isPersistedOrNonExportableCng = (
+                $ecdsaKey -is [System.Security.Cryptography.ECDsaCng] -and (
+                    (-not $ecdsaKey.Key.IsEphemeral) -or
+                    (($ecdsaKey.Key.ExportPolicy -band $exportFlags) -eq 0)
+                )
+            )
+            if ($IsWindows -and -not $isPersistedOrNonExportableCng) {
+                try {
+                    return ConvertTo-SutExportableX509 -Cert $bound
+                }
+                finally {
+                    $bound.Dispose()
+                }
+            }
+            return $bound
+        }
+        finally {
+            $pubCert.Dispose()
+        }
+    }
+
     if ([string]::IsNullOrWhiteSpace($KeyPath)) {
         return [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($certPem)
     }
-    if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
+    $safeKeyPath = Assert-SutSafePath -TargetPath $KeyPath
+    if (-not (Test-Path -LiteralPath $safeKeyPath -PathType Leaf)) {
         throw "Private key file not found: $KeyPath"
     }
-    $keyPem = Get-Content -LiteralPath $KeyPath -Raw -Encoding utf8
+    $keyPem = if ($IsWindows) {
+        [AvdBm.ClockReparseGuard]::ReadUtf8TextSafe($safeKeyPath)
+    }
+    else {
+        Get-Content -LiteralPath $safeKeyPath -Raw -Encoding utf8
+    }
     $ephemeral = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($certPem, $keyPem)
     try {
         return ConvertTo-SutExportableX509 -Cert $ephemeral
@@ -402,27 +702,40 @@ function Write-SutHttpJsonResponse {
     $Stream.Flush()
 }
 
+foreach ($pathToCheck in @($ServerCertificatePath, $ServerKeyPath, $ServerCngMetadataPath, $CaCertificatePath)) {
+    if (-not [string]::IsNullOrWhiteSpace($pathToCheck)) {
+        $null = Assert-SutSafePath -TargetPath $pathToCheck
+    }
+}
+
 $caCert = $null
 if ($null -ne $CaCertificate) {
     $caCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($CaCertificate.RawData)
 }
 elseif (-not [string]::IsNullOrWhiteSpace($CaCertificatePath)) {
-    if (-not (Test-Path -LiteralPath $CaCertificatePath -PathType Leaf)) {
+    $safeCaPath = Assert-SutSafePath -TargetPath $CaCertificatePath
+    if (-not (Test-Path -LiteralPath $safeCaPath -PathType Leaf)) {
         throw "CA certificate not found: $CaCertificatePath"
     }
-    $caPem = Get-Content -LiteralPath $CaCertificatePath -Raw -Encoding utf8
+    $caPem = if ($IsWindows) {
+        [AvdBm.ClockReparseGuard]::ReadUtf8TextSafe($safeCaPath)
+    }
+    else {
+        Get-Content -LiteralPath $safeCaPath -Raw -Encoding utf8
+    }
     $caCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($caPem)
 }
 else {
     throw 'CaCertificate or CaCertificatePath is required.'
 }
 
+$ownedCngHandles = [System.Collections.Generic.List[System.IDisposable]]::new()
 $serverCert = $null
 if ($null -ne $ServerCertificate) {
     $serverCert = ConvertTo-SutExportableX509 -Cert $ServerCertificate
 }
 elseif (-not [string]::IsNullOrWhiteSpace($ServerCertificatePath)) {
-    $serverCert = Import-SutX509WithKey -CertPath $ServerCertificatePath -KeyPath $ServerKeyPath
+    $serverCert = Import-SutX509WithKey -CertPath $ServerCertificatePath -KeyPath $ServerKeyPath -CngMetadataPath $ServerCngMetadataPath -KeyLoader $CngKeyLoader -OwnedHandles $ownedCngHandles
 }
 else {
     $caCert.Dispose()
@@ -440,6 +753,9 @@ if ($null -ne $EvaluateRequestHandler) {
     }
     finally {
         $serverCert.Dispose()
+        foreach ($h in $ownedCngHandles) {
+            try { $h.Dispose() } catch {}
+        }
         $caCert.Dispose()
     }
 }
@@ -618,5 +934,8 @@ finally {
     $listener.Stop()
     if ($null -ne $exportableTestClient) { $exportableTestClient.Dispose() }
     $serverCert.Dispose()
+    foreach ($h in $ownedCngHandles) {
+        try { $h.Dispose() } catch {}
+    }
     $caCert.Dispose()
 }

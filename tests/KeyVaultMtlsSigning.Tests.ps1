@@ -279,6 +279,7 @@ Describe '1. Key Vault REST API v7.4 Compliance & SSRF Guards' {
         {
             & $script:LeafScript -BatchId 'b20261227-0100' -Role 'driver' -KeyVaultName 'kv-bm-test' `
                 -SecretsRoot $secretsDir -EnrollmentEndpoint 'http://ca.contoso.local/enroll' `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-token' } `
                 -HttpRequester $rejectReq
         } | Should -Throw '*non-HTTPS*'
@@ -288,6 +289,7 @@ Describe '1. Key Vault REST API v7.4 Compliance & SSRF Guards' {
         {
             & $script:HostEnrollScript -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' `
                 -SecretsRoot $hostSecrets -EnrollmentEndpoint 'http://ca.contoso.local/enroll' `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-token' } `
                 -HttpRequester $rejectReq
         } | Should -Throw '*non-HTTPS*'
@@ -305,6 +307,7 @@ Describe '1. Key Vault REST API v7.4 Compliance & SSRF Guards' {
                 {
                     & $script:LeafScript -BatchId 'b20261227-0100' -Role 'driver' -KeyVaultName 'kv-bm-test' `
                         -SecretsRoot $secretsDir `
+                        -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                         -ImdsTokenFetcher { return 'mock-mi-token' } `
                         -HttpRequester $kv.Requester
                 } | Should -Throw
@@ -314,6 +317,7 @@ Describe '1. Key Vault REST API v7.4 Compliance & SSRF Guards' {
                 {
                     & $script:HostEnrollScript -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' `
                         -SecretsRoot $hostDir `
+                        -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                         -ImdsTokenFetcher { return 'mock-mi-token' } `
                         -HttpRequester $kv.Requester
                 } | Should -Throw
@@ -433,7 +437,8 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
             $secDir = Join-Path $TestDrive 'bad-len-leaf'
             {
                 & $script:LeafScript -BatchId 'b20261227-0100' -Role 'driver' -KeyVaultName 'kv-bm-test' `
-                    -SecretsRoot $secDir -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $badLenKv.Requester
+                    -SecretsRoot $secDir -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
+                    -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $badLenKv.Requester
             } | Should -Throw '*64-byte*'
         }
         finally {
@@ -446,7 +451,8 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
             $secDir2 = Join-Path $TestDrive 'corrupt-sig-leaf'
             {
                 & $script:LeafScript -BatchId 'b20261227-0100' -Role 'driver' -KeyVaultName 'kv-bm-test' `
-                    -SecretsRoot $secDir2 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $corruptKv.Requester
+                    -SecretsRoot $secDir2 -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
+                    -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $corruptKv.Requester
             } | Should -Throw '*cryptographic verification*'
         }
         finally {
@@ -458,7 +464,8 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
         try {
             $secDir3 = Join-Path $TestDrive 'highbit-sig-leaf'
             $hbRes = & $script:LeafScript -BatchId 'b20261227-0100' -Role 'driver' -KeyVaultName 'kv-bm-test' `
-                -SecretsRoot $secDir3 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $highBitKv.Requester
+                -SecretsRoot $secDir3 -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
+                -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $highBitKv.Requester
             Assert-LeafVerifiedByCustomRoot -LeafCertPath $hbRes.CertificatePath -CaCertPath $hbRes.CaCertificatePath
         }
         finally {
@@ -476,6 +483,7 @@ Describe '3. Request-AvdBatchLeafCertificate.ps1 Key Vault & Controller-CA Paths
                 $secretsDir = Join-Path $TestDrive "kv-leaf-$role"
                 $res = & $script:LeafScript -BatchId 'b20261227-0100' -Role $role -HostId "$role-01" `
                     -KeyVaultName 'kv-bm-test' -CloudProfile 'commercial' -SecretsRoot $secretsDir -PlannedCeilingHours 3.0 `
+                    -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                     -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
 
                 $res.Role | Should -Be $role
@@ -496,6 +504,7 @@ Describe '3. Request-AvdBatchLeafCertificate.ps1 Key Vault & Controller-CA Paths
             $secretsDir = Join-Path $TestDrive 'kv-leaf-no-ski'
             $res = & $script:LeafScript -BatchId 'b20261227-0100' -Role 'sut' -HostId 'sut-noski' `
                 -KeyVaultName 'kv-bm-test' -SecretsRoot $secretsDir `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kvNoSki.Requester
 
             Assert-LeafVerifiedByCustomRoot -LeafCertPath $res.CertificatePath -CaCertPath $res.CaCertificatePath
@@ -523,6 +532,7 @@ Describe '3. Request-AvdBatchLeafCertificate.ps1 Key Vault & Controller-CA Paths
             $secretsDir = Join-Path $TestDrive 'ctrl-leaf'
             $res = & $script:LeafScript -BatchId 'b20261227-0100' -Role 'sidecar' -HostId 'sc-01' `
                 -KeyVaultName 'kv-bm-test' -SecretsRoot $secretsDir -EnrollmentEndpoint 'https://ca-controller.contoso.local/v1/enroll' `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $ctrlRequester
 
             $res.EnrollmentUri | Should -Be 'https://ca-controller.contoso.local/v1/enroll'
@@ -542,6 +552,7 @@ Describe '4. Enroll-AvdAutomatedHostMtls.ps1 Key Vault, Controller-CA & PS 5.1 S
             $secretsDir = Join-Path $TestDrive 'host-kv-default'
             $res = & $script:HostEnrollScript -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-01' `
                 -SecretsRoot $secretsDir -CloudProfile 'commercial' -PlannedCeilingHours 4 `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
 
             $res.Enrolled | Should -BeTrue
@@ -571,6 +582,7 @@ Describe '4. Enroll-AvdAutomatedHostMtls.ps1 Key Vault, Controller-CA & PS 5.1 S
             $secretsDir = Join-Path $TestDrive 'host-ctrl-ca'
             $res = & $script:HostEnrollScript -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-02' `
                 -SecretsRoot $secretsDir -EnrollmentEndpoint 'https://ca-controller.contoso.local/v1/enroll' `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
                 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $ctrlRequester
 
             $res.Enrolled | Should -BeTrue
@@ -630,6 +642,7 @@ if ($($case.WithSki) -eq 1) {
 }.GetNewClosure()
 `$res = & '$($script:HostEnrollScript)' -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-ps51' ``
     -SecretsRoot '$secretsDir' -CloudProfile 'commercial' -PlannedCeilingHours 4 ``
+    -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest ``
     -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester `$requester
 if (-not `$res.Enrolled) { throw 'Expected Enrolled=true' }
 `$caCert.Dispose()
