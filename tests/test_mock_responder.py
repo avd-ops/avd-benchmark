@@ -586,6 +586,68 @@ class TestMockResponder(unittest.TestCase):
                         resp_line = tls_sock.recv(1024).decode("ascii", errors="replace")
                         self.assertRegex(resp_line, expected_rx)
 
+    def test_tcp_nodelay_and_single_write_json_response(self) -> None:
+        import mock_responder  # type: ignore[import-not-found]
+
+        self.assertTrue(mock_responder.MockResponderHandler.disable_nagle_algorithm)
+
+        class _RecordingWFile:
+            def __init__(self) -> None:
+                self.writes: list[bytes] = []
+                self.flushed = 0
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                self.flushed += 1
+
+        stub = object.__new__(mock_responder.MockResponderHandler)
+        stub.close_connection = False
+        stub.wfile = _RecordingWFile()
+        stub._send_json(200, {"status": "ok"})
+        self.assertEqual(len(stub.wfile.writes), 1)
+        self.assertEqual(stub.wfile.flushed, 1)
+        self.assertFalse(stub.close_connection)
+        head, sep, body = stub.wfile.writes[0].partition(b"\r\n\r\n")
+        self.assertEqual(sep, b"\r\n\r\n")
+        head_lines = head.split(b"\r\n")
+        self.assertEqual(head_lines[0], b"HTTP/1.1 200 OK")
+        self.assertIn(b"Content-Type: application/json; charset=utf-8", head_lines)
+        self.assertIn(b"Cache-Control: no-store", head_lines)
+        self.assertEqual(json.loads(body.decode("utf-8")), {"status": "ok"})
+
+        err_stub = object.__new__(mock_responder.MockResponderHandler)
+        err_stub.close_connection = False
+        err_stub.wfile = _RecordingWFile()
+        err_stub._send_json(400, {"error": "bad"})
+        self.assertEqual(len(err_stub.wfile.writes), 1)
+        self.assertEqual(err_stub.wfile.flushed, 1)
+        self.assertTrue(err_stub.close_connection)
+        err_head, _, err_body = err_stub.wfile.writes[0].partition(b"\r\n\r\n")
+        self.assertIn(b"Connection: close", err_head.split(b"\r\n"))
+        self.assertEqual(json.loads(err_body.decode("utf-8")), {"error": "bad"})
+
+    def test_keepalive_clock_burst(self) -> None:
+        ctx = self._client_context(self.driver_crt, self.driver_key)
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=5)
+        try:
+            seqs: list[int] = []
+            for _ in range(5):
+                conn.request("GET", "/clock")
+                resp = conn.getresponse()
+                data = resp.read()
+                self.assertEqual(resp.status, 200)
+                clock = json.loads(data.decode("utf-8"))
+                self.assertEqual(clock.get("schema"), "avdbm-clock-sample/v1")
+                self.assertLessEqual(clock.get("serverRecvNs", 1), clock.get("serverSendNs", 0))
+                seqs.append(int(clock["seq"]))
+            self.assertEqual(seqs, sorted(seqs))
+            self.assertEqual(len(set(seqs)), 5)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

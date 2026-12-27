@@ -246,6 +246,7 @@ class MockResponderHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "AvdBenchmarkSidecar/1.0"
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -254,14 +255,20 @@ class MockResponderHandler(http.server.BaseHTTPRequestHandler):
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         if status_code >= 400:
             self.close_connection = True
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        reason = self.responses.get(status_code, ("", ""))[0]
+        header_lines = [
+            f"{self.protocol_version} {status_code} {reason}",
+            f"Server: {self.version_string()}",
+            f"Date: {self.date_time_string()}",
+            "Content-Type: application/json; charset=utf-8",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+        ]
         if status_code >= 400:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+            header_lines.append("Connection: close")
+        response_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1") + body
+        self.wfile.write(response_bytes)
+        self.wfile.flush()
 
     def _authorize_client(self) -> str | None:
         conn = self.connection
