@@ -57,10 +57,16 @@ BeforeAll {
             CaCerBase64               = $caCerB64
             CaPem                     = $caPem
             CreateCalls               = 0
+            KeyCreateCalls            = 0
+            SecretPutCalls            = 0
+            SecretGetCalls            = 0
             PendingCalls              = 0
             CertGetCalls              = 0
             SignCalls                 = 0
+            StoredPublicSecret        = $null
             LastCreateBody            = $null
+            LastKeyCreateBody         = $null
+            LastSecretPutBody         = $null
             LastSignBody              = $null
             SeenUris                  = [System.Collections.Generic.List[string]]::new()
             ForceHighBitSignature     = $ForceHighBitSignature
@@ -75,6 +81,63 @@ BeforeAll {
                 throw "Missing bearer token on request to $Uri"
             }
 
+            if ($Method -eq 'Post' -and $Uri -match '/keys/[^/]+/create\?api-version=7\.4$') {
+                $state.KeyCreateCalls++
+                $parsed = $Body | ConvertFrom-Json -AsHashtable
+                $state.LastKeyCreateBody = $parsed
+                if ($parsed.kty -ne 'EC' -or $parsed.crv -ne 'P-256') {
+                    throw "Expected EC P-256 key creation, got $($parsed.kty)/$($parsed.crv)"
+                }
+                if ($parsed.attributes.exportable -ne $false) {
+                    throw 'CA key attributes.exportable must be false'
+                }
+                if ($parsed.key_ops -notcontains 'sign') {
+                    throw 'CA key key_ops must contain sign'
+                }
+                $ecParams = $state.CaKey.ExportParameters($false)
+                $xB64 = ([System.Convert]::ToBase64String($ecParams.Q.X)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+                $yB64 = ([System.Convert]::ToBase64String($ecParams.Q.Y)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+                return [pscustomobject]@{
+                    key = [pscustomobject]@{
+                        kid     = $state.Kid
+                        kty     = 'EC'
+                        crv     = 'P-256'
+                        key_ops = @('sign', 'verify')
+                        x       = $xB64
+                        y       = $yB64
+                    }
+                    attributes = [pscustomobject]@{
+                        enabled    = $true
+                        exportable = $false
+                    }
+                }
+            }
+            if ($Method -eq 'Put' -and $Uri -match '/secrets/[^/]+-public\?api-version=7\.4$') {
+                $state.SecretPutCalls++
+                $parsed = $Body | ConvertFrom-Json -AsHashtable
+                $state.LastSecretPutBody = $parsed
+                if ([string]$parsed.value -match 'PRIVATE KEY') {
+                    throw 'Public CA secret must never contain private key material'
+                }
+                $meta = [string]$parsed.value | ConvertFrom-Json -AsHashtable
+                if ([string]::IsNullOrWhiteSpace([string]$meta.cer) -or [string]::IsNullOrWhiteSpace([string]$meta.kid)) {
+                    throw 'Public CA secret value JSON must contain cer and kid'
+                }
+                $state.StoredPublicSecret = [string]$parsed.value
+                return [pscustomobject]@{
+                    id    = $Uri
+                    value = $state.StoredPublicSecret
+                }
+            }
+            if ($Method -eq 'Get' -and $Uri -match '/secrets/[^/]+-public\?api-version=7\.4$') {
+                $state.SecretGetCalls++
+                if (-not [string]::IsNullOrWhiteSpace($state.StoredPublicSecret)) {
+                    return [pscustomobject]@{
+                        value = $state.StoredPublicSecret
+                    }
+                }
+                throw "404 Not Found: $Uri"
+            }
             if ($Method -eq 'Post' -and $Uri -match '/certificates/[^/]+/create\?api-version=7\.4$') {
                 $state.CreateCalls++
                 $state.LastCreateBody = $Body | ConvertFrom-Json -AsHashtable
@@ -265,7 +328,7 @@ Describe '1. Key Vault REST API v7.4 Compliance & SSRF Guards' {
 }
 
 Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
-    It 'Polls /pending on CreateCA, captures CaKeyId, and signs CSR via POST {kid}/sign?api-version=7.4' {
+    It 'Creates non-exportable EC P-256 key-backed CA:TRUE root CA, stores public metadata secret, and signs CSR via POST {kid}/sign?api-version=7.4' {
         $kv = New-MockKeyVaultState
         try {
             $caRes = & $script:CaScript -Action CreateCA -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' `
@@ -274,9 +337,23 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
             $caRes.Exportable | Should -BeFalse
             $caRes.CaKeyId | Should -Be 'https://kv-bm-test.vault.azure.net/keys/avdbm-batch-root-ca/v1'
             $null -eq $caRes.CaPrivateKeyPem | Should -BeTrue
-            $kv.CreateCalls | Should -Be 1
-            $kv.PendingCalls | Should -Be 2
-            $kv.CertGetCalls | Should -Be 1
+            $kv.KeyCreateCalls | Should -Be 1
+            $kv.CreateCalls | Should -Be 0
+            $kv.SecretPutCalls | Should -Be 1
+            $kv.SignCalls | Should -Be 1
+
+            $caCertObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($caRes.CaCertificatePem)
+            try {
+                $caBc = @($caCertObj.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })[0]
+                $caBc | Should -Not -BeNullOrEmpty
+                $caBcExt = [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]$caBc
+                $caBcExt.CertificateAuthority | Should -BeTrue
+                $caBcExt.HasPathLengthConstraint | Should -BeTrue
+                $caBcExt.PathLengthConstraint | Should -Be 0
+            }
+            finally {
+                $caCertObj.Dispose()
+            }
 
             $leafKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
             try {
@@ -298,8 +375,9 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
                     -TargetRole 'driver' -CsrPem $csrPem -PlannedCeilingHours 2.5 `
                     -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
 
-                $kv.SignCalls | Should -Be 1
-                $kv.CertGetCalls | Should -Be 2
+                $kv.SecretGetCalls | Should -Be 1
+                $kv.CertGetCalls | Should -Be 0
+                $kv.SignCalls | Should -Be 2
 
                 $tmpDir = Join-Path $TestDrive 'ca-sign-verify'
                 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
@@ -308,6 +386,22 @@ Describe '2. New-AvdBatchCertificateAuthority.ps1 Key-Backed REST Protocol' {
                 [System.IO.File]::WriteAllText($leafPath, $signed.LeafCertificatePem, [System.Text.UTF8Encoding]::new($false))
                 [System.IO.File]::WriteAllText($caPath, $signed.CaCertificatePem, [System.Text.UTF8Encoding]::new($false))
                 Assert-LeafVerifiedByCustomRoot -LeafCertPath $leafPath -CaCertPath $caPath
+
+                # Leaf and host enroll scripts read the public CA metadata secret first
+                $leafDir = Join-Path $TestDrive 'ca-secret-leaf'
+                $leafRes = & $script:LeafScript -BatchId 'b20261227-0100' -Role 'sidecar' -HostId 'sc-01' `
+                    -KeyVaultName 'kv-bm-test' -SecretsRoot $leafDir -PlannedCeilingHours 2.5 `
+                    -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
+                $leafRes.EnrollmentUri | Should -Be 'https://kv-bm-test.vault.azure.net/secrets/avdbm-batch-root-ca-public?api-version=7.4'
+                Assert-LeafVerifiedByCustomRoot -LeafCertPath $leafRes.CertificatePath -CaCertPath $leafRes.CaCertificatePath
+
+                $hostDir = Join-Path $TestDrive 'ca-secret-host'
+                $hostRes = & $script:HostEnrollScript -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-01' `
+                    -SecretsRoot $hostDir -CloudProfile 'commercial' -PlannedCeilingHours 2.5 `
+                    -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
+                $hostRes.Enrolled | Should -BeTrue
+                Assert-LeafVerifiedByCustomRoot -LeafCertPath $hostRes.CertificatePath -CaCertPath $hostRes.CaCertificatePath
+                $kv.CertGetCalls | Should -Be 0
 
                 # Reject CSR requesting CA=true
                 $badReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
@@ -488,28 +582,38 @@ Describe '4. Enroll-AvdAutomatedHostMtls.ps1 Key Vault, Controller-CA & PS 5.1 S
         }
     }
 
-    It 'Runs end-to-end under Windows PowerShell 5.1 (powershell.exe) with and without CA SKI' -Skip:(-not $IsWindows) {
+    It 'Runs end-to-end under Windows PowerShell 5.1 (powershell.exe) with public secret, fallback, and without CA SKI' -Skip:(-not $IsWindows) {
         $ps51 = Get-Command powershell.exe -ErrorAction SilentlyContinue
         $ps51 | Should -Not -BeNullOrEmpty
 
-        foreach ($withSki in @($true, $false)) {
-            $suffix = if ($withSki) { 'ski' } else { 'noski' }
-            $secretsDir = Join-Path $TestDrive "ps51-enroll-$suffix"
+        foreach ($case in @(
+            @{ Name = 'ski-secret'; WithSki = 1; UsePublicSecret = 1 },
+            @{ Name = 'noski-fallback'; WithSki = 0; UsePublicSecret = 0 }
+        )) {
+            $secretsDir = Join-Path $TestDrive ("ps51-enroll-" + $case.Name)
             $smokeScript = @"
 `$ErrorActionPreference = 'Stop'
 if (`$PSVersionTable.PSVersion.Major -ne 5) { throw "Expected PowerShell 5.1, got `$(`$PSVersionTable.PSVersion)" }
 `$caKey = New-Object System.Security.Cryptography.ECDsaCng([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
 `$caReq = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest('CN=avdbm-batch-ca.b20261227-0100', `$caKey, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 `$caReq.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(`$true, `$true, 0, `$true)))
-if ($(([int]$withSki)) -eq 1) {
+if ($($case.WithSki) -eq 1) {
     `$caReq.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension(`$caReq.PublicKey, `$false)))
 }
 `$now = [DateTimeOffset]::UtcNow
 `$caCert = `$caReq.CreateSelfSigned(`$now.AddMinutes(-5), `$now.AddDays(35))
 `$caCerB64 = [Convert]::ToBase64String(`$caCert.RawData)
 `$kid = 'https://kv-bm-test.vault.azure.net/keys/avdbm-batch-root-ca/v1'
+`$usePubSecret = $($case.UsePublicSecret)
 `$requester = {
     param(`$Method, `$Uri, `$Headers, `$Body)
+    if (`$Method -eq 'Get' -and `$Uri -match '/secrets/avdbm-batch-root-ca-public\?api-version=7\.4$') {
+        if (`$usePubSecret -eq 1) {
+            `$meta = @{ cer = `$caCerB64; kid = `$kid } | ConvertTo-Json -Compress
+            return [pscustomobject]@{ value = `$meta }
+        }
+        throw '404 Not Found'
+    }
     if (`$Method -eq 'Get' -and `$Uri -match '/certificates/avdbm-batch-root-ca\?api-version=7\.4$') {
         return [pscustomobject]@{ cer = `$caCerB64; kid = `$kid }
     }

@@ -318,7 +318,7 @@ function Test-BatchKeyVaultKeyUri {
 
 function Invoke-BatchKeyVaultHttp {
     param(
-        [Parameter(Mandatory)][ValidateSet('Get', 'Post')][string]$Method,
+        [Parameter(Mandatory)][ValidateSet('Get', 'Post', 'Put')][string]$Method,
         [Parameter(Mandatory)][string]$Uri,
         [Parameter(Mandatory)][hashtable]$Headers,
         [AllowNull()][string]$Body = $null,
@@ -330,6 +330,9 @@ function Invoke-BatchKeyVaultHttp {
     }
     if ($Method -eq 'Get') {
         return Invoke-RestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec
+    }
+    if ($Method -eq 'Put') {
+        return Invoke-RestMethod -Method Put -Uri $Uri -Headers $Headers -Body $Body -TimeoutSec $TimeoutSec
     }
     return Invoke-RestMethod -Method Post -Uri $Uri -Headers $Headers -Body $Body -TimeoutSec $TimeoutSec
 }
@@ -664,21 +667,23 @@ if ($Action -eq 'CreateCA') {
             kty        = 'EC'
             crv        = 'P-256'
             reuse_key  = $false
+            key_ops    = @('sign', 'verify')
         }
         secret_props = [ordered]@{
-            contentType = 'application/x-pem-file'
+            contentType = 'application/json'
         }
         x509_props = [ordered]@{
-            subject            = "CN=avdbm-batch-ca.$BatchId"
-            key_usage          = @('keyCertSign', 'cRLSign', 'digitalSignature')
-            basic_constraints  = [ordered]@{ ca = $true; path_len_constraint = 0 }
-            validity_in_months = 1
+            subject           = "CN=avdbm-batch-ca.$BatchId"
+            key_usage         = @('keyCertSign', 'cRLSign', 'digitalSignature')
+            basic_constraints = [ordered]@{ ca = $true; path_len_constraint = 0 }
+            validity_months   = 1
         }
         issuer = [ordered]@{
-            name = 'Self'
+            name = 'KeyBackedSelf'
         }
         attributes = [ordered]@{
-            enabled = $true
+            enabled    = $true
+            exportable = $false
         }
     }
 
@@ -706,57 +711,141 @@ if ($Action -eq 'CreateCA') {
     else {
         $token = Get-BatchImdsToken -VaultSuffix $kvInfo.KeyVaultSuffix -Fetcher $ImdsTokenFetcher
         $authHeaders = @{ Authorization = "Bearer $token"; 'Content-Type' = 'application/json' }
-        $kvUri = "$($kvInfo.KeyVaultUri)/certificates/$CaCertificateName/create?api-version=7.4"
-        $kvBody = @{ policy = $caPolicy } | ConvertTo-Json -Depth 10
-        $kvResp = Invoke-BatchKeyVaultHttp -Method 'Post' -Uri $kvUri -Headers $authHeaders -Body $kvBody -Requester $HttpRequester
-
-        $opStatus = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'status')
-        $cerVal = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'cer')
-        $kidVal = [string](Get-BatchOptionalProp -InputObject $kvResp -Name 'kid')
-
-        if ($opStatus -ieq 'inProgress' -or ([string]::IsNullOrWhiteSpace($cerVal) -and $opStatus -ine 'completed')) {
-            $pendingUri = "$($kvInfo.KeyVaultUri)/certificates/$CaCertificateName/pending?api-version=7.4"
-            $pollSleepMs = if ($null -ne $HttpRequester) { 10 } else { 2000 }
-            $completed = $false
-            for ($attempt = 0; $attempt -lt 30; $attempt++) {
-                if ($attempt -gt 0) {
-                    Start-Sleep -Milliseconds $pollSleepMs
-                }
-                $pendingResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $pendingUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
-                $pStatus = [string](Get-BatchOptionalProp -InputObject $pendingResp -Name 'status')
-                if ($pStatus -ieq 'completed') {
-                    $completed = $true
-                    break
-                }
-                if ($pStatus -in @('failed', 'cancelled')) {
-                    $errObj = Get-BatchOptionalProp -InputObject $pendingResp -Name 'error'
-                    $errMsg = [string](Get-BatchOptionalProp -InputObject $errObj -Name 'message')
-                    throw "Key Vault CA creation failed ($pStatus): $errMsg"
-                }
+        $keyCreateUri = "$($kvInfo.KeyVaultUri)/keys/$CaCertificateName/create?api-version=7.4"
+        $keyCreateBody = ([ordered]@{
+            kty        = 'EC'
+            crv        = 'P-256'
+            key_ops    = @('sign', 'verify')
+            attributes = [ordered]@{
+                enabled    = $true
+                exportable = $false
             }
-            if (-not $completed) {
-                throw "Timed out waiting for Key Vault CA certificate '$CaCertificateName' creation."
-            }
-        }
-        elseif ($opStatus -in @('failed', 'cancelled')) {
-            $errObj = Get-BatchOptionalProp -InputObject $kvResp -Name 'error'
-            $errMsg = [string](Get-BatchOptionalProp -InputObject $errObj -Name 'message')
-            throw "Key Vault CA creation failed ($opStatus): $errMsg"
+        }) | ConvertTo-Json -Depth 6
+        $keyResp = Invoke-BatchKeyVaultHttp -Method 'Post' -Uri $keyCreateUri -Headers $authHeaders -Body $keyCreateBody -Requester $HttpRequester
+
+        $respAttrs = Get-BatchOptionalProp -InputObject $keyResp -Name 'attributes'
+        $respExportable = Get-BatchOptionalProp -InputObject $respAttrs -Name 'exportable'
+        if ($respExportable -eq $true) {
+            throw 'Security invariant violated: Key Vault CA key attributes.exportable must not be true.'
         }
 
-        if ([string]::IsNullOrWhiteSpace($cerVal) -or [string]::IsNullOrWhiteSpace($kidVal)) {
-            $certGetUri = "$($kvInfo.KeyVaultUri)/certificates/${CaCertificateName}?api-version=7.4"
-            $certResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $certGetUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
-            $cerVal = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'cer')
-            $kidVal = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'kid')
-        }
-        if ([string]::IsNullOrWhiteSpace($cerVal) -or [string]::IsNullOrWhiteSpace($kidVal)) {
-            throw "Key Vault certificate '$CaCertificateName' response missing cer or kid."
+        $keyObj = Get-BatchOptionalProp -InputObject $keyResp -Name 'key'
+        $kidVal = [string](Get-BatchOptionalProp -InputObject $keyObj -Name 'kid')
+        $xB64Url = [string](Get-BatchOptionalProp -InputObject $keyObj -Name 'x')
+        $yB64Url = [string](Get-BatchOptionalProp -InputObject $keyObj -Name 'y')
+        if ([string]::IsNullOrWhiteSpace($kidVal) -or [string]::IsNullOrWhiteSpace($xB64Url) -or [string]::IsNullOrWhiteSpace($yB64Url)) {
+            throw "Key Vault key '$CaCertificateName' response missing kid, x, or y."
         }
         $null = Test-BatchKeyVaultKeyUri -KeyUri $kidVal -ExpectedVaultUri $kvInfo.KeyVaultUri
+
+        $rawX = ConvertFrom-BatchBase64Url -Text $xB64Url
+        $rawY = ConvertFrom-BatchBase64Url -Text $yB64Url
+        if ($rawX.Length -gt 32 -or $rawY.Length -gt 32) {
+            throw 'Key Vault EC P-256 public coordinate exceeds 32 bytes.'
+        }
+        $coordX = [byte[]]::new(32)
+        $coordY = [byte[]]::new(32)
+        [System.Buffer]::BlockCopy($rawX, 0, $coordX, 32 - $rawX.Length, $rawX.Length)
+        [System.Buffer]::BlockCopy($rawY, 0, $coordY, 32 - $rawY.Length, $rawY.Length)
+
+        Initialize-BatchKeyVaultSignerType
+        $ecParams = [System.Security.Cryptography.ECParameters]::new()
+        $ecParams.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
+        $qPoint = [System.Security.Cryptography.ECPoint]::new()
+        $qPoint.X = $coordX
+        $qPoint.Y = $coordY
+        $ecParams.Q = $qPoint
+
+        $caPub = [System.Security.Cryptography.ECDsa]::Create($ecParams)
+        try {
+            $spkiBytes = $caPub.ExportSubjectPublicKeyInfo()
+            [int]$bytesRead = 0
+            $pubKeyObj = [System.Security.Cryptography.X509Certificates.PublicKey]::CreateFromSubjectPublicKeyInfo($spkiBytes, [ref]$bytesRead)
+            $dn = [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new("CN=avdbm-batch-ca.$BatchId")
+            $caReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                $dn,
+                $pubKeyObj,
+                [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            $caReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $true, 0, $true)
+            )
+            $caReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor
+                    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign -bor
+                    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+                    $true
+                )
+            )
+            $caReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($pubKeyObj, $false)
+            )
+
+            $serial = [byte[]]::new(16)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+            $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
+            $nowUtc = [DateTimeOffset]::UtcNow
+            $caNotBefore = $nowUtc.AddMinutes(-1)
+            $caNotAfter = $nowUtc.AddDays(30)
+
+            $signUri = ($kidVal.TrimEnd('/')) + '/sign?api-version=7.4'
+            $signCallback = [AvdBm.SignTbsHandler]{
+                param([byte[]]$tbsBytes)
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $digest = $sha.ComputeHash($tbsBytes)
+                }
+                finally {
+                    $sha.Dispose()
+                }
+                $signBody = ([ordered]@{
+                    alg   = 'ES256'
+                    value = (ConvertTo-BatchBase64Url -Bytes $digest)
+                }) | ConvertTo-Json -Depth 3
+                $signResp = Invoke-BatchKeyVaultHttp -Method 'Post' -Uri $signUri -Headers $authHeaders -Body $signBody -Requester $HttpRequester
+                $sigB64Url = [string](Get-BatchOptionalProp -InputObject $signResp -Name 'value')
+                if ([string]::IsNullOrWhiteSpace($sigB64Url)) {
+                    throw 'Key Vault sign response missing signature value.'
+                }
+                $rawSig = ConvertFrom-BatchBase64Url -Text $sigB64Url
+                return (Convert-BatchIeeeP1363ToDerEcdsaSignature -RawSignature $rawSig)
+            }
+            $sigGen = New-Object AvdBm.KeyVaultEcdsaSignatureGenerator($caPub, $signCallback)
+            $caCertObj = $caReq.Create($dn, $sigGen, $caNotBefore, $caNotAfter, $serial)
+            try {
+                Test-BatchLeafSignedByCa -LeafCert $caCertObj -CaCert $caCertObj
+                $bcExt = @($caCertObj.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })[0]
+                if ($null -eq $bcExt -or -not ([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]$bcExt).CertificateAuthority) {
+                    throw 'Generated Key Vault root CA certificate missing BasicConstraints CA=true.'
+                }
+                $cerBytes = $caCertObj.RawData
+                $cerB64 = [System.Convert]::ToBase64String($cerBytes)
+                $caCertPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $cerBytes))
+            }
+            finally {
+                $caCertObj.Dispose()
+            }
+        }
+        finally {
+            $caPub.Dispose()
+        }
+
+        if ($caCertPem -match 'PRIVATE KEY') {
+            throw 'Security invariant violated: CA private key must never be exported from Key Vault.'
+        }
+
+        $publicBundleJson = ([ordered]@{
+            cer = $cerB64
+            kid = $kidVal
+        }) | ConvertTo-Json -Compress
+        $secretPutUri = "$($kvInfo.KeyVaultUri)/secrets/${CaCertificateName}-public?api-version=7.4"
+        $secretPutBody = ([ordered]@{
+            value       = $publicBundleJson
+            contentType = 'application/json'
+        }) | ConvertTo-Json -Depth 3
+        $null = Invoke-BatchKeyVaultHttp -Method 'Put' -Uri $secretPutUri -Headers $authHeaders -Body $secretPutBody -Requester $HttpRequester
         $caKeyIdOut = $kidVal
-        $cerBytes = [System.Convert]::FromBase64String($cerVal)
-        $caCertPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $cerBytes))
     }
 
     if ($caCertPem -match 'PRIVATE KEY') {
@@ -889,21 +978,51 @@ else {
     $resolvedKeyId = $CaKeyId
     $resolvedCaPem = $CaCertificatePem
     if ([string]::IsNullOrWhiteSpace($resolvedKeyId) -or [string]::IsNullOrWhiteSpace($resolvedCaPem)) {
-        $certGetUri = "$($kvInfo.KeyVaultUri)/certificates/${CaCertificateName}?api-version=7.4"
-        $certResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $certGetUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
-        if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
-            $resolvedKeyId = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'kid')
-        }
-        if ([string]::IsNullOrWhiteSpace($resolvedCaPem)) {
-            $cerB64 = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'cer')
-            if ([string]::IsNullOrWhiteSpace($cerB64)) {
-                throw "Key Vault certificate '$CaCertificateName' response missing cer."
+        $cerB64 = ''
+        $secretKid = ''
+        $publicSecretUri = "$($kvInfo.KeyVaultUri)/secrets/${CaCertificateName}-public?api-version=7.4"
+        try {
+            $secResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $publicSecretUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
+            $secVal = [string](Get-BatchOptionalProp -InputObject $secResp -Name 'value')
+            if (-not [string]::IsNullOrWhiteSpace($secVal)) {
+                $parsedMeta = $secVal | ConvertFrom-Json
+                $candCer = [string](Get-BatchOptionalProp -InputObject $parsedMeta -Name 'cer')
+                $candKid = [string](Get-BatchOptionalProp -InputObject $parsedMeta -Name 'kid')
+                if (-not [string]::IsNullOrWhiteSpace($candCer) -and -not [string]::IsNullOrWhiteSpace($candKid)) {
+                    $cerB64 = $candCer
+                    $secretKid = $candKid
+                }
             }
-            $resolvedCaPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', [System.Convert]::FromBase64String($cerB64)))
+        }
+        catch {
+            # Fall back to the legacy certificate endpoint when the key-backed public CA secret is absent.
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($cerB64) -and -not [string]::IsNullOrWhiteSpace($secretKid)) {
+            if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
+                $resolvedKeyId = $secretKid
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedCaPem)) {
+                $resolvedCaPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', [System.Convert]::FromBase64String($cerB64)))
+            }
+        }
+        else {
+            $certGetUri = "$($kvInfo.KeyVaultUri)/certificates/${CaCertificateName}?api-version=7.4"
+            $certResp = Invoke-BatchKeyVaultHttp -Method 'Get' -Uri $certGetUri -Headers @{ Authorization = "Bearer $token" } -Requester $HttpRequester
+            if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
+                $resolvedKeyId = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'kid')
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedCaPem)) {
+                $cerB64 = [string](Get-BatchOptionalProp -InputObject $certResp -Name 'cer')
+                if ([string]::IsNullOrWhiteSpace($cerB64)) {
+                    throw "Key Vault CA '$CaCertificateName' response missing cer."
+                }
+                $resolvedCaPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', [System.Convert]::FromBase64String($cerB64)))
+            }
         }
     }
     if ([string]::IsNullOrWhiteSpace($resolvedKeyId)) {
-        throw "Key Vault certificate '$CaCertificateName' response missing kid."
+        throw "Key Vault CA '$CaCertificateName' response missing kid."
     }
     $caCertObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($resolvedCaPem)
     try {

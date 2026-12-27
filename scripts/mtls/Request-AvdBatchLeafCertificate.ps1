@@ -692,13 +692,39 @@ elseif ($hasCustomEndpoint) {
     }
 }
 else {
-    $certResp = Invoke-LeafKeyVaultHttp -Method 'Get' -Uri $targetUri -Headers @{
-        Authorization = "Bearer $miToken"
-    } -Requester $HttpRequester
-    $cerB64 = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'cer')
-    $keyId = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'kid')
+    $caCertResp = $null
+    $cerB64 = ''
+    $keyId = ''
+    $publicSecretUri = "$($kvInfo.VaultUri)/secrets/${CaCertificateName}-public?api-version=7.4"
+    try {
+        $secResp = Invoke-LeafKeyVaultHttp -Method 'Get' -Uri $publicSecretUri -Headers @{
+            Authorization = "Bearer $miToken"
+        } -Requester $HttpRequester
+        $secVal = [string](Get-LeafOptionalProp -InputObject $secResp -Name 'value')
+        if (-not [string]::IsNullOrWhiteSpace($secVal)) {
+            $parsedMeta = $secVal | ConvertFrom-Json
+            $candCer = [string](Get-LeafOptionalProp -InputObject $parsedMeta -Name 'cer')
+            $candKid = [string](Get-LeafOptionalProp -InputObject $parsedMeta -Name 'kid')
+            if (-not [string]::IsNullOrWhiteSpace($candCer) -and -not [string]::IsNullOrWhiteSpace($candKid)) {
+                $cerB64 = $candCer
+                $keyId = $candKid
+                $targetUri = $publicSecretUri
+            }
+        }
+    }
+    catch {
+        # Fall back to the legacy certificate endpoint when the key-backed public CA secret is absent.
+    }
+
     if ([string]::IsNullOrWhiteSpace($cerB64) -or [string]::IsNullOrWhiteSpace($keyId)) {
-        throw "Key Vault certificate '$CaCertificateName' response missing cer or kid."
+        $certResp = Invoke-LeafKeyVaultHttp -Method 'Get' -Uri $targetUri -Headers @{
+            Authorization = "Bearer $miToken"
+        } -Requester $HttpRequester
+        $cerB64 = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'cer')
+        $keyId = [string](Get-LeafOptionalProp -InputObject $certResp -Name 'kid')
+    }
+    if ([string]::IsNullOrWhiteSpace($cerB64) -or [string]::IsNullOrWhiteSpace($keyId)) {
+        throw "Key Vault CA '$CaCertificateName' response missing cer or kid."
     }
     $null = Test-LeafKeyVaultKeyUri -KeyUri $keyId -ExpectedVaultUri $kvInfo.VaultUri
     $caDer = [System.Convert]::FromBase64String($cerB64)

@@ -241,16 +241,34 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
         $winlogon['AutoAdminLogon'] | Should -Be '1'
         $winlogon['DefaultUserName'] | Should -Be 'bmdriver'
         $winlogon['DefaultDomainName'] | Should -Be '.'
+        $winlogon['AutoLogonCount'] | Should -Be 2
+        ($winlogon['AutoLogonCount'] -is [int]) | Should -BeTrue
         $winlogon.ContainsKey('DefaultPassword') | Should -BeFalse
         $lsaWrites[0].key | Should -Be 'DefaultPassword'
         $lsaWrites[0].value | Should -Be 'ephemeral-test-pass-value'
 
-        # Cleanup clears LSA secret and resets AutoAdminLogon
+        # Cleanup clears LSA secret and resets AutoAdminLogon and REG_DWORD AutoLogonCount
         $null = & $bootstrapPath -Action Cleanup -ScratchRoot $scratchRoot -SecretsRoot $secretsRoot `
             -RegistryWriter $regWriter -LsaSecretWriter $lsaWriter
         $lastLsa = $lsaWrites[$lsaWrites.Count - 1]
         $null -eq $lastLsa.value | Should -BeTrue
-        $regWrites[$regWrites.Count - 1].values['AutoAdminLogon'] | Should -Be '0'
+        $cleanupWinlogon = $regWrites[$regWrites.Count - 1].values
+        $cleanupWinlogon['AutoAdminLogon'] | Should -Be '0'
+        $cleanupWinlogon['AutoLogonCount'] | Should -Be 0
+        ($cleanupWinlogon['AutoLogonCount'] -is [int]) | Should -BeTrue
+
+        # Pre-live Windows 11 contract checks: DWord, Users group, Start non-admin ACL safety, pwsh path, @secure customDataBase64
+        $bootstrapRaw = Get-Content -LiteralPath $bootstrapPath -Raw -Encoding utf8
+        $bootstrapRaw | Should -Match "New-ItemProperty\s+-LiteralPath\s+\`$script:WinlogonRegistryPath.*-PropertyType\s+\`$propType"
+        $bootstrapRaw | Should -Match "Add-LocalGroupMember\s+-Group\s+'Users'\s+-Member\s+\`$Username"
+        $bootstrapRaw | Should -Match "Join-Path\s+\`$PSHOME\s+'pwsh\.exe'"
+        $startBlockMatch = [regex]::Match($bootstrapRaw, "(?s)'Start'\s*\{(.*?)'Poll'\s*\{")
+        $startBlockMatch.Success | Should -BeTrue
+        $startBlockMatch.Groups[1].Value | Should -Not -Match 'Invoke-DriverPrepareScratch'
+        $startBlockMatch.Groups[1].Value | Should -Not -Match 'Set-DriverProtectedDirectoryAcl'
+
+        $sidecarBicepRaw = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'infra' 'sidecar-vm' 'main.bicep') -Raw -Encoding utf8
+        $sidecarBicepRaw | Should -Match "(?s)@secure\(\)\s+@description\('[^']*customData[^']*'\)\s+param\s+customDataBase64\s+string"
 
         # PrepareScratch per-SID ACL + reparse refusal
         $sidRes = & $bootstrapPath -Action PrepareScratch -ScratchRoot $scratchRoot -SecretsRoot $secretsRoot -DriverSid 'S-1-5-21-100-200-300-1001'
