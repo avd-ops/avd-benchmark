@@ -297,6 +297,8 @@
         "driftRateMsPerMin": { "type": "number", "minimum": 0 },
         "halfRttUncertaintyMs": { "type": "number", "minimum": 0 },
         "wireAttributionValid": { "type": "boolean" },
+        "captureBackend": { "enum": ["dxgi", "gdi-beacon-only"] },
+        "clientDecodedFpsValid": { "type": "boolean" },
         "lGlassMs": { "$ref": "#/$defs/distribution" },
         "lGuestMs": { "$ref": "#/$defs/distribution" },
         "lWireMs": { "$ref": "#/$defs/distribution" },

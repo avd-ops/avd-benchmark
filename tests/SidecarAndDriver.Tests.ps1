@@ -283,10 +283,24 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
         }
 
         # Interactive session fail-closed on Session 0 / locked desktop
+        $guardInstallRoot = Join-Path $TestDrive 'drv-guard-install'
+        New-Item -ItemType Directory -Path $guardInstallRoot -Force | Out-Null
+        $guardStub = Join-Path $guardInstallRoot 'stub-runner.ps1'
+        [System.IO.File]::WriteAllText($guardStub, "# stub`n", [System.Text.UTF8Encoding]::new($false))
+        $guardHash = (Get-FileHash -LiteralPath $guardStub -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText(
+            (Join-Path $guardInstallRoot 'manifest.sha256.json'),
+            (@{ schema = 'avd-benchmark-rpa-manifest/v1'; files = @(@{ path = 'stub-runner.ps1'; sha256 = $guardHash }) } | ConvertTo-Json -Depth 4),
+            [System.Text.UTF8Encoding]::new($false)
+        )
         {
             & $bootstrapPath -Action Start -ScratchRoot $scratchRoot -SecretsRoot $secretsRoot -DriverSid 'S-1-5-21-100-200-300-1001' `
+                -InstallRoot $guardInstallRoot `
+                -CanaryEndpoints @('example.com:443', '203.0.113.1:443') `
+                -InternalHealthEndpoint '10.0.0.4:443' `
+                -EgressProbe { param($ep, $role) return @{ Connected = ($role -eq 'internal') } } `
                 -SessionValidator { return @{ sessionId = 0; desktopName = 'Winlogon' } }
-        } | Should -Throw
+        } | Should -Throw '*SessionId*'
 
         # Saturation guard: <30s must not trip, >=30s must trip
         $telemPath = Join-Path $TestDrive 'driver-telem.json'
@@ -316,8 +330,16 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
         $bootstrapPath = Join-Path $script:RepoRoot 'infra' 'driver-vm' 'driver-bootstrap.ps1'
         $scratchRoot = Join-Path $TestDrive 'drv-flow-scratch'
         $secretsRoot = Join-Path $TestDrive 'drv-flow-secrets'
-        $runnerStub = Join-Path $TestDrive 'scenario-runner.ps1'
+        $installRoot = Join-Path $TestDrive 'drv-flow-install'
+        New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
+        $runnerStub = Join-Path $installRoot 'scenario-runner.ps1'
         [System.IO.File]::WriteAllText($runnerStub, "# stub`n", [System.Text.UTF8Encoding]::new($false))
+        $runnerHash = (Get-FileHash -LiteralPath $runnerStub -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText(
+            (Join-Path $installRoot 'manifest.sha256.json'),
+            (@{ schema = 'avd-benchmark-rpa-manifest/v1'; files = @(@{ path = 'scenario-runner.ps1'; sha256 = $runnerHash }) } | ConvertTo-Json -Depth 4),
+            [System.Text.UTF8Encoding]::new($false)
+        )
         $sid = 'S-1-5-21-100-200-300-1001'
 
         $reg = & $bootstrapPath -Action RegisterTask -ScratchRoot $scratchRoot -SecretsRoot $secretsRoot -DriverSid $sid `
@@ -329,6 +351,10 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
         $reg.Details.scenarioRunnerPath | Should -Be $runnerStub
 
         $startRes = & $bootstrapPath -Action Start -ScratchRoot $scratchRoot -SecretsRoot $secretsRoot -DriverSid $sid `
+            -InstallRoot $installRoot `
+            -CanaryEndpoints @('example.com:443', '203.0.113.1:443') `
+            -InternalHealthEndpoint '10.0.0.4:443' `
+            -EgressProbe { param($ep, $role) return @{ Connected = ($role -eq 'internal') } } `
             -ScenarioRunnerPath $runnerStub `
             -SessionValidator { return @{ SessionId = 2; InputDesktopName = 'Default' } } `
             -JobProcessRunner { param($exe, $argList, $timeout, $meta) return @{ ExitCode = 0 } }

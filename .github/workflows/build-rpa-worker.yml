@@ -41,15 +41,19 @@ jobs:
       - name: Build FixtureApp (net48)
         run: dotnet build src/AvdBenchmark.FixtureApp/AvdBenchmark.FixtureApp.csproj -c Release -o out/rpa-bundle
 
-      # Follow-up (M4): generate and commit src/AvdBenchmark.RpaWorker/packages.lock.json
-      # with the .NET 8 SDK and enforce -p:RestoreLockedMode=true unconditionally.
-      - name: Build RpaWorker (net48, locked NuGet when lockfile present)
+      - name: Build RpaWorker (net48, locked NuGet)
+        run: dotnet build src/AvdBenchmark.RpaWorker/AvdBenchmark.RpaWorker.csproj -c Release -p:RestoreLockedMode=true -o out/rpa-bundle
+
+      - name: Build DriverCapture (net48)
+        run: dotnet build src/AvdBenchmark.DriverCapture/AvdBenchmark.DriverCapture.csproj -c Release -o out/rpa-bundle
+
+      - name: Run bundle self-tests
+        shell: pwsh
         run: |
-          if (Test-Path src/AvdBenchmark.RpaWorker/packages.lock.json) {
-            dotnet build src/AvdBenchmark.RpaWorker/AvdBenchmark.RpaWorker.csproj -c Release -p:RestoreLockedMode=true -o out/rpa-bundle
-          } else {
-            dotnet build src/AvdBenchmark.RpaWorker/AvdBenchmark.RpaWorker.csproj -c Release -o out/rpa-bundle
-          }
+          .\out\rpa-bundle\AvdBenchmark.RpaWorker.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "AvdBenchmark.RpaWorker.exe --self-test failed ($LASTEXITCODE)" }
+          .\out\rpa-bundle\AvdBenchmark.DriverCapture.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "AvdBenchmark.DriverCapture.exe --self-test failed ($LASTEXITCODE)" }
 
       - name: Generate SHA-256 manifest
         id: manifest
