@@ -5,9 +5,17 @@
     <AssemblyName>AvdBenchmark.RpaWorker</AssemblyName>
     <RootNamespace>AvdBenchmark.RpaWorker</RootNamespace>
     <Deterministic>true</Deterministic>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\AvdBenchmark.FixtureApp\BeaconCodec.cs" Link="BeaconCodec.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
   </ItemGroup>
 </Project>
