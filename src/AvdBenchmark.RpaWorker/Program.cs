@@ -1277,12 +1277,15 @@ namespace AvdBenchmark.RpaWorker
                     }
                     var ownerSid = new SecurityIdentifier(pSidOwner);
                     var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                    var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
                     SecurityIdentifier currentUserSid = null;
                     using (var id = WindowsIdentity.GetCurrent())
                     {
                         currentUserSid = id != null ? id.User : null;
                     }
-                    if (!ownerSid.Equals(systemSid) && (currentUserSid == null || !ownerSid.Equals(currentUserSid)))
+                    if (!ownerSid.Equals(systemSid)
+                        && !ownerSid.Equals(adminsSid)
+                        && (currentUserSid == null || !ownerSid.Equals(currentUserSid)))
                     {
                         throw new UnauthorizedAccessException("Untrusted owner SID on ledger.");
                     }
