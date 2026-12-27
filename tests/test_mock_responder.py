@@ -11,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SIDECAR_DIR = REPO_ROOT / "infra" / "sidecar-vm"
@@ -628,6 +630,27 @@ class TestMockResponder(unittest.TestCase):
         err_head, _, err_body = err_stub.wfile.writes[0].partition(b"\r\n\r\n")
         self.assertIn(b"Connection: close", err_head.split(b"\r\n"))
         self.assertEqual(json.loads(err_body.decode("utf-8")), {"error": "bad"})
+
+    def test_raw_monotonic_ns_prefers_clock_monotonic_raw(self) -> None:
+        if str(SIDECAR_DIR) not in sys.path:
+            sys.path.insert(0, str(SIDECAR_DIR))
+        import mock_responder  # type: ignore[import-not-found]
+
+        with (
+            mock.patch.object(time, "CLOCK_MONOTONIC_RAW", 4, create=True),
+            mock.patch.object(time, "clock_gettime_ns", return_value=123456789, create=True) as get_raw,
+            mock.patch.object(time, "monotonic_ns", return_value=987654321) as get_mono,
+        ):
+            self.assertEqual(mock_responder._raw_monotonic_ns(), 123456789)
+            get_raw.assert_called_once_with(4)
+            get_mono.assert_not_called()
+
+        with (
+            mock.patch.object(time, "CLOCK_MONOTONIC_RAW", None, create=True),
+            mock.patch.object(time, "monotonic_ns", return_value=987654321) as get_mono,
+        ):
+            self.assertEqual(mock_responder._raw_monotonic_ns(), 987654321)
+            get_mono.assert_called_once()
 
     def test_keepalive_clock_burst(self) -> None:
         ctx = self._client_context(self.driver_crt, self.driver_key)

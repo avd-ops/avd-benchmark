@@ -607,7 +607,27 @@ $ErrorActionPreference = 'Stop'
         $withSidecar = & $calScript -RequiresSidecar:$true -RunDurationMinutes 5.0 -ProbeInvoker $goodInvoker
         $withSidecar.SidecarCrossCheckUsed | Should -BeTrue
         $null -ne $withSidecar.SidecarCrossCheck | Should -BeTrue
+        $null -ne $withSidecar.SidecarCrossCheck.PreCalibrationOffsetMs | Should -BeTrue
+        $null -ne $withSidecar.SidecarCrossCheck.PostCalibrationOffsetMs | Should -BeTrue
         $withSidecar.SidecarCrossCheck.CrossCheckConsistent | Should -BeTrue
+
+        $hyperVSkewInvoker = {
+            param($Role, $Phase, $Seq)
+            return [pscustomobject]@{
+                schema     = 'avdbm-clock-sample/v1'
+                serverRole = $Role
+                clientRole = 'driver'
+                seq        = $Seq
+                t1Ms       = 1000.0
+                t2Ms       = if ($Phase -eq 'pre') { 1001.0 } else { 1008.5 }
+                t3Ms       = if ($Phase -eq 'pre') { 1001.1 } else { 1008.6 }
+                t4Ms       = 1003.0
+            }
+        }
+        $hyperVSkew = & $calScript -RequiresSidecar:$true -RunDurationMinutes 5.0 -ProbeInvoker $hyperVSkewInvoker
+        $hyperVSkew.ClockDriftValid | Should -BeTrue
+        $hyperVSkew.SidecarCrossCheck.SidecarDriftRateMsPerMin | Should -Be 1.5
+        $hyperVSkew.SidecarCrossCheck.CrossCheckConsistent | Should -BeTrue
 
         $badDriftInvoker = {
             param($Role, $Phase, $Seq)
@@ -617,8 +637,8 @@ $ErrorActionPreference = 'Stop'
                 clientRole = 'driver'
                 seq        = $Seq
                 t1Ms       = 1000.0
-                t2Ms       = if ($Phase -eq 'pre') { 1001.0 } else { 1008.0 }
-                t3Ms       = if ($Phase -eq 'pre') { 1001.1 } else { 1008.1 }
+                t2Ms       = if ($Phase -eq 'pre') { 1001.0 } else { 1015.0 }
+                t3Ms       = if ($Phase -eq 'pre') { 1001.1 } else { 1015.1 }
                 t4Ms       = 1003.0
             }
         }

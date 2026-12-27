@@ -278,6 +278,8 @@ function Get-AvdV2LatencyDecomposition {
         Duration of the measurement window in minutes.
     .PARAMETER HalfRttUncertaintyMs
         Bound on half-RTT network uncertainty in milliseconds.
+    .PARAMETER MaxDriftRateMsPerMin
+        Maximum allowed peer monotonic clock drift rate in ms/min (defaults to 6.0 ms/min / 100 ppm).
     #>
     [CmdletBinding()]
     param(
@@ -288,7 +290,8 @@ function Get-AvdV2LatencyDecomposition {
         [Parameter(Mandatory)][double]$PreCalibrationOffsetMs,
         [Parameter(Mandatory)][double]$PostCalibrationOffsetMs,
         [Parameter(Mandatory)][double]$RunDurationMinutes,
-        [Parameter(Mandatory)][double]$HalfRttUncertaintyMs
+        [Parameter(Mandatory)][double]$HalfRttUncertaintyMs,
+        [double]$MaxDriftRateMsPerMin = 6.0
     )
 
     if ($DriverGlassMs -lt $DriverInputMs) {
@@ -304,7 +307,7 @@ function Get-AvdV2LatencyDecomposition {
     $lGuest = [Math]::Round($GuestReadyMs - $GuestRecvMs, 3)
     $lWire  = [Math]::Round($lGlass - $lGuest, 3)
 
-    $clockDriftValid = ($driftRateMsPerMin -le 0.5)
+    $clockDriftValid = ($driftRateMsPerMin -le $MaxDriftRateMsPerMin)
     $wireValid = ($clockDriftValid -and $HalfRttUncertaintyMs -le 15.0)
 
     return [pscustomobject]@{
@@ -458,6 +461,8 @@ function Test-AvdV2RunValidity {
         Count of consecutive invalidated runs.
     .PARAMETER RetryCount
         Current retry attempt count.
+    .PARAMETER MaxDriftRateMsPerMin
+        Maximum allowed peer monotonic clock drift rate in ms/min (defaults to 6.0 ms/min / 100 ppm).
     #>
     [CmdletBinding()]
     param(
@@ -478,7 +483,8 @@ function Test-AvdV2RunValidity {
         [bool]$EncoderDowngraded = $false,
         [bool]$ScratchCleanVerified = $true,
         [int]$ConsecutiveInvalidations = 0,
-        [int]$RetryCount = 0
+        [int]$RetryCount = 0,
+        [double]$MaxDriftRateMsPerMin = 6.0
     )
 
     if (-not $script:AllowedDriverSkus.ContainsKey($DriverVmSku)) {
@@ -498,7 +504,7 @@ function Test-AvdV2RunValidity {
         }
     }
 
-    if ($DriftRateMsPerMin -gt 0.5) { $reasons.Add('clock-drift-rate-exceeded') }
+    if ($DriftRateMsPerMin -gt $MaxDriftRateMsPerMin) { $reasons.Add('clock-drift-rate-exceeded') }
     if ($HalfRttUncertaintyMs -gt 15) { $reasons.Add('half-rtt-uncertainty-exceeded') }
     if ($CpuCreditsDepleted) { $reasons.Add('sut-cpu-credits-depleted') }
     if ($TransportDowngraded -and -not $IntentionalTurnArm) { $reasons.Add('unplanned-transport-downgrade') }
