@@ -415,7 +415,7 @@ Describe 'Install-AvdBenchmarkGuest.ps1 & New-AvdBenchmarkOfflineBundle.ps1' {
         $code | Should -Match "BUILTIN\\Users"
         $code | Should -Match '\$SessionUserGroup'
         $code | Should -Match '\$UserProfilesRoot'
-        $code | Should -Match "Get-Process -Name 'ghosts'"
+        $code | Should -Match "ghosts', 'msedgedriver', 'chromedriver"
     }
 
     It 'bundles user twin templates cleanly and blocks non-OSS DLLs unless overridden' {
@@ -487,5 +487,139 @@ Describe 'Invoke-AvdUserTwinWatchdog' {
         $res.TimedOut | Should -BeTrue
         $res.DurationMs | Should -BeLessThan 10000
         Test-Path -LiteralPath $stopFile | Should -BeTrue
+    }
+
+    It 'injects SE_OFFLINE and SE_AVOID_STATS by default to block Selenium Manager egress' {
+        $pwshExe = (Get-Process -Id $PID).Path
+        $res = Invoke-AvdUserTwinWatchdog `
+            -FilePath $pwshExe `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'Write-Output ("OFFLINE=" + $env:SE_OFFLINE + ";STATS=" + $env:SE_AVOID_STATS + ";CUSTOM=" + $env:AVD_TEST_KEY)') `
+            -TimeoutSeconds 5 `
+            -EnvironmentVariables @{ AVD_TEST_KEY = 'ok' }
+
+        $res.TimedOut | Should -BeFalse
+        $res.ExitCode | Should -Be 0
+        $res.Stdout | Should -Match 'OFFLINE=true;STATS=true;CUSTOM=ok'
+    }
+}
+
+Describe 'Offline WebDriver Staging (Phase 2b prep)' {
+    It 'validates co-located msedgedriver.exe SHA-256 and major version and fails closed on mismatch or missing file' {
+        $twinDir = Join-Path $TestDrive 'wd-stage'
+        New-Item -ItemType Directory -Path $twinDir -Force | Out-Null
+        $fakeExe = Join-Path $twinDir 'ghosts.exe'
+        $fakeWd = Join-Path $twinDir 'msedgedriver.exe'
+        Set-Content -LiteralPath $fakeExe -Value 'exe' -Encoding ascii
+
+        $missing = Test-AvdUserTwinWebDriverStaging -TwinBinaryPath $fakeExe
+        $missing.IsValid | Should -BeFalse
+        ($missing.Errors -join ' ') | Should -Match 'not found'
+
+        Set-Content -LiteralPath $fakeWd -Value 'driver-bytes' -Encoding ascii
+        $goodSha = (Get-FileHash -LiteralPath $fakeWd -Algorithm SHA256).Hash.ToLowerInvariant()
+
+        $ok = Test-AvdUserTwinWebDriverStaging `
+            -TwinBinaryPath $fakeExe `
+            -DriverFileName 'msedgedriver.exe' `
+            -ExpectedSha256 $goodSha `
+            -ExpectedBrowserMajorVersion 134 `
+            -ActualDriverMajorVersion 134
+        $ok.IsValid | Should -BeTrue
+        $ok.Sha256 | Should -Be $goodSha
+        $ok.DriverMajorVersion | Should -Be 134
+
+        $badSha = Test-AvdUserTwinWebDriverStaging -TwinBinaryPath $fakeExe -ExpectedSha256 ('0' * 64)
+        $badSha.IsValid | Should -BeFalse
+        ($badSha.Errors -join ' ') | Should -Match 'SHA-256 mismatch'
+
+        $badVer = Test-AvdUserTwinWebDriverStaging -TwinBinaryPath $fakeExe -ExpectedBrowserMajorVersion 134 -ActualDriverMajorVersion 133
+        $badVer.IsValid | Should -BeFalse
+        ($badVer.Errors -join ' ') | Should -Match 'major version mismatch'
+    }
+
+    It 'stages twin tree and msedgedriver.exe into offline bundle under 64-char paths and excludes driver launcher' {
+        $bundlerPath = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'New-AvdBenchmarkOfflineBundle.ps1'
+        $twinSrc = Join-Path $TestDrive 'twin-pub'
+        New-Item -ItemType Directory -Path (Join-Path $twinSrc 'config') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $twinSrc 'ghosts.exe') -Value 'ghosts-bin' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $twinSrc 'config\application.json') -Value '{"HandlersIsEnabled":true}' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $twinSrc 'manifest.sha256.json') -Value '{}' -Encoding ascii
+
+        $wdSrc = Join-Path $TestDrive 'msedgedriver.exe'
+        Set-Content -LiteralPath $wdSrc -Value 'edge-wd-bin' -Encoding ascii
+        $wdSha = (Get-FileHash -LiteralPath $wdSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+
+        $bundleDir = Join-Path $TestDrive 'phase2b-bundle'
+        $out = & $bundlerPath `
+            -OutputPath $bundleDir `
+            -IncludeUserTwinTemplates `
+            -TwinBinaryDirectory $twinSrc `
+            -WebDriverPath $wdSrc `
+            -ExpectedWebDriverSha256 $wdSha
+
+        Test-Path -LiteralPath (Join-Path $bundleDir 'twin\ghosts.exe') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $bundleDir 'twin\msedgedriver.exe') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $bundleDir 'twin\manifest.sha256.json') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $bundleDir 'scripts\twin\Invoke-AvdUserTwinLauncher.ps1') | Should -BeFalse
+
+        $manifest = Get-Content -LiteralPath $out.ManifestPath -Raw | ConvertFrom-Json
+        (Test-AvdUserTwinManifestMitOnly -Manifest $manifest -RequireWebDriver).IsValid | Should -BeTrue
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmarkV2.psm1') -Force
+        $prov = Test-AvdV2ManifestProvenance -RootPath $bundleDir -ManifestPath $out.ManifestPath
+        $prov.IsValid | Should -BeTrue -Because ($prov.Errors -join '; ')
+
+        $badWdName = Join-Path $TestDrive 'wrongdriver.exe'
+        Set-Content -LiteralPath $badWdName -Value 'x' -Encoding ascii
+        { & $bundlerPath -OutputPath (Join-Path $TestDrive 'b-name') -WebDriverPath $badWdName } | Should -Throw '*must be msedgedriver.exe or chromedriver.exe*'
+        { & $bundlerPath -OutputPath (Join-Path $TestDrive 'b-sha') -WebDriverPath $wdSrc -ExpectedWebDriverSha256 ('a' * 64) } | Should -Throw '*SHA-256 mismatch*'
+
+        $longSub = Join-Path $twinSrc 'a\b\c\d\e\f\g'
+        New-Item -ItemType Directory -Path $longSub -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $longSub ('x' * 55 + '.dll')) -Value 'x' -Encoding ascii
+        { & $bundlerPath -OutputPath (Join-Path $TestDrive 'b-long') -TwinBinaryDirectory $twinSrc } | Should -Throw '*64-character*'
+    }
+
+    It 'fails closed in real-mode browser workload when manifest or msedgedriver.exe is missing or tampered' {
+        $workloadScript = Join-Path $script:RepoRoot 'scripts' 'twin' 'Invoke-AvdUserTwinWorkload.ps1'
+        $binDir = Join-Path $TestDrive 'real-wd'
+        New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+        $fakeExe = Join-Path $binDir 'ghosts.exe'
+        Set-Content -LiteralPath $fakeExe -Value 'ghosts-bytes' -Encoding ascii
+        $exeSha = (Get-FileHash -LiteralPath $fakeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+        # Missing manifest must fail closed when -AllowBrowserHandlers is set.
+        {
+            & $workloadScript `
+                -Persona 'light' `
+                -TwinBinaryPath $fakeExe `
+                -ScratchRoot (Join-Path $TestDrive 'scr-no-man') `
+                -AllowBrowserHandlers `
+                -BrowserPreflightPassed `
+                -OutputPath (Join-Path $TestDrive 'out-no-man.json')
+        } | Should -Throw '*verified manifest.sha256.json*'
+
+        # Manifest without msedgedriver.exe fails closed.
+        $fakeWd = Join-Path $binDir 'msedgedriver.exe'
+        Set-Content -LiteralPath $fakeWd -Value 'wd-bytes' -Encoding ascii
+        $manifestPath = Join-Path $binDir 'manifest.sha256.json'
+        $manifestObj = @{
+            schema = 'avd-benchmark-manifest/v1'
+            files  = @(
+                @{ path = 'ghosts.exe'; sha256 = $exeSha },
+                @{ path = 'msedgedriver.exe'; sha256 = ('f' * 64) }
+            )
+        }
+        Set-Content -LiteralPath $manifestPath -Value ($manifestObj | ConvertTo-Json -Depth 4) -Encoding ascii
+
+        {
+            & $workloadScript `
+                -Persona 'light' `
+                -TwinBinaryPath $fakeExe `
+                -ManifestPath $manifestPath `
+                -ScratchRoot (Join-Path $TestDrive 'scr-bad-wd') `
+                -AllowBrowserHandlers `
+                -BrowserPreflightPassed `
+                -OutputPath (Join-Path $TestDrive 'out-bad-wd.json')
+        } | Should -Throw '*Offline WebDriver staging check failed*'
     }
 }

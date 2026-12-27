@@ -36,6 +36,8 @@
     Opt-in switch enabling browser handlers (requires -BrowserPreflightPassed and pre-staged WebDriver in manifest).
 .PARAMETER BrowserPreflightPassed
     Confirms the browser Job Object and air-gapped mock sidecar pre-flight passed before running browser handlers.
+.PARAMETER ExpectedBrowserMajorVersion
+    Optional expected Edge major version verified against the pre-staged msedgedriver.exe when browser handlers are enabled (0 skips version check).
 .PARAMETER StepCount
     Number of deterministic weighted steps to execute in OneShot mode (1..500).
 .PARAMETER Seed
@@ -112,6 +114,10 @@ param(
 
     [Parameter()]
     [switch]$BrowserPreflightPassed,
+
+    [Parameter()]
+    [ValidateRange(0, 9999)]
+    [int]$ExpectedBrowserMajorVersion = 0,
 
     [Parameter()]
     [ValidateRange(1, 500)]
@@ -297,6 +303,9 @@ if ($null -eq $StepExecutor) {
         $sibling = Join-Path $binDir 'manifest.sha256.json'
         if (Test-Path -LiteralPath $sibling -PathType Leaf) { $sibling } else { '' }
     }
+    if ($AllowBrowserHandlers -and [string]::IsNullOrWhiteSpace($effectiveManifestPath)) {
+        throw 'Browser handlers require a verified manifest.sha256.json pinning ghosts.exe and msedgedriver.exe.'
+    }
     if (-not [string]::IsNullOrWhiteSpace($effectiveManifestPath)) {
         if (-not (Test-Path -LiteralPath $effectiveManifestPath -PathType Leaf)) {
             throw "Twin manifest not found: $effectiveManifestPath"
@@ -318,6 +327,24 @@ if ($null -eq $StepExecutor) {
         $expectedSha = ([string]$binEntry[0].sha256).ToLowerInvariant()
         if ($actualSha -ne $expectedSha) {
             throw "Twin binary SHA-256 mismatch for '$binRel' (expected $expectedSha, got $actualSha)."
+        }
+
+        if ($AllowBrowserHandlers) {
+            $driverExpectedPath = Join-Path $binDir 'msedgedriver.exe'
+            $driverRel = [System.IO.Path]::GetRelativePath($manifestRoot, $driverExpectedPath).Replace('\', '/')
+            $driverEntry = @($manifestObj.files | Where-Object { ([string]$_.path).Replace('\', '/') -ieq $driverRel })
+            if ($driverEntry.Count -eq 0) {
+                throw "Pre-staged WebDriver '$driverRel' is not listed in manifest: $effectiveManifestPath"
+            }
+            $driverExpectedSha = ([string]$driverEntry[0].sha256).ToLowerInvariant()
+            $driverCheck = Test-AvdUserTwinWebDriverStaging `
+                -TwinBinaryPath $resolvedBin `
+                -DriverFileName 'msedgedriver.exe' `
+                -ExpectedSha256 $driverExpectedSha `
+                -ExpectedBrowserMajorVersion $ExpectedBrowserMajorVersion
+            if (-not $driverCheck.IsValid) {
+                throw "Offline WebDriver staging check failed: $($driverCheck.Errors -join '; ')"
+            }
         }
     }
 }

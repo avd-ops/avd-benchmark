@@ -347,10 +347,12 @@ switch ($Action) {
     }
 
     'Uninstall' {
-        $lingering = Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue
-        if ($null -ne $lingering) {
-            foreach ($proc in @($lingering)) {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        foreach ($procName in @('ghosts', 'msedgedriver', 'chromedriver')) {
+            $lingering = Get-Process -Name $procName -ErrorAction SilentlyContinue
+            if ($null -ne $lingering) {
+                foreach ($proc in @($lingering)) {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                }
             }
         }
         if (-not [string]::IsNullOrWhiteSpace($UserTwinLocalAppDataFolder) -and ($UserTwinLocalAppDataFolder -notmatch '^[A-Za-z0-9._-]{1,64}$')) {
