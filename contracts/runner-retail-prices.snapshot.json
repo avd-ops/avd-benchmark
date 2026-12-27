@@ -1,6 +1,6 @@
 {
   "schema": "avd-runner-retail-prices/v1",
-  "pricedAtUtc": "2026-12-26T00:00:00Z",
+  "pricedAtUtc": "2026-12-27T00:00:00Z",
   "snapshotWarnDays": 30,
   "currencyCode": "USD",
   "priceSource": "azure-retail-prices-snapshot",
@@ -37,7 +37,7 @@
     { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_NV4ads_V710_v5", "unit": "1 Hour", "retailPrice": 0.396 },
     { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_NV6ads_A10_v5", "unit": "1 Hour", "retailPrice": 0.73 },
     { "cloud": "commercial", "region": "centralus", "meterKey": "disk:P10_LRS", "unit": "1/Month", "retailPrice": 19.71 },
-    { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_B2s", "unit": "1 Hour", "retailPrice": 0.0458 },
+    { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_B2s", "unit": "1 Hour", "retailPrice": 0.0499 },
     { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_B2ats_v2", "unit": "1 Hour", "retailPrice": 0.0207 },
     { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_D2s_v5", "unit": "1 Hour", "retailPrice": 0.1056 },
     { "cloud": "commercial", "region": "centralus", "meterKey": "vm:Standard_D2as_v6", "unit": "1 Hour", "retailPrice": 0.103 },
