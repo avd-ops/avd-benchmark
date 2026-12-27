@@ -104,11 +104,13 @@ test('all four persona timeline templates stay MIT-only, sum to 100%, and remain
   assert.deepEqual([...seenPersonas].sort(), ['heavy', 'light', 'medium', 'power']);
 });
 
-test('user-twin Phase 2a PowerShell scripts stay strictly ASCII and leak-clean', () => {
+test('user-twin Phase 2a/2b PowerShell scripts stay strictly ASCII and leak-clean', () => {
   for (const rel of [
     'packaging/federalavd/Build-AvdUserTwinGhosts.ps1',
     'scripts/twin/Invoke-AvdUserTwinWorkload.ps1',
-    'scripts/twin/AvdUserTwin.psm1'
+    'scripts/twin/AvdUserTwin.psm1',
+    'scripts/twin/AvdUserTwinLauncher.psm1',
+    'scripts/twin/Invoke-AvdUserTwinLauncher.ps1'
   ]) {
     const raw = read(rel);
     assert.doesNotMatch(raw, /[^\x00-\x7f]/, `${rel}: must be strictly ASCII`);

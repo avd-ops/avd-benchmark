@@ -453,6 +453,9 @@ function Invoke-AvdUserTwinWatchdog {
         Optional working directory for the launched process.
     .PARAMETER StopFilePath
         Optional stop.txt path created on timeout before hard-killing the process tree.
+    .PARAMETER EnvironmentVariables
+        Optional hashtable of additional environment variables applied to the child process.
+        SE_OFFLINE=true and SE_AVOID_STATS=true are always set by default to block Selenium Manager egress.
     #>
     [CmdletBinding()]
     param(
@@ -470,7 +473,10 @@ function Invoke-AvdUserTwinWatchdog {
         [string]$WorkingDirectory = '',
 
         [Parameter()]
-        [string]$StopFilePath = ''
+        [string]$StopFilePath = '',
+
+        [Parameter()]
+        [hashtable]$EnvironmentVariables = @{}
     )
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -480,6 +486,11 @@ function Invoke-AvdUserTwinWatchdog {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.Environment['SE_OFFLINE'] = 'true'
+    $psi.Environment['SE_AVOID_STATS'] = 'true'
+    foreach ($envKey in $EnvironmentVariables.Keys) {
+        $psi.Environment[[string]$envKey] = [string]$EnvironmentVariables[$envKey]
+    }
     foreach ($arg in @($ArgumentList)) {
         [void]$psi.ArgumentList.Add($arg)
     }
@@ -704,11 +715,113 @@ function ConvertTo-AvdUserTwinMitOnlyCsproj {
     }
 }
 
+function Test-AvdUserTwinWebDriverStaging {
+    <#
+    .SYNOPSIS
+        Verifies a pre-staged offline WebDriver binary beside ghosts.exe.
+    .DESCRIPTION
+        Confirms the WebDriver binary exists directly beside TwinBinaryPath (matching upstream
+        GHOSTS BrowserEdge.cs and BrowserChrome.cs AppDomain.CurrentDomain.BaseDirectory discovery),
+        is not a reparse point, optionally matches an expected SHA-256 digest, and optionally matches
+        an expected browser major version.
+    .PARAMETER TwinBinaryPath
+        Path to the MIT-only Ghosts.Client.Universal executable (ghosts.exe).
+    .PARAMETER DriverFileName
+        WebDriver executable filename to verify beside TwinBinaryPath (msedgedriver.exe or chromedriver.exe).
+    .PARAMETER ExpectedSha256
+        Optional 64-character hex SHA-256 digest the staged WebDriver must match.
+    .PARAMETER ExpectedBrowserMajorVersion
+        Optional expected browser major version (0 skips version checking).
+    .PARAMETER ActualDriverMajorVersion
+        Optional explicit driver major version override for offline unit testing (0 reads PE FileVersionInfo).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$TwinBinaryPath,
+
+        [Parameter()]
+        [ValidateSet('msedgedriver.exe', 'chromedriver.exe')]
+        [string]$DriverFileName = 'msedgedriver.exe',
+
+        [Parameter()]
+        [string]$ExpectedSha256 = '',
+
+        [Parameter()]
+        [ValidateRange(0, 9999)]
+        [int]$ExpectedBrowserMajorVersion = 0,
+
+        [Parameter()]
+        [ValidateRange(0, 9999)]
+        [int]$ActualDriverMajorVersion = 0
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $driverDir = Split-Path -Parent $TwinBinaryPath
+    $driverPath = if ([string]::IsNullOrWhiteSpace($driverDir)) {
+        $DriverFileName
+    } else {
+        Join-Path $driverDir $DriverFileName
+    }
+    $actualSha = ''
+    $resolvedMajor = 0
+
+    if (-not (Test-Path -LiteralPath $driverPath -PathType Leaf)) {
+        $errors.Add("Pre-staged WebDriver binary not found beside twin executable: $driverPath")
+    } else {
+        $item = Get-Item -LiteralPath $driverPath -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $errors.Add("WebDriver binary must not be a reparse point: $driverPath")
+        } else {
+            $actualSha = (Get-FileHash -LiteralPath $driverPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+                if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+                    $errors.Add("ExpectedSha256 must be a 64-character hex string.")
+                } elseif ($actualSha -ne $ExpectedSha256.ToLowerInvariant()) {
+                    $errors.Add("WebDriver SHA-256 mismatch for '$DriverFileName' (expected $($ExpectedSha256.ToLowerInvariant()), got $actualSha).")
+                }
+            }
+
+            if ($ActualDriverMajorVersion -gt 0) {
+                $resolvedMajor = $ActualDriverMajorVersion
+            } else {
+                try {
+                    $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($item.FullName)
+                    if ($verInfo.ProductMajorPart -gt 0) {
+                        $resolvedMajor = [int]$verInfo.ProductMajorPart
+                    } elseif ($verInfo.FileMajorPart -gt 0) {
+                        $resolvedMajor = [int]$verInfo.FileMajorPart
+                    }
+                } catch {
+                    $resolvedMajor = 0
+                }
+            }
+
+            if ($ExpectedBrowserMajorVersion -gt 0) {
+                if ($resolvedMajor -le 0) {
+                    $errors.Add("Could not determine major version for '$DriverFileName' to verify against browser major version $ExpectedBrowserMajorVersion.")
+                } elseif ($resolvedMajor -ne $ExpectedBrowserMajorVersion) {
+                    $errors.Add("WebDriver major version mismatch for '$DriverFileName' (expected $ExpectedBrowserMajorVersion, got $resolvedMajor).")
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        IsValid            = ($errors.Count -eq 0)
+        DriverPath         = $driverPath
+        Sha256             = $actualSha
+        DriverMajorVersion = $resolvedMajor
+        Errors             = $errors.ToArray()
+    }
+}
+
 Export-ModuleMember -Function @(
     'Test-AvdUserTwinRelativePath',
     'Test-AvdUserTwinConfig',
     'Test-AvdUserTwinTimeline',
     'Test-AvdUserTwinManifestMitOnly',
+    'Test-AvdUserTwinWebDriverStaging',
     'ConvertTo-AvdUserTwinMitOnlyCsproj',
     'Resolve-AvdUserTwinPaths',
     'Invoke-AvdUserTwinWatchdog'

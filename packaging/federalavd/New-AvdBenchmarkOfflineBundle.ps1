@@ -17,6 +17,15 @@
     Includes templates/user-twin/*.json and contracts/user-twin-*.schema.json in the generated offline bundle.
 .PARAMETER AllowExternalByoRedemption
     Allows operator-supplied Redemption.dll or Redemption64.dll in AdditionalBinaryPaths for licensed external labs only.
+.PARAMETER TwinBinaryDirectory
+    Optional directory containing a trimmed MIT-only Ghosts.Client.Universal publish tree to stage under twin/ in the bundle.
+    Skips root manifest.sha256.json and enforces the 64-character relative path limit required by Test-AvdV2ManifestProvenance.
+.PARAMETER WebDriverPath
+    Optional path to a pre-staged msedgedriver.exe or chromedriver.exe binary staged directly under twin/ beside ghosts.exe.
+.PARAMETER ExpectedWebDriverSha256
+    Optional 64-character hex SHA-256 digest verified against WebDriverPath before copying into the bundle.
+.PARAMETER ExpectedBrowserMajorVersion
+    Optional expected browser major version verified against WebDriverPath PE FileVersionInfo before copying (0 skips version check).
 #>
 [CmdletBinding()]
 param(
@@ -30,7 +39,20 @@ param(
     [switch]$IncludeUserTwinTemplates,
 
     [Parameter()]
-    [switch]$AllowExternalByoRedemption
+    [switch]$AllowExternalByoRedemption,
+
+    [Parameter()]
+    [string]$TwinBinaryDirectory = '',
+
+    [Parameter()]
+    [string]$WebDriverPath = '',
+
+    [Parameter()]
+    [string]$ExpectedWebDriverSha256 = '',
+
+    [Parameter()]
+    [ValidateRange(0, 9999)]
+    [int]$ExpectedBrowserMajorVersion = 0
 )
 
 Set-StrictMode -Version Latest
@@ -94,6 +116,81 @@ foreach ($bin in $AdditionalBinaryPaths) {
         throw "Proprietary binary disallowed in MIT-only offline bundle: $leaf (use -AllowExternalByoRedemption only for licensed external labs)"
     }
     $copyMap += @{ Src = $bin; Rel = "bin/$leaf" }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($TwinBinaryDirectory)) {
+    if (-not (Test-Path -LiteralPath $TwinBinaryDirectory -PathType Container)) {
+        throw "TwinBinaryDirectory not found: $TwinBinaryDirectory"
+    }
+    $twinDirItem = Get-Item -LiteralPath $TwinBinaryDirectory -Force
+    if (($twinDirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "TwinBinaryDirectory must not be a reparse point: $TwinBinaryDirectory"
+    }
+    $resolvedTwinDir = (Resolve-Path -LiteralPath $TwinBinaryDirectory).Path
+    $pendingDirs = [System.Collections.Generic.Queue[string]]::new()
+    $pendingDirs.Enqueue($resolvedTwinDir)
+    while ($pendingDirs.Count -gt 0) {
+        $curDir = $pendingDirs.Dequeue()
+        foreach ($child in (Get-ChildItem -LiteralPath $curDir -Force)) {
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Reparse point disallowed inside TwinBinaryDirectory: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) {
+                $pendingDirs.Enqueue($child.FullName)
+                continue
+            }
+            $innerRel = [System.IO.Path]::GetRelativePath($resolvedTwinDir, $child.FullName).Replace('\', '/')
+            if ($innerRel -ieq 'manifest.sha256.json') { continue }
+            $leaf = $child.Name
+            if ($leaf -match '^(Interop\.)?AutoItX.*\.(dll|exe)$') {
+                throw "Non-OSS binary disallowed in TwinBinaryDirectory: $innerRel"
+            }
+            if (($leaf -match '^(Interop\.)?Redemption(64)?\.dll$') -and (-not $AllowExternalByoRedemption)) {
+                throw "Proprietary binary disallowed in MIT-only TwinBinaryDirectory: $innerRel (use -AllowExternalByoRedemption only for licensed external labs)"
+            }
+            $bundleRel = "twin/$innerRel"
+            if ($bundleRel -notmatch '^[A-Za-z0-9._/-]{1,64}$') {
+                throw "Twin bundle relative path exceeds 64-character or character-set limit: $bundleRel"
+            }
+            $copyMap += @{ Src = $child.FullName; Rel = $bundleRel }
+        }
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($WebDriverPath)) {
+    if (-not (Test-Path -LiteralPath $WebDriverPath -PathType Leaf)) {
+        throw "WebDriverPath not found: $WebDriverPath"
+    }
+    $wdItem = Get-Item -LiteralPath $WebDriverPath -Force
+    if (($wdItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "WebDriverPath must not be a reparse point: $WebDriverPath"
+    }
+    $wdLeaf = $wdItem.Name
+    if ($wdLeaf -notmatch '^(msedgedriver|chromedriver)\.exe$') {
+        throw "WebDriverPath must be msedgedriver.exe or chromedriver.exe (got '$wdLeaf')."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedWebDriverSha256)) {
+        if ($ExpectedWebDriverSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'ExpectedWebDriverSha256 must be a 64-character hex string.'
+        }
+        $actualWdSha = (Get-FileHash -LiteralPath $wdItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualWdSha -ne $ExpectedWebDriverSha256.ToLowerInvariant()) {
+            throw "WebDriver SHA-256 mismatch for '$wdLeaf' (expected $($ExpectedWebDriverSha256.ToLowerInvariant()), got $actualWdSha)."
+        }
+    }
+    if ($ExpectedBrowserMajorVersion -gt 0) {
+        $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($wdItem.FullName)
+        $wdMajor = if ($verInfo.ProductMajorPart -gt 0) { [int]$verInfo.ProductMajorPart } else { [int]$verInfo.FileMajorPart }
+        if ($wdMajor -le 0 -or $wdMajor -ne $ExpectedBrowserMajorVersion) {
+            throw "WebDriver major version mismatch for '$wdLeaf' (expected $ExpectedBrowserMajorVersion, got $wdMajor)."
+        }
+    }
+    $wdRel = "twin/$wdLeaf"
+    if ($wdRel -notmatch '^[A-Za-z0-9._/-]{1,64}$') {
+        throw "WebDriver bundle relative path exceeds 64-character limit: $wdRel"
+    }
+    $copyMap = @($copyMap | Where-Object { $_.Rel -ine $wdRel })
+    $copyMap += @{ Src = $wdItem.FullName; Rel = $wdRel }
 }
 
 $entries = [System.Collections.Generic.List[hashtable]]::new()
