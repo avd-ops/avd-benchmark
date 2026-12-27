@@ -10,7 +10,7 @@ Probes the primary SUT-hosted mTLS /clock endpoint (available whether requiresSi
 false or true) using monotonic Stopwatch counters and NTP-style minimum-RTT selection across
 pre-run and post-run bursts (>= 3 samples per burst). When -RequiresSidecar is specified,
 also probes the optional secondary sidecar /clock endpoint to compute cross-check bounds.
-Evaluates ClockDriftValid (<= 0.5 ms/min) and WireAttributionValid (<= 15.0 ms half-RTT).
+Evaluates ClockDriftValid (<= 6.0 ms/min / 100 ppm by default) and WireAttributionValid (<= 15.0 ms half-RTT).
 
 .PARAMETER SutEndpoint
 HTTPS mTLS URL of the SUT primary clock responder (for example https://10.0.0.5:8444/clock).
@@ -27,6 +27,10 @@ Number of monotonic probe samples collected per burst (>= 3). Defaults to 5.
 .PARAMETER RunDurationMinutes
 Elapsed duration between pre-run and post-run calibration bursts in minutes. When 0, elapsed
 Stopwatch time around -PreRunAction is measured (minimum floor 0.01 minutes).
+
+.PARAMETER MaxDriftRateMsPerMin
+Maximum allowed peer monotonic clock drift rate in ms/min before invalidating calibration.
+Defaults to 6.0 ms/min (100 ppm Hyper-V oscillator skew envelope).
 
 .PARAMETER CaCertificatePath
 Optional path to the batch root CA certificate PEM file for live CustomRootTrust mTLS verification.
@@ -71,6 +75,10 @@ param(
     [Parameter()]
     [ValidateRange(0, 10080)]
     [double]$RunDurationMinutes = 0,
+
+    [Parameter()]
+    [ValidateRange(0.1, 60.0)]
+    [double]$MaxDriftRateMsPerMin = 6.0,
 
     [Parameter()]
     [string]$CaCertificatePath = '',
@@ -654,7 +662,7 @@ try {
     $halfRttUncertainty = [Math]::Round([Math]::Max([double]$preBurst.BestSample.HalfRttMs, [double]$postBurst.BestSample.HalfRttMs), 4)
     $driftRate = [Math]::Round([Math]::Abs($postOffset - $preOffset) / [Math]::Max(0.01, $effectiveDurationMin), 4)
 
-    $clockDriftValid = ($driftRate -le 0.5)
+    $clockDriftValid = ($driftRate -le $MaxDriftRateMsPerMin)
     $wireAttributionValid = ($clockDriftValid -and $halfRttUncertainty -le 15.0)
 
     $sidecarCrossCheck = $null
@@ -672,9 +680,11 @@ try {
         $sutToScHalf = [Math]::Round($sutToScVal, 4)
         $combinedBound = [Math]::Round($drvToScHalf + $sutToScHalf, 4)
         $sidecarDriftRate = [Math]::Round([Math]::Abs($sidecarPost.BestSample.OffsetMs - $sidecarPre.BestSample.OffsetMs) / [Math]::Max(0.01, $effectiveDurationMin), 4)
-        $consistent = ($combinedBound -le 15.0 -and $sidecarDriftRate -le 0.5)
+        $consistent = ($combinedBound -le 15.0 -and $sidecarDriftRate -le $MaxDriftRateMsPerMin)
 
         $sidecarCrossCheck = [pscustomobject]@{
+            PreCalibrationOffsetMs   = [Math]::Round([double]$sidecarPre.BestSample.OffsetMs, 4)
+            PostCalibrationOffsetMs  = [Math]::Round([double]$sidecarPost.BestSample.OffsetMs, 4)
             DriverToSidecarHalfRttMs = $drvToScHalf
             SutToSidecarHalfRttMs    = $sutToScHalf
             CombinedHalfRttBoundMs   = $combinedBound

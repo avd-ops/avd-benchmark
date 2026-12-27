@@ -33,6 +33,14 @@ DOC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 RAW_TRAVERSAL_RE = re.compile(r"(?:\.\.|%2e%2e|%2e\.|\.%2e|\\|%5c|%00)", re.IGNORECASE)
 
 
+def _raw_monotonic_ns() -> int:
+    """Return unslewed hardware monotonic nanoseconds on Linux, falling back to monotonic_ns()."""
+    clock_raw = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+    if clock_raw is not None and hasattr(time, "clock_gettime_ns"):
+        return time.clock_gettime_ns(clock_raw)
+    return time.monotonic_ns()
+
+
 class DerParseError(ValueError):
     """Raised when DER X.509 certificate data is malformed."""
 
@@ -301,7 +309,7 @@ class MockResponderHandler(http.server.BaseHTTPRequestHandler):
         return name
 
     def do_GET(self) -> None:
-        recv_ns = time.monotonic_ns()
+        recv_ns = _raw_monotonic_ns()
         role = self._authorize_client()
         if role is None:
             return
@@ -324,7 +332,7 @@ class MockResponderHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/clock":
             seq = store.next_seq()
-            send_ns = time.monotonic_ns()
+            send_ns = _raw_monotonic_ns()
             self._send_json(
                 200,
                 {

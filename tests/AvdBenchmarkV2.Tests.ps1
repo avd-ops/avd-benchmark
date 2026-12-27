@@ -193,10 +193,19 @@ Describe 'Get-AvdV2LatencyDecomposition & Keyed Beacon' {
         $highRtt.ClockDriftValid | Should -BeTrue
         $highRtt.WireAttributionValid | Should -BeFalse
 
+        $normalSkew = Get-AvdV2LatencyDecomposition `
+            -DriverInputMs 1000.0 -DriverGlassMs 1080.0 `
+            -GuestRecvMs 1020.0 -GuestReadyMs 1040.0 `
+            -PreCalibrationOffsetMs 0.0 -PostCalibrationOffsetMs 10.0 `
+            -RunDurationMinutes 5.0 -HalfRttUncertaintyMs 2.0
+        $normalSkew.DriftRateMsPerMin | Should -Be 2.0
+        $normalSkew.ClockDriftValid | Should -BeTrue
+        $normalSkew.WireAttributionValid | Should -BeTrue
+
         $highDrift = Get-AvdV2LatencyDecomposition `
             -DriverInputMs 1000.0 -DriverGlassMs 1080.0 `
             -GuestRecvMs 1020.0 -GuestReadyMs 1040.0 `
-            -PreCalibrationOffsetMs 0.0 -PostCalibrationOffsetMs 4.0 `
+            -PreCalibrationOffsetMs 0.0 -PostCalibrationOffsetMs 35.0 `
             -RunDurationMinutes 5.0 -HalfRttUncertaintyMs 2.0
         $highDrift.ClockDriftValid | Should -BeFalse
         $highDrift.WireAttributionValid | Should -BeFalse
@@ -223,7 +232,7 @@ Describe 'Test-AvdV2RunValidity' {
 
         $saturated = Test-AvdV2RunValidity -ExperimentMode 'FixedDensityAB' -DriverVmSku 'Standard_NV4ads_V710_v5' `
             -DriverCpuPct 85 -DriverGpuDecodePct 90 -DriverAvailMemoryMiB 1024 -DriverEgressMbps 3300 `
-            -SustainedSeconds 30 -SutDiskUtilPct 99 -DriftRateMsPerMin 0.6 -HalfRttUncertaintyMs 16 `
+            -SustainedSeconds 30 -SutDiskUtilPct 99 -DriftRateMsPerMin 6.5 -HalfRttUncertaintyMs 16 `
             -CpuCreditsDepleted $true -TransportDowngraded $true -EncoderDowngraded $true `
             -ScratchCleanVerified $false -ConsecutiveInvalidations 2
 
