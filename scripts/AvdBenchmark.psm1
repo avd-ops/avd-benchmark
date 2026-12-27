@@ -1023,6 +1023,9 @@ function Invoke-AvdBenchmarkProfile {
     $claims = @()
     $gate = 'pass'
 
+    $liveManifestCommit = ''
+    $liveExtensions = $null
+    $liveTelemetryIntegrity = $null
     if ($Mode -eq 'OfflineFixture') {
         $fixtureData = Get-AvdOfflineFixtureProfileData `
             -ProfileId $ProfileId `
@@ -1078,6 +1081,12 @@ function Invoke-AvdBenchmarkProfile {
         if ($liveData.Contains('sampleHostsCount')) { $SampleHostsCount = [int]$liveData.sampleHostsCount }
         if ($liveData.Contains('sampleSessionsCount')) { $SampleSessionsCount = [int]$liveData.sampleSessionsCount }
         if ($liveData.Contains('windowHours')) { $effectiveWindowHours = [double]$liveData.windowHours }
+        if ($liveData.Contains('workloadClass') -and $script:AllowedWorkloadClasses -contains [string]$liveData['workloadClass']) {
+            $effectiveClass = [string]$liveData['workloadClass']
+        }
+        $liveManifestCommit = if ($liveData.Contains('manifestCommit')) { [string]$liveData['manifestCommit'] } else { '' }
+        $liveExtensions = if ($liveData.Contains('extensions')) { $liveData['extensions'] } else { $null }
+        $liveTelemetryIntegrity = if ($liveData.Contains('telemetryIntegrity')) { $liveData['telemetryIntegrity'] } else { $null }
     }
 
     $hostsBand = ConvertTo-AvdSampleBand -Count $SampleHostsCount
@@ -1229,6 +1238,21 @@ function Invoke-AvdBenchmarkProfile {
                 version = '1.0.0'
             }
         }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($liveManifestCommit)) {
+        $result['profile']['manifestCommit'] = $liveManifestCommit
+    }
+    if ($null -ne $liveExtensions -and $liveExtensions.Count -gt 0) {
+        if (-not $result.Contains('extensions')) {
+            $result['extensions'] = [ordered]@{}
+        }
+        foreach ($extKey in $liveExtensions.Keys) {
+            $result['extensions'][$extKey] = $liveExtensions[$extKey]
+        }
+    }
+    if ($null -ne $liveTelemetryIntegrity) {
+        $result['telemetryIntegrity'] = $liveTelemetryIntegrity
     }
 
     $validation = Test-AvdBenchmarkResult -InputObject $result

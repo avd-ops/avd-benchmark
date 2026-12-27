@@ -70,6 +70,16 @@ if ($IncludeUserTwinTemplates) {
             $copyMap += @{ Src = $schemaPath; Rel = "contracts/$schemaName" }
         }
     }
+    foreach ($twinScriptRel in @(
+        'scripts/twin/AvdUserTwin.psm1',
+        'scripts/twin/Invoke-AvdUserTwinWorkload.ps1',
+        'scripts/probes/Measure-AvdInputDelayPerfMon.ps1'
+    )) {
+        $twinScriptPath = Join-Path $repoRoot ($twinScriptRel.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+        if ((Test-Path -LiteralPath $twinScriptPath -PathType Leaf) -and (@($copyMap | Where-Object { $_.Rel -eq $twinScriptRel }).Count -eq 0)) {
+            $copyMap += @{ Src = $twinScriptPath; Rel = $twinScriptRel }
+        }
+    }
 }
 
 foreach ($bin in $AdditionalBinaryPaths) {
@@ -77,10 +87,10 @@ foreach ($bin in $AdditionalBinaryPaths) {
         throw "Pre-staged binary not found: $bin"
     }
     $leaf = Split-Path -Leaf $bin
-    if ($leaf -match '^AutoItX.*\.(dll|exe)$') {
+    if ($leaf -match '^(Interop\.)?AutoItX.*\.(dll|exe)$') {
         throw "Non-OSS binary disallowed in offline bundle: $leaf"
     }
-    if (($leaf -match '^Redemption(64)?\.dll$') -and (-not $AllowExternalByoRedemption)) {
+    if (($leaf -match '^(Interop\.)?Redemption(64)?\.dll$') -and (-not $AllowExternalByoRedemption)) {
         throw "Proprietary binary disallowed in MIT-only offline bundle: $leaf (use -AllowExternalByoRedemption only for licensed external labs)"
     }
     $copyMap += @{ Src = $bin; Rel = "bin/$leaf" }

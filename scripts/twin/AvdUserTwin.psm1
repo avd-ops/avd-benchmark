@@ -9,7 +9,7 @@ $script:TwinAllowedPersonas = @('light', 'medium', 'heavy', 'power')
 $script:TwinMitOnlyHandlers = @('Word', 'Excel', 'PowerPoint', 'BrowserEdge', 'PowerShell', 'Clicks', 'Print')
 $script:TwinBrowserHandlers = @('BrowserEdge', 'BrowserChrome')
 $script:TwinForbiddenHandlers = @('Outlook', 'Outlookv2', 'AutoItX')
-$script:TwinNonOssBinaryPattern = '^(Redemption(64)?\.dll|AutoItX.*\.(dll|exe))$'
+$script:TwinNonOssBinaryPattern = '^(Interop\.)?(Redemption(64)?\.dll|AutoItX.*\.(dll|exe))$'
 $script:TwinWebDriverPattern = '^(msedgedriver|chromedriver)\.exe$'
 
 function Test-AvdUserTwinRelativePath {
@@ -566,11 +566,150 @@ function Invoke-AvdUserTwinWatchdog {
     }
 }
 
+function ConvertTo-AvdUserTwinMitOnlyCsproj {
+    <#
+    .SYNOPSIS
+        Transforms a Ghosts.Client.Universal.csproj XML document into an MIT-only build profile.
+    .DESCRIPTION
+        Removes non-OSS PackageReference, Reference, and Content/None entries for Outlook Redemption,
+        Microsoft.Office.Interop.Outlook, and AutoItX, and adds Compile Remove exclusions for the five
+        non-OSS-dependent source files verified against cmu-sei/GHOSTS@5f630d87. Leaves OutlookHelper.cs
+        intact because BrowserBase.cs references it with zero non-OSS dependencies. Fails closed if
+        any Redemption or AutoItX token remains in the transformed XML.
+    .PARAMETER CsprojXml
+        Raw XML content of upstream src/Ghosts.Client.Universal/Ghosts.Client.Universal.csproj.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$CsprojXml
+    )
+
+    if ([string]::IsNullOrWhiteSpace($CsprojXml)) {
+        throw 'CsprojXml must not be empty.'
+    }
+
+    try {
+        [xml]$doc = $CsprojXml
+    } catch {
+        throw "Malformed Ghosts.Client.Universal.csproj XML: $($_.Exception.Message)"
+    }
+
+    $root = $doc.DocumentElement
+    if ($null -eq $root -or $root.LocalName -ne 'Project') {
+        throw 'CsprojXml root element must be <Project>.'
+    }
+
+    $removedPackages = [System.Collections.Generic.List[string]]::new()
+    $removedReferences = [System.Collections.Generic.List[string]]::new()
+    $removedContent = [System.Collections.Generic.List[string]]::new()
+    $emptyGroups = [System.Collections.Generic.List[System.Xml.XmlElement]]::new()
+
+    $itemGroups = @($doc.SelectNodes('/Project/ItemGroup'))
+    foreach ($ig in $itemGroups) {
+        $toRemove = [System.Collections.Generic.List[System.Xml.XmlNode]]::new()
+        foreach ($node in @($ig.ChildNodes)) {
+            if ($node.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+            $includeAttr = [string]$node.GetAttribute('Include')
+            $updateAttr = [string]$node.GetAttribute('Update')
+            $target = if (-not [string]::IsNullOrWhiteSpace($includeAttr)) { $includeAttr } else { $updateAttr }
+
+            switch ($node.LocalName) {
+                'PackageReference' {
+                    if ($includeAttr -match '^(AutoItX\.Dotnet|Microsoft\.Office\.Interop\.Outlook$)') {
+                        $removedPackages.Add($includeAttr)
+                        $toRemove.Add($node)
+                    }
+                }
+                'Reference' {
+                    if ($includeAttr -match '^Interop\.(Redemption|AutoItX3Lib)$') {
+                        $removedReferences.Add($includeAttr)
+                        $toRemove.Add($node)
+                    }
+                }
+                { $_ -eq 'Content' -or $_ -eq 'None' } {
+                    if ($target -match '(^|[\\/])(Interop\.)?(Redemption(64)?|AutoItX.*)\.(dll|exe)$') {
+                        $removedContent.Add($target)
+                        $toRemove.Add($node)
+                    }
+                }
+            }
+        }
+        foreach ($n in $toRemove) {
+            [void]$ig.RemoveChild($n)
+        }
+        $remainingElements = @($ig.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element })
+        if ($remainingElements.Count -eq 0 -and $toRemove.Count -gt 0) {
+            $emptyGroups.Add($ig)
+        }
+    }
+
+    foreach ($eg in $emptyGroups) {
+        [void]$root.RemoveChild($eg)
+    }
+
+    $excludedCompileFiles = @(
+        'Handlers\Outlook.cs',
+        'Handlers\Outlookv2.cs',
+        'Handlers\Rdp.cs',
+        'Infrastructure\Email\RedemptionLoader.cs',
+        'Infrastructure\Email\EmailContent.cs'
+    )
+
+    $existingExcl = $doc.SelectSingleNode("/Project/ItemGroup[@Label='AvdBenchmarkMitOnlyExclusions']")
+    if ($null -ne $existingExcl) {
+        [void]$root.RemoveChild($existingExcl)
+    }
+
+    $exclGroup = $doc.CreateElement('ItemGroup', $root.NamespaceURI)
+    [void]$exclGroup.SetAttribute('Label', 'AvdBenchmarkMitOnlyExclusions')
+    foreach ($file in $excludedCompileFiles) {
+        $compileNode = $doc.CreateElement('Compile', $root.NamespaceURI)
+        [void]$compileNode.SetAttribute('Remove', $file)
+        [void]$exclGroup.AppendChild($compileNode)
+    }
+    [void]$root.AppendChild($exclGroup)
+
+    $sw = [System.IO.StringWriter]::new()
+    $settings = [System.Xml.XmlWriterSettings]::new()
+    $settings.Indent = $true
+    $settings.IndentChars = '  '
+    $settings.OmitXmlDeclaration = ($CsprojXml.TrimStart() -notmatch '^<\?xml')
+    $writer = [System.Xml.XmlWriter]::Create($sw, $settings)
+    try {
+        $doc.Save($writer)
+    } finally {
+        $writer.Dispose()
+    }
+    $trimmedXml = $sw.ToString()
+    $sw.Dispose()
+
+    $checkText = $trimmedXml
+    # Allow Compile Remove entries for the excluded source files while ensuring no non-OSS binary/package refs remain.
+    $checkDoc = [xml]$trimmedXml
+    foreach ($exclNode in @($checkDoc.SelectNodes("/Project/ItemGroup[@Label='AvdBenchmarkMitOnlyExclusions']"))) {
+        [void]$exclNode.ParentNode.RemoveChild($exclNode)
+    }
+    $residualXml = $checkDoc.OuterXml
+    if ($residualXml -match '(?i)(redemption|autoitx)') {
+        throw 'MIT-only csproj transform failed closed: residual Redemption or AutoItX reference remains outside exclusions.'
+    }
+
+    return [pscustomobject]@{
+        CsprojXml            = $trimmedXml
+        RemovedPackages      = @($removedPackages)
+        RemovedReferences    = @($removedReferences)
+        RemovedContent       = @($removedContent)
+        ExcludedCompileFiles = $excludedCompileFiles
+    }
+}
+
 Export-ModuleMember -Function @(
     'Test-AvdUserTwinRelativePath',
     'Test-AvdUserTwinConfig',
     'Test-AvdUserTwinTimeline',
     'Test-AvdUserTwinManifestMitOnly',
+    'ConvertTo-AvdUserTwinMitOnlyCsproj',
     'Resolve-AvdUserTwinPaths',
     'Invoke-AvdUserTwinWatchdog'
 )
