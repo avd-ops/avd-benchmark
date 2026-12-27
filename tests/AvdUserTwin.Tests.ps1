@@ -631,11 +631,12 @@ Describe 'Offline WebDriver Staging (Phase 2b prep)' {
         ($badVer.Errors -join ' ') | Should -Match 'major version mismatch'
     }
 
-    It 'stages twin tree and msedgedriver.exe into offline bundle under 64-char paths and excludes driver launcher' {
+    It 'stages twin tree and msedgedriver.exe into offline bundle under 128-char paths and excludes driver launcher' {
         $bundlerPath = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'New-AvdBenchmarkOfflineBundle.ps1'
         $twinSrc = Join-Path $TestDrive 'twin-pub'
         New-Item -ItemType Directory -Path (Join-Path $twinSrc 'config') -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $twinSrc 'ghosts.exe') -Value 'ghosts-bin' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $twinSrc 'Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions.dll') -Value 'dll-bin' -Encoding ascii
         Set-Content -LiteralPath (Join-Path $twinSrc 'config\application.json') -Value '{"HandlersIsEnabled":true}' -Encoding ascii
         Set-Content -LiteralPath (Join-Path $twinSrc 'manifest.sha256.json') -Value '{}' -Encoding ascii
 
@@ -652,6 +653,7 @@ Describe 'Offline WebDriver Staging (Phase 2b prep)' {
             -ExpectedWebDriverSha256 $wdSha
 
         Test-Path -LiteralPath (Join-Path $bundleDir 'twin\ghosts.exe') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $bundleDir 'twin\Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions.dll') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $bundleDir 'twin\msedgedriver.exe') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $bundleDir 'twin\manifest.sha256.json') | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $bundleDir 'scripts\twin\Invoke-AvdUserTwinLauncher.ps1') | Should -BeFalse
@@ -669,8 +671,8 @@ Describe 'Offline WebDriver Staging (Phase 2b prep)' {
 
         $longSub = Join-Path $twinSrc 'a\b\c\d\e\f\g'
         New-Item -ItemType Directory -Path $longSub -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $longSub ('x' * 55 + '.dll')) -Value 'x' -Encoding ascii
-        { & $bundlerPath -OutputPath (Join-Path $TestDrive 'b-long') -TwinBinaryDirectory $twinSrc } | Should -Throw '*64-character*'
+        Set-Content -LiteralPath (Join-Path $longSub ('x' * 120 + '.dll')) -Value 'x' -Encoding ascii
+        { & $bundlerPath -OutputPath (Join-Path $TestDrive 'b-long') -TwinBinaryDirectory $twinSrc } | Should -Throw '*128-character*'
     }
 
     It 'fails closed in real-mode browser workload when manifest or msedgedriver.exe is missing or tampered' {

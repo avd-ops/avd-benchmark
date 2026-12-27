@@ -53,6 +53,28 @@ function Test-AvdV2ScratchSubpath {
     return $true
 }
 
+function Test-AvdV2ManifestPath {
+    <#
+    .SYNOPSIS
+        Verifies a relative manifest entry path is safe, traversal-free, and within 128 characters.
+    .DESCRIPTION
+        Matches the 128-character guest path policy used by Install-AvdBenchmarkGuest.ps1 and
+        Test-AvdUserTwinRelativePath so self-contained .NET 11 assemblies (such as
+        twin/Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions.dll) validate cleanly while
+        declarative scenario scratchSubpaths remain capped at 64 characters via Test-AvdV2ScratchSubpath.
+    .PARAMETER RelativePath
+        Relative manifest entry path to validate against traversal, UNC, drive-letter, or unsafe-character prefixes.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$RelativePath)
+
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
+    if ($RelativePath -match '^(\\\\|/|[A-Za-z]:)') { return $false }
+    if ($RelativePath -match '(^|[\\/])\.\.([\\/]|$)') { return $false }
+    if ($RelativePath -notmatch '^[A-Za-z0-9._/-]{1,128}$') { return $false }
+    return $true
+}
+
 function Test-AvdV2ScenarioBundle {
     <#
     .SYNOPSIS
@@ -152,7 +174,7 @@ function Test-AvdV2ManifestProvenance {
 
     $resolvedRoot = (Resolve-Path -LiteralPath $RootPath).Path
     foreach ($entry in $manifest.files) {
-        if (-not (Test-AvdV2ScratchSubpath -Subpath $entry.path)) {
+        if (-not (Test-AvdV2ManifestPath -RelativePath $entry.path)) {
             $errors.Add("Invalid manifest relative path: $($entry.path)")
             continue
         }
@@ -1440,6 +1462,7 @@ function Test-AvdV2CapabilityComparability {
 
 Export-ModuleMember -Function @(
     'Test-AvdV2ScratchSubpath',
+    'Test-AvdV2ManifestPath',
     'Test-AvdV2ScenarioBundle',
     'Test-AvdV2ManifestProvenance',
     'Test-AvdV2GpuSku',
