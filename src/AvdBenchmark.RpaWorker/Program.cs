@@ -880,31 +880,32 @@ namespace AvdBenchmark.RpaWorker
                 double[] samplesMs = new double[100];
                 byte[] renderBgra = new byte[stride * 128];
                 using (var dstBmp = new Bitmap(256, 128, PixelFormat.Format32bppArgb))
+                using (var srcBmp = new Bitmap(256, 128, PixelFormat.Format32bppArgb))
                 using (var g = Graphics.FromImage(dstBmp))
                 {
-                    for (int iter = 0; iter < 100; iter++)
+                    for (int iter = -5; iter < 100; iter++)
                     {
-                        byte[] f = BeaconCodec.EncodeFrameBytes(key, iter, BeaconPhase.Ready);
+                        byte[] f = BeaconCodec.EncodeFrameBytes(key, Math.Max(0, iter), BeaconPhase.Ready);
                         swRender.Restart();
                         BeaconCodec.RenderToBgra32(f, renderBgra, stride);
-                        using (var srcBmp = new Bitmap(256, 128, PixelFormat.Format32bppArgb))
+                        BitmapData bd = srcBmp.LockBits(new Rectangle(0, 0, 256, 128), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                        try
                         {
-                            BitmapData bd = srcBmp.LockBits(new Rectangle(0, 0, 256, 128), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                            try
+                            for (int y = 0; y < 128; y++)
                             {
-                                for (int y = 0; y < 128; y++)
-                                {
-                                    Marshal.Copy(renderBgra, y * stride, IntPtr.Add(bd.Scan0, y * bd.Stride), stride);
-                                }
+                                Marshal.Copy(renderBgra, y * stride, IntPtr.Add(bd.Scan0, y * bd.Stride), stride);
                             }
-                            finally
-                            {
-                                srcBmp.UnlockBits(bd);
-                            }
-                            g.DrawImageUnscaled(srcBmp, 0, 0);
                         }
+                        finally
+                        {
+                            srcBmp.UnlockBits(bd);
+                        }
+                        g.DrawImageUnscaled(srcBmp, 0, 0);
                         swRender.Stop();
-                        samplesMs[iter] = swRender.Elapsed.TotalMilliseconds;
+                        if (iter >= 0)
+                        {
+                            samplesMs[iter] = swRender.Elapsed.TotalMilliseconds;
+                        }
                     }
                 }
                 Array.Sort(samplesMs);
