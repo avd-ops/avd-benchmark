@@ -180,6 +180,52 @@ class VerifyUserTwinBundleTests(unittest.TestCase):
                 verifier.verify_bundle_zip(zp, zip_sha, manifest_sha)
 
 
+def _extract_job_block(lines: list[str], job_name: str) -> str:
+    start_idx = next(
+        (i for i, line in enumerate(lines) if line == f"  {job_name}:"),
+        None,
+    )
+    if start_idx is None:
+        raise AssertionError(f"Job '{job_name}' not found in workflow")
+    end_idx = len(lines)
+    for i in range(start_idx + 1, len(lines)):
+        line = lines[i]
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line) or (
+            line and not line.startswith(" ") and not line.startswith("#")
+        ):
+            end_idx = i
+            break
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def _extract_trigger_block(lines: list[str], trigger_name: str) -> str:
+    on_idx = next((i for i, line in enumerate(lines) if line == "on:"), None)
+    if on_idx is None:
+        raise AssertionError("Top-level 'on:' block not found in workflow")
+    on_end = len(lines)
+    for i in range(on_idx + 1, len(lines)):
+        line = lines[i]
+        if line and not line.startswith(" ") and not line.startswith("#"):
+            on_end = i
+            break
+    start_idx = next(
+        (
+            i
+            for i in range(on_idx + 1, on_end)
+            if lines[i] == f"  {trigger_name}:"
+        ),
+        None,
+    )
+    if start_idx is None:
+        raise AssertionError(f"Trigger '{trigger_name}' not found under 'on:'")
+    end_idx = on_end
+    for i in range(start_idx + 1, on_end):
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[i]):
+            end_idx = i
+            break
+    return "\n".join(lines[start_idx:end_idx])
+
+
 class BuildUserTwinWorkflowStructureTests(unittest.TestCase):
     def test_workflow_enforces_oidc_containment(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "build-user-twin.yml"
@@ -189,10 +235,8 @@ class BuildUserTwinWorkflowStructureTests(unittest.TestCase):
         self.assertIn("permissions: {}", lines)
         self.assertIn("concurrency:", lines)
 
-        build_idx = next(i for i, line in enumerate(lines) if line == "  build:")
-        attest_idx = next(i for i, line in enumerate(lines) if line == "  attest:")
-        build_block = "\n".join(lines[build_idx:attest_idx])
-        attest_block = "\n".join(lines[attest_idx:])
+        build_block = _extract_job_block(lines, "build")
+        attest_block = _extract_job_block(lines, "attest")
 
         self.assertNotIn("id-token", build_block)
         self.assertNotIn("attestations", build_block)
@@ -200,6 +244,8 @@ class BuildUserTwinWorkflowStructureTests(unittest.TestCase):
         self.assertIn("dotnet-version: '11.0.x'", build_block)
         self.assertNotIn("PublishSingleFile", text)
 
+        self.assertIn("needs: build", attest_block)
+        self.assertNotIn("browser-edge-smoke", attest_block)
         self.assertIn(
             "if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
             attest_block,
@@ -239,6 +285,82 @@ class BuildUserTwinWorkflowStructureTests(unittest.TestCase):
                 if stripped.endswith(("|", ">")):
                     in_run = True
                     run_indent = indent
+
+    def test_browser_edge_smoke_job_is_isolated_and_pinned(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "build-user-twin.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+
+        smoke_block = _extract_job_block(lines, "browser-edge-smoke")
+        attest_block = _extract_job_block(lines, "attest")
+
+        self.assertIn("runs-on: windows-latest", smoke_block)
+        self.assertIn("timeout-minutes:", smoke_block)
+        self.assertRegex(
+            smoke_block,
+            r"(?m)^    permissions:\r?\n      contents: read\s*$",
+        )
+        self.assertNotIn("id-token", smoke_block)
+        self.assertNotIn("attestations", smoke_block)
+        self.assertNotIn("secrets.", smoke_block)
+        self.assertNotIn("upload-artifact", smoke_block)
+        self.assertNotIn("needs:", smoke_block)
+        self.assertNotIn("browser-edge-smoke", attest_block)
+        self.assertIn("needs: build", attest_block)
+
+        smoke_uses = re.findall(r"uses:\s*([^@\s]+)@([^\s#]+)", smoke_block)
+        self.assertGreaterEqual(len(smoke_uses), 3)
+        for action, ref in smoke_uses:
+            self.assertRegex(
+                ref,
+                SHA40_RE,
+                f"Smoke job action {action} not pinned to 40-char SHA: {ref}",
+            )
+
+        smoke_lines = smoke_block.splitlines()
+        in_run = False
+        run_indent = 0
+        for lineno, line in enumerate(smoke_lines, 1):
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                elif "${{" in line:
+                    self.fail(
+                        f"Expression interpolation inside smoke run block at line {lineno}: {line}"
+                    )
+            if re.match(r"^\s*run:\s*", line):
+                if "${{" in line:
+                    self.fail(
+                        f"Expression interpolation in smoke run line {lineno}: {line}"
+                    )
+                if stripped.endswith(("|", ">")):
+                    in_run = True
+                    run_indent = indent
+
+    def test_phase2b_trigger_paths_cover_push_and_pull_request(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "build-user-twin.yml"
+        lines = wf_path.read_text(encoding="utf-8").splitlines()
+
+        push_block = _extract_trigger_block(lines, "push")
+        pr_block = _extract_trigger_block(lines, "pull_request")
+
+        required_paths = (
+            "infra/sidecar-vm/**",
+            "packaging/federalavd/Save-AvdEdgeWebDriver.ps1",
+            "packaging/federalavd/Set-AvdUserTwinPhase2bIsolation.ps1",
+            "packaging/federalavd/Install-AvdBenchmarkGuest.ps1",
+            "scripts/twin/Invoke-AvdUserTwinSession1.ps1",
+            "templates/user-twin/**",
+        )
+        for trigger_name, block in (("push", push_block), ("pull_request", pr_block)):
+            for rel_path in required_paths:
+                self.assertIn(
+                    f"'{rel_path}'",
+                    block,
+                    f"Missing Phase 2b path '{rel_path}' in {trigger_name}.paths",
+                )
 
 
 if __name__ == "__main__":

@@ -504,7 +504,7 @@ switch ($Action) {
     }
 
     'Uninstall' {
-        foreach ($procName in @('ghosts', 'msedgedriver', 'chromedriver')) {
+        foreach ($procName in @('ghosts', 'msedgedriver', 'chromedriver', 'msedge')) {
             $lingering = Get-Process -Name $procName -ErrorAction SilentlyContinue
             if ($null -ne $lingering) {
                 foreach ($proc in @($lingering)) {
@@ -602,6 +602,120 @@ switch ($Action) {
                         $null = & $enrollScript -Purge -BatchId ([string]$cngMeta.batchId) -SecretsRoot $safeSecrets -KeyStorageMode 'CngMachineKey'
                     }
                 }
+
+                $phase2bIsoPath = Join-Path $safeSecrets 'phase2b-isolation.json'
+                if ($null -ne (Get-Item -LiteralPath $phase2bIsoPath -Force -ErrorAction SilentlyContinue)) {
+                    $isoRaw = Read-GuestUtf8TextSafe -Path $phase2bIsoPath -Label 'Phase2bIsolationMetadata'
+                    if ([string]::IsNullOrWhiteSpace($isoRaw)) {
+                        throw "Malformed empty Phase 2b isolation metadata: $phase2bIsoPath"
+                    }
+                    $isoMeta = $isoRaw | ConvertFrom-Json
+                    if ($null -eq $isoMeta -or [string]$isoMeta.schema -cne 'avdbm-phase2b-isolation/v1') {
+                        throw "Malformed or unsupported phase2b-isolation.json schema in $phase2bIsoPath"
+                    }
+                    if ([string]$isoMeta.batchId -cnotmatch '^[A-Za-z0-9-]{1,32}$') {
+                        throw "Malformed batchId in phase2b-isolation.json: $($isoMeta.batchId)"
+                    }
+
+                    if ($null -ne $isoMeta.edgePolicyBackup -and $isoMeta.edgePolicyBackup.PSObject.Properties['values'] -and @($isoMeta.edgePolicyBackup.values).Count -gt 0) {
+                        $regPathStr = [string]$isoMeta.edgePolicyBackup.registryPath
+                        if ($regPathStr -cne 'HKLM:\SOFTWARE\Policies\Microsoft\Edge') {
+                            throw "Refusing unexpected Edge policy backup registry path: $regPathStr"
+                        }
+                        if (Test-IsWindowsPlatform) {
+                            $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+                            try {
+                                $edgeSubPath = 'SOFTWARE\Policies\Microsoft\Edge'
+                                $keyExistedBefore = [bool]$isoMeta.edgePolicyBackup.keyExistedBefore
+                                $sub = $hklm.OpenSubKey($edgeSubPath, $true)
+                                if ($null -eq $sub -and $keyExistedBefore) {
+                                    $sub = $hklm.CreateSubKey($edgeSubPath, $true)
+                                }
+                                if ($null -ne $sub) {
+                                    try {
+                                        foreach ($entry in @($isoMeta.edgePolicyBackup.values)) {
+                                            $valName = [string]$entry.name
+                                            if ([bool]$entry.existed) {
+                                                $kind = [System.Enum]::Parse([Microsoft.Win32.RegistryValueKind], [string]$entry.kind)
+                                                $val = if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) { [int]$entry.value } else { $entry.value }
+                                                $sub.SetValue($valName, $val, $kind)
+                                            } else {
+                                                if ($sub.GetValueNames() -contains $valName) {
+                                                    $sub.DeleteValue($valName, $false)
+                                                }
+                                            }
+                                        }
+                                        $remainingCount = $sub.GetValueNames().Count + $sub.GetSubKeyNames().Count
+                                    } finally {
+                                        $sub.Dispose()
+                                    }
+                                    if (-not $keyExistedBefore -and $remainingCount -eq 0) {
+                                        $hklm.DeleteSubKey($edgeSubPath, $false)
+                                    }
+                                }
+                            } finally {
+                                $hklm.Dispose()
+                            }
+                        }
+                    }
+
+                    if ($null -ne $isoMeta.hostsBackup -and [bool]$isoMeta.hostsBackup.applied) {
+                        $safeHosts = Assert-SafeDirectoryChain -Path ([string]$isoMeta.hostsBackup.hostsPath) -Label 'HostsBackupPath'
+                        if ([bool]$isoMeta.hostsBackup.existedBefore) {
+                            if ($isoMeta.hostsBackup.PSObject.Properties['originalContentBase64'] -and $null -ne $isoMeta.hostsBackup.originalContentBase64) {
+                                $origBytes = [System.Convert]::FromBase64String([string]$isoMeta.hostsBackup.originalContentBase64)
+                                [System.IO.File]::WriteAllBytes($safeHosts, $origBytes)
+                            }
+                        } elseif (Test-Path -LiteralPath $safeHosts -PathType Leaf) {
+                            Remove-Item -LiteralPath $safeHosts -Force
+                        }
+                    }
+
+                    if ($isoMeta.PSObject.Properties['rootCaThumbprint'] -and -not [string]::IsNullOrWhiteSpace([string]$isoMeta.rootCaThumbprint)) {
+                        $recordedTp = ([string]$isoMeta.rootCaThumbprint).ToUpperInvariant()
+                        if ($recordedTp -notmatch '^[0-9A-F]{40}$') {
+                            throw "Invalid rootCaThumbprint in phase2b-isolation.json: $recordedTp"
+                        }
+                        if (Test-IsWindowsPlatform) {
+                            $caStore = New-Object System.Security.Cryptography.X509Certificates.X509Store([System.Security.Cryptography.X509Certificates.StoreName]::Root, [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+                            try {
+                                $caStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+                                $matching = @($caStore.Certificates | Where-Object { $_.Thumbprint.ToUpperInvariant() -eq $recordedTp })
+                                $caStore.Close()
+                                if ($matching.Count -gt 0) {
+                                    $caStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                                    foreach ($cert in $matching) {
+                                        $caStore.Remove($cert)
+                                    }
+                                }
+                            } finally {
+                                $caStore.Close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (Test-IsWindowsPlatform) {
+            if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+                $residualFwRules = @(Get-NetFirewallRule -Name 'AvdBm-UserTwin-*' -ErrorAction SilentlyContinue)
+                if ($residualFwRules.Count -gt 0) {
+                    $residualFwRules | Remove-NetFirewallRule
+                }
+            }
+            $sweepStore = New-Object System.Security.Cryptography.X509Certificates.X509Store([System.Security.Cryptography.X509Certificates.StoreName]::Root, [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+            try {
+                $sweepStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+                $residualCas = @($sweepStore.Certificates | Where-Object { $_.Subject -cmatch '^CN=AvdBenchmark-Batch-[A-Za-z0-9-]{1,32}-CA$' })
+                $sweepStore.Close()
+                if ($residualCas.Count -gt 0) {
+                    $sweepStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                    foreach ($ca in $residualCas) {
+                        $sweepStore.Remove($ca)
+                    }
+                }
+            } finally {
+                $sweepStore.Close()
             }
         }
         foreach ($dir in @($SecretsRoot, $ScratchRoot)) {

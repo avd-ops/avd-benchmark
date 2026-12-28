@@ -14,7 +14,7 @@
 .PARAMETER AdditionalBinaryPaths
     Optional array of pre-staged binary file paths to include under bin/ in the bundle.
 .PARAMETER IncludeUserTwinTemplates
-    Includes templates/user-twin/*.json and contracts/user-twin-*.schema.json in the generated offline bundle.
+    Includes templates/user-twin/*.json, contracts/user-twin-*.schema.json, Set-AvdUserTwinPhase2bIsolation.ps1, and User Twin runtime scripts in the generated offline bundle.
 .PARAMETER AllowExternalByoRedemption
     Allows operator-supplied Redemption.dll or Redemption64.dll in AdditionalBinaryPaths for licensed external labs only.
 .PARAMETER TwinBinaryDirectory
@@ -92,9 +92,14 @@ if ($IncludeUserTwinTemplates) {
             $copyMap += @{ Src = $schemaPath; Rel = "contracts/$schemaName" }
         }
     }
+    $isoScriptPath = Join-Path $PSScriptRoot 'Set-AvdUserTwinPhase2bIsolation.ps1'
+    if (Test-Path -LiteralPath $isoScriptPath -PathType Leaf) {
+        $copyMap += @{ Src = $isoScriptPath; Rel = 'Set-AvdUserTwinPhase2bIsolation.ps1' }
+    }
     foreach ($twinScriptRel in @(
         'scripts/twin/AvdUserTwin.psm1',
         'scripts/twin/Invoke-AvdUserTwinWorkload.ps1',
+        'scripts/twin/Invoke-AvdUserTwinSession1.ps1',
         'scripts/probes/Measure-AvdInputDelayPerfMon.ps1'
     )) {
         $twinScriptPath = Join-Path $repoRoot ($twinScriptRel.Replace('/', [System.IO.Path]::DirectorySeparatorChar))

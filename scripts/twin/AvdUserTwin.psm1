@@ -338,30 +338,39 @@ function Resolve-AvdUserTwinPaths {
 function Ensure-AvdUserTwinJobHelper {
     <#
     .SYNOPSIS
-        Loads the minimal Win32 Job Object P/Invoke helper on Windows hosts.
+        Loads the minimal Win32 Job Object and CreateProcessW P/Invoke helpers on Windows hosts.
     .DESCRIPTION
-        Provides JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE handle management so timed-out twin trees terminate cleanly.
+        Provides CREATE_SUSPENDED process launch, fail-closed JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE assignment
+        before ResumeThread, explicit TerminateJobObject, and pipe redirection.
     #>
     [CmdletBinding()]
     param()
 
     if (-not $IsWindows) { return $false }
-    if ('AvdBenchmark.TwinJobObject' -as [type]) { return $true }
+    if ('AvdBenchmark.TwinWatchdogNative' -as [type]) { return $true }
 
     $code = @'
 using System;
+using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace AvdBenchmark {
     public sealed class TwinJobObject : IDisposable {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+        private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
@@ -404,15 +413,22 @@ namespace AvdBenchmark {
         private IntPtr _handle;
 
         public TwinJobObject() {
-            _handle = CreateJobObject(IntPtr.Zero, null);
-            if (_handle == IntPtr.Zero) return;
+            _handle = CreateJobObjectW(IntPtr.Zero, null);
+            if (_handle == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObjectW failed.");
+            }
             var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             int length = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
             IntPtr ptr = Marshal.AllocHGlobal(length);
             try {
                 Marshal.StructureToPtr(info, ptr, false);
-                SetInformationJobObject(_handle, JobObjectExtendedLimitInformation, ptr, (uint)length);
+                if (!SetInformationJobObject(_handle, JobObjectExtendedLimitInformation, ptr, (uint)length)) {
+                    int err = Marshal.GetLastWin32Error();
+                    CloseHandle(_handle);
+                    _handle = IntPtr.Zero;
+                    throw new Win32Exception(err, "SetInformationJobObject(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) failed.");
+                }
             } finally {
                 Marshal.FreeHGlobal(ptr);
             }
@@ -423,11 +439,291 @@ namespace AvdBenchmark {
             return AssignProcessToJobObject(_handle, processHandle);
         }
 
+        public bool Terminate(uint exitCode) {
+            if (_handle == IntPtr.Zero) return false;
+            return TerminateJobObject(_handle, exitCode);
+        }
+
         public void Dispose() {
             if (_handle != IntPtr.Zero) {
                 CloseHandle(_handle);
                 _handle = IntPtr.Zero;
             }
+        }
+    }
+
+    public sealed class TwinWatchdogResult {
+        public int ExitCode;
+        public bool TimedOut;
+        public bool StdinClosed;
+        public double DurationMs;
+        public string Stdout;
+        public string Stderr;
+        public bool JobObjectUsed;
+        public bool JobKilled;
+    }
+
+    public static class TwinWatchdogNative {
+        private const uint CREATE_SUSPENDED = 0x00000004;
+        private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        private const uint CREATE_NO_WINDOW = 0x08000000;
+        private const int STARTF_USESTDHANDLES = 0x00000100;
+        private const int STARTF_USESHOWWINDOW = 0x00000001;
+        private const short SW_HIDE = 0;
+        private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+        private const uint WAIT_OBJECT_0 = 0x00000000;
+        private const uint WAIT_TIMEOUT = 0x00000102;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SECURITY_ATTRIBUTES {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFOW {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateProcessW(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFOW lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint ResumeThread(IntPtr hThread);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static void SafeClose(ref IntPtr handle) {
+            if (handle != IntPtr.Zero && handle != new IntPtr(-1)) {
+                CloseHandle(handle);
+                handle = IntPtr.Zero;
+            }
+        }
+
+        public static TwinWatchdogResult RunInSuspendedJob(
+            string commandLine,
+            string workingDirectory,
+            string environmentBlock,
+            int timeoutSeconds,
+            string stopFilePath) {
+
+            var sa = new SECURITY_ATTRIBUTES {
+                nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                lpSecurityDescriptor = IntPtr.Zero,
+                bInheritHandle = true
+            };
+
+            IntPtr hStdinRead = IntPtr.Zero, hStdinWrite = IntPtr.Zero;
+            IntPtr hStdoutRead = IntPtr.Zero, hStdoutWrite = IntPtr.Zero;
+            IntPtr hStderrRead = IntPtr.Zero, hStderrWrite = IntPtr.Zero;
+            IntPtr envPtr = IntPtr.Zero;
+            var pi = new PROCESS_INFORMATION();
+            TwinJobObject job = null;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool timedOut = false;
+            bool stdinClosed = false;
+            bool jobKilled = false;
+            int exitCode = -1;
+            string stdoutText = string.Empty;
+            string stderrText = string.Empty;
+            Task<string> stdoutTask = null;
+            Task<string> stderrTask = null;
+
+            try {
+                if (!CreatePipe(out hStdinRead, out hStdinWrite, ref sa, 0) ||
+                    !SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to create stdin pipe.");
+                }
+                if (!CreatePipe(out hStdoutRead, out hStdoutWrite, ref sa, 0) ||
+                    !SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to create stdout pipe.");
+                }
+                if (!CreatePipe(out hStderrRead, out hStderrWrite, ref sa, 0) ||
+                    !SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to create stderr pipe.");
+                }
+
+                byte[] envBytes = Encoding.Unicode.GetBytes(environmentBlock);
+                envPtr = Marshal.AllocHGlobal(envBytes.Length);
+                Marshal.Copy(envBytes, 0, envPtr, envBytes.Length);
+
+                job = new TwinJobObject();
+
+                var si = new STARTUPINFOW {
+                    cb = Marshal.SizeOf(typeof(STARTUPINFOW)),
+                    dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+                    wShowWindow = SW_HIDE,
+                    hStdInput = hStdinRead,
+                    hStdOutput = hStdoutWrite,
+                    hStdError = hStderrWrite
+                };
+
+                var cmdSb = new StringBuilder(commandLine);
+                string workDir = string.IsNullOrWhiteSpace(workingDirectory) ? null : workingDirectory;
+                uint flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+
+                if (!CreateProcessW(null, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, workDir, ref si, out pi)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW(CREATE_SUSPENDED) failed.");
+                }
+
+                SafeClose(ref hStdinRead);
+                SafeClose(ref hStdoutWrite);
+                SafeClose(ref hStderrWrite);
+
+                if (!job.Assign(pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new Win32Exception(err, "AssignProcessToJobObject failed; failing closed.");
+                }
+
+                // Close stdin write-end immediately so Console.ReadLine() receives EOF.
+                SafeClose(ref hStdinWrite);
+                stdinClosed = true;
+
+                var outReadHandle = new SafeFileHandle(hStdoutRead, true);
+                hStdoutRead = IntPtr.Zero;
+                var errReadHandle = new SafeFileHandle(hStderrRead, true);
+                hStderrRead = IntPtr.Zero;
+
+                stdoutTask = Task.Run(() => {
+                    using (var fs = new FileStream(outReadHandle, FileAccess.Read))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                        return sr.ReadToEnd();
+                    }
+                });
+                stderrTask = Task.Run(() => {
+                    using (var fs = new FileStream(errReadHandle, FileAccess.Read))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                        return sr.ReadToEnd();
+                    }
+                });
+
+                uint resumePrev = ResumeThread(pi.hThread);
+                if (resumePrev == uint.MaxValue) {
+                    int err = Marshal.GetLastWin32Error();
+                    job.Terminate(1);
+                    jobKilled = true;
+                    throw new Win32Exception(err, "ResumeThread failed.");
+                }
+
+                uint waitMs = (uint)Math.Min((long)timeoutSeconds * 1000L, (long)(uint.MaxValue - 1));
+                uint waitRes = WaitForSingleObject(pi.hProcess, waitMs);
+                if (waitRes == WAIT_TIMEOUT) {
+                    timedOut = true;
+                    bool exitedGracefully = false;
+                    if (!string.IsNullOrWhiteSpace(stopFilePath)) {
+                        string stopDir = Path.GetDirectoryName(stopFilePath);
+                        if (!string.IsNullOrWhiteSpace(stopDir) && !Directory.Exists(stopDir)) {
+                            Directory.CreateDirectory(stopDir);
+                        }
+                        File.WriteAllText(stopFilePath, "stop\r\n", Encoding.ASCII);
+                        exitedGracefully = (WaitForSingleObject(pi.hProcess, 500) == WAIT_OBJECT_0);
+                    }
+                    if (job.Terminate(1)) {
+                        jobKilled = true;
+                    }
+                    WaitForSingleObject(pi.hProcess, 2000);
+                } else if (waitRes == WAIT_OBJECT_0) {
+                    uint rawExit = 0;
+                    if (GetExitCodeProcess(pi.hProcess, out rawExit)) {
+                        exitCode = unchecked((int)rawExit);
+                    }
+                }
+
+                try {
+                    if (stdoutTask != null && stdoutTask.Wait(2000)) stdoutText = stdoutTask.Result;
+                    if (stderrTask != null && stderrTask.Wait(2000)) stderrText = stderrTask.Result;
+                } catch {
+                    // Ignore pipe drain errors after forced termination.
+                }
+            } finally {
+                sw.Stop();
+                SafeClose(ref hStdinRead);
+                SafeClose(ref hStdinWrite);
+                SafeClose(ref hStdoutRead);
+                SafeClose(ref hStdoutWrite);
+                SafeClose(ref hStderrRead);
+                SafeClose(ref hStderrWrite);
+                SafeClose(ref pi.hThread);
+                SafeClose(ref pi.hProcess);
+                if (envPtr != IntPtr.Zero) {
+                    Marshal.FreeHGlobal(envPtr);
+                }
+                if (job != null) {
+                    job.Dispose();
+                }
+            }
+
+            return new TwinWatchdogResult {
+                ExitCode = exitCode,
+                TimedOut = timedOut,
+                StdinClosed = stdinClosed,
+                DurationMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                Stdout = stdoutText,
+                Stderr = stderrText,
+                JobObjectUsed = true,
+                JobKilled = jobKilled
+            };
         }
     }
 }
@@ -436,13 +732,54 @@ namespace AvdBenchmark {
     return $true
 }
 
+function Format-AvdUserTwinCommandLine {
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter()][string[]]$Arguments = @()
+    )
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($token in @(@($ExecutablePath) + @($Arguments))) {
+        $s = [string]$token
+        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') {
+            $parts.Add($s)
+            continue
+        }
+        $sb = [System.Text.StringBuilder]::new()
+        [void]$sb.Append('"')
+        $bsCount = 0
+        foreach ($ch in $s.ToCharArray()) {
+            if ($ch -eq '\') {
+                $bsCount++
+            } elseif ($ch -eq '"') {
+                [void]$sb.Append('\', ($bsCount * 2) + 1)
+                [void]$sb.Append('"')
+                $bsCount = 0
+            } else {
+                if ($bsCount -gt 0) {
+                    [void]$sb.Append('\', $bsCount)
+                    $bsCount = 0
+                }
+                [void]$sb.Append($ch)
+            }
+        }
+        if ($bsCount -gt 0) {
+            [void]$sb.Append('\', $bsCount * 2)
+        }
+        [void]$sb.Append('"')
+        $parts.Add($sb.ToString())
+    }
+    return ($parts -join ' ')
+}
+
 function Invoke-AvdUserTwinWatchdog {
     <#
     .SYNOPSIS
         Executes a twin process with closed stdin, wall-clock timeout, and Windows Job Object cleanup.
     .DESCRIPTION
         Guards against Program.cs Console.ReadLine() hangs on fatal errors by closing StandardInput immediately.
-        On timeout, optionally writes StopFilePath for graceful shutdown before terminating the full process tree.
+        On Windows, launches via CreateProcessW with CREATE_SUSPENDED, fails closed if AssignProcessToJobObject
+        (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) fails, then calls ResumeThread and explicit TerminateJobObject
+        on timeout/teardown.
     .PARAMETER FilePath
         Executable path to launch.
     .PARAMETER ArgumentList
@@ -479,6 +816,52 @@ function Invoke-AvdUserTwinWatchdog {
         [hashtable]$EnvironmentVariables = @{}
     )
 
+    if ($IsWindows) {
+        $null = Ensure-AvdUserTwinJobHelper
+        $cmdLine = Format-AvdUserTwinCommandLine -ExecutablePath $FilePath -Arguments $ArgumentList
+        $envMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $currentEnv = [System.Environment]::GetEnvironmentVariables()
+        foreach ($key in $currentEnv.Keys) {
+            $k = [string]$key
+            if (-not [string]::IsNullOrEmpty($k)) {
+                $envMap[$k] = [string]$currentEnv[$key]
+            }
+        }
+        $envMap['SE_OFFLINE'] = 'true'
+        $envMap['SE_AVOID_STATS'] = 'true'
+        foreach ($envKey in $EnvironmentVariables.Keys) {
+            $envMap[[string]$envKey] = [string]$EnvironmentVariables[$envKey]
+        }
+        $sortedKeys = [System.Collections.Generic.List[string]]::new($envMap.Keys)
+        $sortedKeys.Sort([System.StringComparer]::OrdinalIgnoreCase)
+        $envSb = [System.Text.StringBuilder]::new()
+        foreach ($k in $sortedKeys) {
+            [void]$envSb.Append($k)
+            [void]$envSb.Append('=')
+            [void]$envSb.Append($envMap[$k])
+            [void]$envSb.Append([char]0)
+        }
+        [void]$envSb.Append([char]0)
+
+        $res = [AvdBenchmark.TwinWatchdogNative]::RunInSuspendedJob(
+            $cmdLine,
+            $WorkingDirectory,
+            $envSb.ToString(),
+            $TimeoutSeconds,
+            $StopFilePath
+        )
+        return [pscustomobject]@{
+            ExitCode      = $res.ExitCode
+            TimedOut      = $res.TimedOut
+            StdinClosed   = $res.StdinClosed
+            DurationMs    = $res.DurationMs
+            Stdout        = $res.Stdout
+            Stderr        = $res.Stderr
+            JobObjectUsed = $res.JobObjectUsed
+            JobKilled     = $res.JobKilled
+        }
+    }
+
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
     $psi.UseShellExecute = $false
@@ -498,8 +881,6 @@ function Invoke-AvdUserTwinWatchdog {
         $psi.WorkingDirectory = $WorkingDirectory
     }
 
-    $job = $null
-    $jobUsed = $false
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -514,20 +895,8 @@ function Invoke-AvdUserTwinWatchdog {
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
 
-        # Close stdin immediately so Console.ReadLine() receives EOF rather than hanging indefinitely.
         $proc.StandardInput.Close()
         $stdinClosed = $true
-
-        if ($IsWindows) {
-            try {
-                if (Ensure-AvdUserTwinJobHelper) {
-                    $job = [AvdBenchmark.TwinJobObject]::new()
-                    $jobUsed = $job.Assign($proc.Handle)
-                }
-            } catch {
-                $jobUsed = $false
-            }
-        }
 
         $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
         if (-not $exited) {
@@ -560,9 +929,6 @@ function Invoke-AvdUserTwinWatchdog {
         }
     } finally {
         $sw.Stop()
-        if ($null -ne $job) {
-            $job.Dispose()
-        }
         $proc.Dispose()
     }
 
@@ -573,7 +939,148 @@ function Invoke-AvdUserTwinWatchdog {
         DurationMs    = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
         Stdout        = $stdoutText
         Stderr        = $stderrText
-        JobObjectUsed = $jobUsed
+        JobObjectUsed = $false
+        JobKilled     = $false
+    }
+}
+
+function Assert-AvdUserTwinSafeDirectoryChain {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter()][string]$Label = 'DirectoryPath'
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "$Label cannot be empty."
+    }
+    foreach ($ch in $Path.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 0x20 -or ($code -ge 0x7F -and $code -le 0x9F)) {
+            throw "$Label contains disallowed control characters."
+        }
+    }
+    if ($Path.StartsWith('\\') -or $Path.StartsWith('//')) {
+        throw "$Label rejects UNC or device paths: $Path"
+    }
+    $colonCheck = $Path
+    if ($colonCheck -match '^[A-Za-z]:(.*)$') {
+        $colonCheck = $Matches[1]
+    }
+    if ($colonCheck.Contains(':')) {
+        throw "$Label rejects alternate data streams or colons: $Path"
+    }
+    if ($Path -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "$Label rejects parent traversal segments: $Path"
+    }
+
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $rel = if (-not [string]::IsNullOrEmpty($root) -and $full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $full.Substring($root.Length)
+    } else {
+        $full
+    }
+    $cur = $root
+    foreach ($seg in ($rel -split '[\\/]+')) {
+        if ([string]::IsNullOrEmpty($seg)) { continue }
+        $cur = if ([string]::IsNullOrEmpty($cur)) { $seg } else { Join-Path $cur $seg }
+        $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item) {
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing reparse point in $Label path chain: $cur"
+            }
+        }
+    }
+    return $full
+}
+
+function Get-AvdUserTwinSafeSubtreeNoReparse {
+    param([Parameter(Mandatory)][string]$DirectoryPath)
+    $rootItem = Get-Item -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootItem) {
+        return @()
+    }
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to traverse or delete reparse point: $DirectoryPath"
+    }
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
+        return @()
+    }
+    $dirs = [System.Collections.Generic.List[string]]::new()
+    $queue = [System.Collections.Generic.Queue[string]]::new()
+    $queue.Enqueue($rootItem.FullName)
+    while ($queue.Count -gt 0) {
+        $curDir = $queue.Dequeue()
+        $dirs.Add($curDir)
+        $di = [System.IO.DirectoryInfo]::new($curDir)
+        foreach ($entry in $di.EnumerateFileSystemInfos()) {
+            if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing reparse point in subtree: $($entry.FullName)"
+            }
+            if (($entry.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $queue.Enqueue($entry.FullName)
+            }
+        }
+    }
+    return @($dirs.ToArray())
+}
+
+function Remove-AvdUserTwinSafeDirectory {
+    <#
+    .SYNOPSIS
+        Safely deletes a directory tree without following junctions, symlinks, or reparse points.
+    .DESCRIPTION
+        Validates the full parent-directory chain and every subtree entry for reparse points before
+        deleting DirectoryPath recursively.
+    .PARAMETER DirectoryPath
+        Target directory path to remove safely.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$DirectoryPath
+    )
+
+    $safeDir = Assert-AvdUserTwinSafeDirectoryChain -Path $DirectoryPath -Label 'CleanupTarget'
+    $rootItem = Get-Item -LiteralPath $safeDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootItem) {
+        return
+    }
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to delete reparse point: $safeDir"
+    }
+    $subtreeDirs = @(Get-AvdUserTwinSafeSubtreeNoReparse -DirectoryPath $safeDir)
+    try {
+        [System.IO.Directory]::Delete($safeDir, $true)
+    } catch {
+        $errText = $_.ToString()
+        $isAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+            ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException -is [System.UnauthorizedAccessException]) -or
+            ($errText -match 'Access to the path.*is denied')
+        $identity = if ($IsWindows) { [System.Security.Principal.WindowsIdentity]::GetCurrent() } else { $null }
+        $isElevated = $false
+        if ($null -ne $identity) {
+            $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
+            $isElevated = $identity.IsSystem -or $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+        }
+        if ($isAccessDenied -and $IsWindows -and (-not $isElevated)) {
+            $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+            $prop = [System.Security.AccessControl.PropagationFlags]::None
+            $ownerAcl = [System.Security.AccessControl.DirectorySecurity]::new()
+            $ownerAcl.SetAccessRuleProtection($true, $false)
+            $ownerAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($identity.Name, 'FullControl', $inherit, $prop, 'Allow'))
+            foreach ($dirToFix in $subtreeDirs) {
+                $item = Get-Item -LiteralPath $dirToFix -Force
+                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing to delete reparse point: $dirToFix"
+                }
+                $di = [System.IO.DirectoryInfo]::new($dirToFix)
+                [System.IO.FileSystemAclExtensions]::SetAccessControl($di, $ownerAcl)
+            }
+            $null = Get-AvdUserTwinSafeSubtreeNoReparse -DirectoryPath $safeDir
+            [System.IO.Directory]::Delete($safeDir, $true)
+        } else {
+            throw
+        }
     }
 }
 
@@ -978,5 +1485,6 @@ Export-ModuleMember -Function @(
     'ConvertTo-AvdUserTwinMitOnlyCsproj',
     'ConvertTo-AvdUserTwinMitOnlyEmailContent',
     'Resolve-AvdUserTwinPaths',
-    'Invoke-AvdUserTwinWatchdog'
+    'Invoke-AvdUserTwinWatchdog',
+    'Remove-AvdUserTwinSafeDirectory'
 )

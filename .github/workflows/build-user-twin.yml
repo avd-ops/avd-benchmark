@@ -4,17 +4,27 @@ on:
   push:
     branches: [main]
     paths:
+      - 'infra/sidecar-vm/**'
       - 'packaging/federalavd/Build-AvdUserTwinGhosts.ps1'
+      - 'packaging/federalavd/Install-AvdBenchmarkGuest.ps1'
       - 'packaging/federalavd/New-AvdBenchmarkOfflineBundle.ps1'
+      - 'packaging/federalavd/Save-AvdEdgeWebDriver.ps1'
+      - 'packaging/federalavd/Set-AvdUserTwinPhase2bIsolation.ps1'
       - 'scripts/twin/**'
+      - 'scripts/twin/Invoke-AvdUserTwinSession1.ps1'
       - 'templates/user-twin/**'
       - 'scripts/ci/verify_user_twin_bundle.py'
       - '.github/workflows/build-user-twin.yml'
   pull_request:
     paths:
+      - 'infra/sidecar-vm/**'
       - 'packaging/federalavd/Build-AvdUserTwinGhosts.ps1'
+      - 'packaging/federalavd/Install-AvdBenchmarkGuest.ps1'
       - 'packaging/federalavd/New-AvdBenchmarkOfflineBundle.ps1'
+      - 'packaging/federalavd/Save-AvdEdgeWebDriver.ps1'
+      - 'packaging/federalavd/Set-AvdUserTwinPhase2bIsolation.ps1'
       - 'scripts/twin/**'
+      - 'scripts/twin/Invoke-AvdUserTwinSession1.ps1'
       - 'templates/user-twin/**'
       - 'scripts/ci/verify_user_twin_bundle.py'
       - '.github/workflows/build-user-twin.yml'
@@ -166,6 +176,550 @@ jobs:
           path: out/user-twin-release
           if-no-files-found: error
           retention-days: 7
+
+  # Isolated zero-Azure-spend Phase 2b BrowserEdge, NameConstraints CA, Firewall SDDL, and Job Object smoke gate.
+  browser-edge-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Verify runtime versions and prepare ephemeral workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python --version
+          if ($LASTEXITCODE -ne 0) { throw "python --version failed ($LASTEXITCODE)" }
+          pwsh --version
+          if ($LASTEXITCODE -ne 0) { throw "pwsh --version failed ($LASTEXITCODE)" }
+          $baseTemp = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $smokeRoot = [System.IO.Path]::GetFullPath((Join-Path $baseTemp ('avdbm-browser-smoke-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))))
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          "AVDBM_SMOKE_ROOT=$smokeRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Probe msedge.exe and stage verified msedgedriver.exe
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $smokeRoot = $env:AVDBM_SMOKE_ROOT
+          if ([string]::IsNullOrWhiteSpace($smokeRoot)) { throw 'AVDBM_SMOKE_ROOT is not set.' }
+
+          $edgeCandidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
+          )
+          $edgeCmd = Get-Command msedge.exe -ErrorAction SilentlyContinue
+          if ($null -ne $edgeCmd -and -not [string]::IsNullOrWhiteSpace($edgeCmd.Source)) {
+            $edgeCandidates += $edgeCmd.Source
+          }
+          $edgeExe = $edgeCandidates | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_ -PathType Leaf)
+          } | Select-Object -First 1
+          if (-not $edgeExe) {
+            throw 'msedge.exe not found on windows-latest runner.'
+          }
+
+          $edgeVerInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($edgeExe)
+          $edgeMajor = if ($edgeVerInfo.ProductMajorPart -gt 0) { [int]$edgeVerInfo.ProductMajorPart } else { [int]$edgeVerInfo.FileMajorPart }
+          if ($edgeMajor -le 0) {
+            throw "Failed to resolve msedge.exe major version from $edgeExe"
+          }
+          Write-Output "Detected msedge.exe ($edgeExe) major version: $edgeMajor"
+          "AVDBM_SMOKE_EDGE_EXE=$edgeExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AVDBM_SMOKE_EDGE_MAJOR=$edgeMajor" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $wdOutDir = Join-Path $smokeRoot 'webdriver'
+          New-Item -ItemType Directory -Path $wdOutDir -Force | Out-Null
+          .\packaging\federalavd\Save-AvdEdgeWebDriver.ps1 -EdgeMajorVersion $edgeMajor -OutputDirectory $wdOutDir
+
+          $wdExe = Join-Path $wdOutDir 'msedgedriver.exe'
+          $wdMetaPath = Join-Path $wdOutDir 'msedgedriver.meta.json'
+          if (-not (Test-Path -LiteralPath $wdExe -PathType Leaf)) { throw "Missing msedgedriver.exe at $wdExe" }
+          if (-not (Test-Path -LiteralPath $wdMetaPath -PathType Leaf)) { throw "Missing msedgedriver.meta.json at $wdMetaPath" }
+
+          $wdMeta = Get-Content -LiteralPath $wdMetaPath -Raw | ConvertFrom-Json
+          $actualWdSha = (Get-FileHash -LiteralPath $wdExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedWdSha = ([string]$wdMeta.sha256).ToLowerInvariant()
+          if ($actualWdSha -ne $expectedWdSha) {
+            throw "msedgedriver.exe SHA-256 mismatch (expected $expectedWdSha, got $actualWdSha)"
+          }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $wdExe
+          if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+            throw "msedgedriver.exe Authenticode signature invalid: $($sig.Status)"
+          }
+          if ($null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') {
+            throw "msedgedriver.exe signer is not Microsoft: $($sig.SignerCertificate.Subject)"
+          }
+
+          $wdVerInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($wdExe)
+          $wdMajor = if ($wdVerInfo.ProductMajorPart -gt 0) { [int]$wdVerInfo.ProductMajorPart } else { [int]$wdVerInfo.FileMajorPart }
+          if ($wdMajor -ne $edgeMajor -or [int]$wdMeta.majorVersion -ne $edgeMajor) {
+            throw "WebDriver major version mismatch: edge=$edgeMajor wd=$wdMajor meta=$($wdMeta.majorVersion)"
+          }
+          Write-Output "Verified msedgedriver.exe major=$wdMajor sha256=$actualWdSha"
+
+      - name: Build MIT-only bundle with WebDriver and verify zip
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $smokeRoot = $env:AVDBM_SMOKE_ROOT
+          $ghostsDir = Join-Path $smokeRoot 'ghosts-mit-only'
+          $bundleDir = Join-Path $smokeRoot 'offline-bundle'
+          $bundleZip = Join-Path $smokeRoot 'smoke-bundle.zip'
+          $wdExe = Join-Path $smokeRoot 'webdriver\msedgedriver.exe'
+          $wdMeta = Get-Content -LiteralPath (Join-Path $smokeRoot 'webdriver\msedgedriver.meta.json') -Raw | ConvertFrom-Json
+
+          .\packaging\federalavd\Build-AvdUserTwinGhosts.ps1 -OutputPath $ghostsDir
+          .\packaging\federalavd\New-AvdBenchmarkOfflineBundle.ps1 `
+            -OutputPath $bundleDir `
+            -IncludeUserTwinTemplates `
+            -TwinBinaryDirectory $ghostsDir `
+            -WebDriverPath $wdExe `
+            -ExpectedWebDriverSha256 ([string]$wdMeta.sha256) `
+            -ExpectedBrowserMajorVersion ([int]$wdMeta.majorVersion)
+
+          $verifyOut = .\packaging\federalavd\Install-AvdBenchmarkGuest.ps1 -Action Verify -SourcePath $bundleDir
+          if ($verifyOut -ne 'VERIFIED') {
+            throw "Install-AvdBenchmarkGuest.ps1 -Action Verify returned '$verifyOut'"
+          }
+
+          Import-Module .\scripts\twin\AvdUserTwin.psm1 -Force
+          $manifestPath = Join-Path $bundleDir 'manifest.sha256.json'
+          $manifestObj = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $mitCheck = Test-AvdUserTwinManifestMitOnly -Manifest $manifestObj -RequireWebDriver
+          if (-not $mitCheck.IsValid) {
+            throw "Test-AvdUserTwinManifestMitOnly -RequireWebDriver failed: $($mitCheck.Errors -join '; ')"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          if (Test-Path -LiteralPath $bundleZip) { Remove-Item -LiteralPath $bundleZip -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $bundleDir,
+            $bundleZip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          $zipSha = (Get-FileHash -LiteralPath $bundleZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          python scripts/ci/verify_user_twin_bundle.py --bundle-zip $bundleZip --expected-zip-sha256 $zipSha --expected-manifest-sha256 $manifestSha
+          if ($LASTEXITCODE -ne 0) {
+            throw "verify_user_twin_bundle.py failed ($LASTEXITCODE)"
+          }
+
+      - name: Mint NameConstraints CA and launch local mock HTTPS responder
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $smokeRoot = $env:AVDBM_SMOKE_ROOT
+          $certDir = Join-Path $smokeRoot 'certs'
+          New-Item -ItemType Directory -Path $certDir -Force | Out-Null
+
+          $ncWriter = [System.Formats.Asn1.AsnWriter]::new([System.Formats.Asn1.AsnEncodingRules]::DER)
+          [void]$ncWriter.PushSequence()
+          $permittedTag = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true)
+          [void]$ncWriter.PushSequence($permittedTag)
+          foreach ($dns in @('internal.example.com', '.internal.example.com')) {
+            [void]$ncWriter.PushSequence()
+            $dnsTag = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 2, $false)
+            $ncWriter.WriteCharacterString([System.Formats.Asn1.UniversalTagNumber]::IA5String, $dns, $dnsTag)
+            $ncWriter.PopSequence()
+          }
+          $ncWriter.PopSequence($permittedTag)
+          $ncWriter.PopSequence()
+          $ncBytes = $ncWriter.Encode()
+
+          $now = [DateTimeOffset]::UtcNow
+          $caKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+          $leafKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+          try {
+            $caReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+              'CN=AvdBenchmark-Batch-ci-smoke-CA',
+              $caKey,
+              [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            $caReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $true, 0, $true)
+            )
+            $caReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign,
+                $true
+              )
+            )
+            $caSki = [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($caReq.PublicKey, $false)
+            $caReq.CertificateExtensions.Add($caSki)
+            $caReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.30', $ncBytes, $true)
+            )
+            $caCert = $caReq.CreateSelfSigned($now.AddMinutes(-5), $now.AddHours(12))
+
+            $leafReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+              'CN=mock.internal.example.com',
+              $leafKey,
+              [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            $leafReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+            )
+            $leafReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+                $true
+              )
+            )
+            $ekuOids = [System.Security.Cryptography.OidCollection]::new()
+            [void]$ekuOids.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1'))
+            $leafReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($ekuOids, $false)
+            )
+            $sanBuilder = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+            $sanBuilder.AddDnsName('mock.internal.example.com')
+            $leafReq.CertificateExtensions.Add($sanBuilder.Build($false))
+            $leafReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($leafReq.PublicKey, $false)
+            )
+            $leafReq.CertificateExtensions.Add(
+              [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($caCert, $true, $false)
+            )
+
+            $serial = [byte[]]::new(16)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+            $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
+            $leafCert = $leafReq.Create($caCert, $now.AddMinutes(-2), $now.AddHours(12), $serial)
+
+            $caPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $caCert.RawData))
+            $leafCertPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $leafCert.RawData))
+            $leafKeyPem = [string]::new([System.Security.Cryptography.PemEncoding]::Write('PRIVATE KEY', $leafKey.ExportPkcs8PrivateKey()))
+
+            $caCertPath = Join-Path $certDir 'ca.crt'
+            $browserCertPath = Join-Path $certDir 'browser.crt'
+            $browserKeyPath = Join-Path $certDir 'browser.key'
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($caCertPath, $caPem, $utf8NoBom)
+            [System.IO.File]::WriteAllText($browserCertPath, $leafCertPem, $utf8NoBom)
+            [System.IO.File]::WriteAllText($browserKeyPath, $leafKeyPem, $utf8NoBom)
+
+            $caPubOnly = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($caCertPath)
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+              [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+              [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+            )
+            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+            try {
+              $store.Add($caPubOnly)
+            } finally {
+              $store.Close()
+              $caPubOnly.Dispose()
+            }
+            "AVDBM_SMOKE_CA_THUMBPRINT=$($caCert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            $caCert.Dispose()
+            $leafCert.Dispose()
+          } finally {
+            $caKey.Dispose()
+            $leafKey.Dispose()
+          }
+
+          $hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          $hostsBackup = Join-Path $smokeRoot 'hosts.backup'
+          [System.IO.File]::Copy($hostsPath, $hostsBackup, $true)
+          "AVDBM_SMOKE_HOSTS_BACKUP=$hostsBackup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          [System.IO.File]::AppendAllText($hostsPath, "`r`n127.0.0.1 mock.internal.example.com # avdbm-ci-smoke`r`n", [System.Text.UTF8Encoding]::new($false))
+          ipconfig /flushdns | Out-Null
+
+          $pyExe = (Get-Command python).Source
+          $mockStdout = Join-Path $smokeRoot 'mock_responder.stdout.log'
+          $mockStderr = Join-Path $smokeRoot 'mock_responder.stderr.log'
+          $mockProc = Start-Process -FilePath $pyExe `
+            -ArgumentList @(
+              'infra/sidecar-vm/mock_responder.py',
+              '--port', '0',
+              '--browser-host', '127.0.0.1',
+              '--browser-port', '443',
+              '--browser-cert', $browserCertPath,
+              '--browser-key', $browserKeyPath
+            ) `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $mockStdout `
+            -RedirectStandardError $mockStderr
+          "AVDBM_SMOKE_MOCK_PID=$($mockProc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $healthy = $false
+          $client = [System.Net.Http.HttpClient]::new()
+          $client.Timeout = [TimeSpan]::FromSeconds(3)
+          try {
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $deadline) {
+              if ($mockProc.HasExited) {
+                $errOut = if (Test-Path -LiteralPath $mockStderr) { Get-Content -LiteralPath $mockStderr -Raw } else { '' }
+                throw "mock_responder.py exited prematurely ($($mockProc.ExitCode)): $errOut"
+              }
+              try {
+                $resp = $client.GetAsync('https://mock.internal.example.com/healthz').GetAwaiter().GetResult()
+                if ([int]$resp.StatusCode -eq 200) {
+                  $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                  if ($body.status -eq 'ok' -and $body.mode -eq 'browser-mock') {
+                    $healthy = $true
+                    break
+                  }
+                }
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+          } finally {
+            $client.Dispose()
+          }
+          if (-not $healthy) {
+            $errOut = if (Test-Path -LiteralPath $mockStderr) { Get-Content -LiteralPath $mockStderr -Raw } else { '' }
+            throw "Timed out waiting for https://mock.internal.example.com/healthz over Schannel: $errOut"
+          }
+
+          Import-Module .\scripts\twin\AvdUserTwin.psm1 -Force
+          $edgeProfileDir = Join-Path $smokeRoot 'edge-trust-profile'
+          New-Item -ItemType Directory -Path $edgeProfileDir -Force | Out-Null
+          $edgeTrustRes = Invoke-AvdUserTwinWatchdog `
+            -FilePath $env:AVDBM_SMOKE_EDGE_EXE `
+            -ArgumentList @('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', "--user-data-dir=$edgeProfileDir", '--dump-dom', 'https://mock.internal.example.com/healthz') `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $smokeRoot
+          if ($edgeTrustRes.TimedOut -or $edgeTrustRes.ExitCode -ne 0 -or $edgeTrustRes.Stdout -notmatch 'browser-mock') {
+            throw "msedge.exe NameConstraints trust probe failed (exit=$($edgeTrustRes.ExitCode), timedOut=$($edgeTrustRes.TimedOut), stderr=$($edgeTrustRes.Stderr))"
+          }
+          Write-Output 'Verified NameConstraints Root CA trust via Windows Schannel and msedge.exe.'
+
+      - name: Verify NetFirewallRule LocalUser SDDL and complementary CIDR rules
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $testUser = 'avdbmsmoke'
+          $ruleName = 'AvdBm-CI-Smoke-SddlCheck'
+
+          $pwdBytes = [byte[]]::new(24)
+          [System.Security.Cryptography.RandomNumberGenerator]::Fill($pwdBytes)
+          $rawPwd = [Convert]::ToBase64String($pwdBytes) + 'aA1!'
+          $secPwd = ConvertTo-SecureString -String $rawPwd -AsPlainText -Force
+          [Array]::Clear($pwdBytes, 0, $pwdBytes.Length)
+          $rawPwd = $null
+
+          if (Get-LocalUser -Name $testUser -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name $testUser
+          }
+          New-LocalUser -Name $testUser -Password $secPwd -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral CI smoke user' | Out-Null
+          "AVDBM_SMOKE_TEST_USER=$testUser" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          try {
+            $sid = ([System.Security.Principal.NTAccount]::new($testUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            $sddl = "O:LSD:(A;;CC;;;$sid)"
+            $complementaryCidrs = @(
+              '0.0.0.0/2', '64.0.0.0/3', '96.0.0.0/4', '112.0.0.0/5',
+              '120.0.0.0/6', '124.0.0.0/7', '126.0.0.0/8', '128.0.0.0/1'
+            )
+
+            Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+            $created = New-NetFirewallRule `
+              -Name $ruleName `
+              -DisplayName $ruleName `
+              -Direction Outbound `
+              -Action Block `
+              -LocalUser $sddl `
+              -RemoteAddress $complementaryCidrs `
+              -Protocol Any `
+              -Profile Any `
+              -Enabled True
+            if ($null -eq $created) {
+              throw 'New-NetFirewallRule returned null.'
+            }
+
+            $fetched = Get-NetFirewallRule -Name $ruleName -ErrorAction Stop
+            $addrFilter = $fetched | Get-NetFirewallAddressFilter
+            if (@($addrFilter.RemoteAddress).Count -lt 1) {
+              throw 'Complementary CIDR address filter was unexpectedly empty.'
+            }
+
+            $tcp = [System.Net.Sockets.TcpClient]::new()
+            try {
+              $tcp.Connect('127.0.0.1', 443)
+              if (-not $tcp.Connected) {
+                throw '127.0.0.1:443 loopback connection failed.'
+              }
+            } finally {
+              $tcp.Dispose()
+            }
+
+            Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
+            if (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue) {
+              throw "Firewall rule $ruleName still exists after Remove-NetFirewallRule."
+            }
+          } finally {
+            Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name $testUser -ErrorAction SilentlyContinue
+          }
+          Write-Output 'Verified New-NetFirewallRule -LocalUser SDDL, complementary CIDRs, loopback reachability, and rule removal.'
+
+      - name: Run BrowserEdge one-shot under Invoke-AvdUserTwinWatchdog
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Import-Module .\scripts\twin\AvdUserTwin.psm1 -Force
+          $smokeRoot = $env:AVDBM_SMOKE_ROOT
+          $smokeTwinDir = Join-Path $smokeRoot 'smoke-twin'
+          if (Test-Path -LiteralPath $smokeTwinDir) { Remove-Item -LiteralPath $smokeTwinDir -Recurse -Force }
+          Copy-Item -LiteralPath (Join-Path $smokeRoot 'offline-bundle\twin') -Destination $smokeTwinDir -Recurse -Force
+
+          $prePids = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+          $ghostsExe = Join-Path $smokeTwinDir 'ghosts.exe'
+          $res = Invoke-AvdUserTwinWatchdog `
+            -FilePath $ghostsExe `
+            -ArgumentList @('--handle', 'browseredge', '--command', 'browse', '--arg', 'https://mock.internal.example.com/', '--json') `
+            -TimeoutSeconds 60 `
+            -WorkingDirectory $smokeTwinDir `
+            -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true' }
+
+          if ($res.TimedOut -or $res.ExitCode -ne 0 -or (-not $res.StdinClosed)) {
+            throw "BrowserEdge one-shot failed (exit=$($res.ExitCode), timedOut=$($res.TimedOut), stdinClosed=$($res.StdinClosed), stderr=$($res.Stderr), stdout=$($res.Stdout))"
+          }
+          $parsed = $res.Stdout | ConvertFrom-Json
+          if ($parsed.PSObject.Properties['success'] -and ($parsed.success -ne $true)) {
+            throw "BrowserEdge one-shot JSON did not report success=true: $($res.Stdout)"
+          }
+
+          Start-Sleep -Milliseconds 500
+          $survivors = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Where-Object { $prePids -notcontains $_.Id })
+          if ($survivors.Count -gt 0) {
+            $desc = ($survivors | ForEach-Object { "$($_.ProcessName):$($_.Id)" }) -join ', '
+            throw "Surviving browser/driver PIDs after BrowserEdge one-shot: $desc"
+          }
+          Write-Output 'Verified BrowserEdge one-shot offline browse and clean process exit.'
+
+      - name: Run forced-timeout BrowserEdge Job Object kill test
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Import-Module .\scripts\twin\AvdUserTwin.psm1 -Force
+          $smokeRoot = $env:AVDBM_SMOKE_ROOT
+          $timeoutTwinDir = Join-Path $smokeRoot 'timeout-twin'
+          if (Test-Path -LiteralPath $timeoutTwinDir) { Remove-Item -LiteralPath $timeoutTwinDir -Recurse -Force }
+          Copy-Item -LiteralPath (Join-Path $smokeRoot 'offline-bundle\twin') -Destination $timeoutTwinDir -Recurse -Force
+
+          $ghostsTimeline = [ordered]@{
+            Status = 'Run'
+            TimeLineHandlers = @(
+              [ordered]@{
+                HandlerType = 'BrowserEdge'
+                Initial     = 'https://mock.internal.example.com/'
+                UtcTimeOn   = '00:00:00'
+                UtcTimeOff  = '24:00:00'
+                Loop        = $true
+                HandlerArgs = [ordered]@{
+                  isheadless = 'true'
+                }
+                TimeLineEvents = @(
+                  [ordered]@{
+                    Command     = 'browse'
+                    CommandArgs = @('https://mock.internal.example.com/table')
+                    DelayAfter  = 15000
+                    DelayBefore = 0
+                  }
+                )
+              }
+            )
+          } | ConvertTo-Json -Depth 8
+          $timelinePath = Join-Path $timeoutTwinDir 'config\timeline.json'
+          [System.IO.File]::WriteAllText($timelinePath, $ghostsTimeline, [System.Text.UTF8Encoding]::new($false))
+
+          $prePids = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+          $ghostsExe = Join-Path $timeoutTwinDir 'ghosts.exe'
+          $res = Invoke-AvdUserTwinWatchdog `
+            -FilePath $ghostsExe `
+            -ArgumentList @() `
+            -TimeoutSeconds 2 `
+            -WorkingDirectory $timeoutTwinDir `
+            -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true' }
+
+          if (-not $res.TimedOut -or -not $res.StdinClosed -or -not $res.JobKilled) {
+            throw "Forced-timeout BrowserEdge assertion failed (timedOut=$($res.TimedOut), stdinClosed=$($res.StdinClosed), jobKilled=$($res.JobKilled), exit=$($res.ExitCode), stderr=$($res.Stderr))"
+          }
+
+          Start-Sleep -Milliseconds 500
+          $survivors = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Where-Object { $prePids -notcontains $_.Id })
+          if ($survivors.Count -gt 0) {
+            $desc = ($survivors | ForEach-Object { "$($_.ProcessName):$($_.Id)" }) -join ', '
+            throw "Surviving browser/driver PIDs after Job Object forced timeout: $desc"
+          }
+          Write-Output 'Verified forced-timeout (-TimeoutSeconds 2) JobKilled=true and zero surviving child PIDs.'
+
+      - name: Cleanup ephemeral CA, hosts, firewall rules, and mock responder
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_SMOKE_MOCK_PID)) {
+            $mockPid = 0
+            if ([int]::TryParse($env:AVDBM_SMOKE_MOCK_PID, [ref]$mockPid) -and $mockPid -gt 0) {
+              Stop-Process -Id $mockPid -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Remove-NetFirewallRule -Name 'AvdBm-CI-Smoke-SddlCheck' -ErrorAction SilentlyContinue
+          Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AvdBm-CI-Smoke-*' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+          if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_SMOKE_TEST_USER)) {
+            Remove-LocalUser -Name $env:AVDBM_SMOKE_TEST_USER -ErrorAction SilentlyContinue
+          }
+          $hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_SMOKE_HOSTS_BACKUP) -and (Test-Path -LiteralPath $env:AVDBM_SMOKE_HOSTS_BACKUP -PathType Leaf)) {
+            [System.IO.File]::Copy($env:AVDBM_SMOKE_HOSTS_BACKUP, $hostsPath, $true)
+          } elseif (Test-Path -LiteralPath $hostsPath -PathType Leaf) {
+            $cleaned = @(Get-Content -LiteralPath $hostsPath | Where-Object { $_ -notmatch '# avdbm-ci-smoke$' })
+            [System.IO.File]::WriteAllLines($hostsPath, $cleaned, [System.Text.UTF8Encoding]::new($false))
+          }
+          ipconfig /flushdns | Out-Null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_SMOKE_CA_THUMBPRINT)) {
+            $thumb = $env:AVDBM_SMOKE_CA_THUMBPRINT.Trim().ToUpperInvariant()
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+              [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+              [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+            )
+            try {
+              $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+              $matches = $store.Certificates.Find(
+                [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+                $thumb,
+                $false
+              )
+              foreach ($cert in @($matches)) {
+                $store.Remove($cert)
+                $cert.Dispose()
+              }
+            } finally {
+              $store.Close()
+            }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_SMOKE_ROOT) -and (Test-Path -LiteralPath $env:AVDBM_SMOKE_ROOT)) {
+            Remove-Item -LiteralPath $env:AVDBM_SMOKE_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
   # Isolated OIDC provenance attestation job (zero actions/checkout; main push or dispatch only).
   attest:

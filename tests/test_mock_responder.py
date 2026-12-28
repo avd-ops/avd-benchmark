@@ -1,8 +1,10 @@
 # Personal project, not for production, as is; not affiliated with the author's employer or Microsoft. MIT.
 
 import ast
+import hashlib
 import http.client
 import inspect
+import io
 import json
 import shutil
 import socket
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -422,9 +425,98 @@ class TestMockResponder(unittest.TestCase):
         cls.server, cls.server_thread, cls.port = _start_responder_server(
             mock_responder, server_crt, server_key, cls.ca_crt
         )
+        cls.mtls_server_crt = server_crt
+        cls.mtls_server_key = server_key
+
+        cls.browser_key, cls.browser_crt = create_leaf_cert(
+            openssl_bin,
+            work,
+            "browser-mock",
+            ca_key,
+            cls.ca_crt,
+            "mock.internal.example.com",
+            ["serverAuth"],
+            [
+                "DNS:mock.internal.example.com",
+                "DNS:localhost",
+                "IP:127.0.0.1",
+            ],
+        )
+        # Re-signed cert reusing sidecar mTLS keypair (same SPKI, different thumbprint)
+        cls.reused_spki_csr = work / "reused-spki.csr"
+        cls.reused_spki_crt = work / "reused-spki.crt"
+        cls.reused_spki_cnf = work / "reused-spki.cnf"
+        cls.reused_spki_cnf.write_text(
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "req_extensions = v3_leaf\n"
+            "prompt = no\n\n"
+            "[dn]\n"
+            "CN = reused-spki.internal.example.com\n\n"
+            "[v3_leaf]\n"
+            "basicConstraints = critical, CA:false\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = DNS:mock.internal.example.com, DNS:localhost\n",
+            encoding="utf-8",
+        )
+        run_openssl(
+            openssl_bin,
+            [
+                "req",
+                "-new",
+                "-key",
+                str(server_key),
+                "-out",
+                str(cls.reused_spki_csr),
+                "-config",
+                str(cls.reused_spki_cnf),
+            ],
+            work,
+        )
+        run_openssl(
+            openssl_bin,
+            [
+                "x509",
+                "-req",
+                "-in",
+                str(cls.reused_spki_csr),
+                "-CA",
+                str(cls.ca_crt),
+                "-CAkey",
+                str(ca_key),
+                "-CAcreateserial",
+                "-out",
+                str(cls.reused_spki_crt),
+                "-days",
+                "2",
+                "-extensions",
+                "v3_leaf",
+                "-extfile",
+                str(cls.reused_spki_cnf),
+            ],
+            work,
+        )
+
+        cls.browser_server = mock_responder.create_browser_server(
+            host="127.0.0.1",
+            port=0,
+            browser_cert=str(cls.browser_crt),
+            browser_key=str(cls.browser_key),
+            server_cert=str(cls.mtls_server_crt),
+            server_key=str(cls.mtls_server_key),
+        )
+        cls.browser_port = int(cls.browser_server.server_address[1])
+        cls.browser_thread = threading.Thread(
+            target=cls.browser_server.serve_forever, daemon=True
+        )
+        cls.browser_thread.start()
 
     @classmethod
     def tearDownClass(cls) -> None:
+        if hasattr(cls, "browser_server") and cls.browser_server is not None:
+            cls.browser_server.shutdown()
+            cls.browser_server.server_close()
         if hasattr(cls, "server") and cls.server is not None:
             cls.server.shutdown()
             cls.server.server_close()
@@ -670,6 +762,357 @@ class TestMockResponder(unittest.TestCase):
             self.assertEqual(len(set(seqs)), 5)
         finally:
             conn.close()
+
+    def _browser_client_context(self) -> ssl.SSLContext:
+        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(self.ca_crt))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+
+    def _browser_request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        ctx = self._browser_client_context()
+        conn = http.client.HTTPSConnection("127.0.0.1", self.browser_port, context=ctx, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def _browser_raw_request(self, raw_bytes: bytes) -> tuple[int, dict[str, str], bytes]:
+        ctx = self._browser_client_context()
+        with (
+            socket.create_connection(("127.0.0.1", self.browser_port), timeout=5) as raw_sock,
+            ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as tls_sock,
+        ):
+            tls_sock.sendall(raw_bytes)
+            chunks: list[bytes] = []
+            while True:
+                chunk = tls_sock.recv(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw_resp = b"".join(chunks)
+        head, _, body = raw_resp.partition(b"\r\n\r\n")
+        head_lines = head.decode("iso-8859-1").split("\r\n")
+        status_code = int(head_lines[0].split(" ", 2)[1])
+        hdrs: dict[str, str] = {}
+        for line in head_lines[1:]:
+            name, _, val = line.partition(":")
+            hdrs[name.strip().lower()] = val.strip()
+        return status_code, hdrs, body
+
+    def _assert_browser_security_headers(self, headers: dict[str, str]) -> None:
+        expected_csp = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "form-action 'self'; base-uri 'none'"
+        )
+        self.assertEqual(headers.get("content-security-policy"), expected_csp)
+        self.assertNotIn("unsafe-inline", headers.get("content-security-policy", "").lower())
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        self.assertEqual(headers.get("referrer-policy"), "no-referrer")
+        self.assertEqual(headers.get("server"), "AvdBenchmarkSidecar/1.0")
+
+    def test_browser_mock_distinct_identity_and_cli_validation(self) -> None:
+        import mock_responder  # type: ignore[import-not-found]
+
+        work = Path(self.temp_dir.name)
+        dup_cert = work / "dup-sidecar.crt"
+        shutil.copyfile(self.mtls_server_crt, dup_cert)
+
+        # 1. Identical path rejected
+        with self.assertRaises(ValueError):
+            mock_responder.create_browser_server(
+                host="127.0.0.1",
+                port=0,
+                browser_cert=str(self.mtls_server_crt),
+                browser_key=str(self.browser_key),
+                server_cert=str(self.mtls_server_crt),
+                server_key=str(self.mtls_server_key),
+            )
+
+        # 2. Distinct path with identical SHA-256 thumbprint rejected
+        with self.assertRaisesRegex(ValueError, "thumbprint"):
+            mock_responder.create_browser_server(
+                host="127.0.0.1",
+                port=0,
+                browser_cert=str(dup_cert),
+                browser_key=str(self.browser_key),
+                server_cert=str(self.mtls_server_crt),
+                server_key=str(self.mtls_server_key),
+            )
+
+        # 3. Distinct cert/thumbprint sharing the same SPKI public key rejected
+        with self.assertRaisesRegex(ValueError, "SPKI"):
+            mock_responder.create_browser_server(
+                host="127.0.0.1",
+                port=0,
+                browser_cert=str(self.reused_spki_crt),
+                browser_key=str(self.browser_key),
+                server_cert=str(self.mtls_server_crt),
+                server_key=str(self.mtls_server_key),
+            )
+
+        # 4. Port collision rejected by CLI
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            mock_responder.main(
+                [
+                    "--port",
+                    "8443",
+                    "--browser-port",
+                    "8443",
+                    "--ca-cert",
+                    str(self.ca_crt),
+                    "--server-cert",
+                    str(self.mtls_server_crt),
+                    "--server-key",
+                    str(self.mtls_server_key),
+                    "--browser-cert",
+                    str(self.browser_crt),
+                    "--browser-key",
+                    str(self.browser_key),
+                ]
+            )
+
+        # 5. Missing browser cert/key rejected
+        with self.assertRaises(ValueError):
+            mock_responder.create_browser_server(
+                host="127.0.0.1",
+                port=0,
+                browser_cert="",
+                browser_key="",
+            )
+
+    def test_browser_mock_tls_cert_none_vs_mtls_cert_required(self) -> None:
+        self.assertEqual(self.browser_server._ssl_context.verify_mode, ssl.CERT_NONE)
+        self.assertEqual(self.browser_server._ssl_context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(self.browser_server.max_workers, 16)
+        self.assertEqual(self.browser_server.connection_timeout, 10.0)
+
+        # Browser listener accepts client without client cert
+        status, headers, raw = self._browser_request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(json.loads(raw.decode("utf-8")), {"status": "ok", "mode": "browser-mock"})
+
+        # mTLS listener still rejects missing client cert
+        with self.assertRaises((ssl.SSLError, ConnectionResetError, EOFError, OSError)):
+            self._request("GET", "/healthz", None, None)
+
+    def test_browser_mock_routes_csp_escaping_and_methods(self) -> None:
+        for path, expected_ct in (
+            ("/", "text/html; charset=utf-8"),
+            ("/index.html", "text/html; charset=utf-8"),
+            ("/app.js", "application/javascript; charset=utf-8"),
+            ("/app.css", "text/css; charset=utf-8"),
+            ("/docs", "text/html; charset=utf-8"),
+            ("/form", "text/html; charset=utf-8"),
+            ("/table", "text/html; charset=utf-8"),
+        ):
+            with self.subTest(path=path):
+                status, headers, body = self._browser_request("GET", path)
+                self.assertEqual(status, 200)
+                self._assert_browser_security_headers(headers)
+                self.assertEqual(headers.get("content-type"), expected_ct)
+                text = body.decode("utf-8")
+                if expected_ct.startswith("text/html"):
+                    self.assertNotIn("<script>", text.lower())
+                    self.assertNotIn("<style>", text.lower())
+                    self.assertNotIn("style=", text.lower())
+
+        # /index.html references external assets and route links
+        _, _, index_body = self._browser_request("GET", "/index.html?q=1")
+        index_html = index_body.decode("utf-8")
+        for token in ("/app.js", "/app.css", "/docs", "/form", "/table", "/healthz"):
+            self.assertIn(token, index_html)
+
+        # /docs ~8 KiB fixture
+        _, _, docs_body = self._browser_request("GET", "/docs")
+        self.assertGreaterEqual(len(docs_body), 7000)
+        self.assertLessEqual(len(docs_body), 12288)
+
+        # /table 100 rows
+        _, _, table_body = self._browser_request("GET", "/table")
+        self.assertEqual(table_body.decode("utf-8").count("<tr><td>row-"), 100)
+
+        # POST /form returns HTML-escaped length & SHA-256 summary only (zero raw reflection)
+        payload = b"note=%3Cscript%3Ealert(1)%3C%2Fscript%3E&extra=<img src=x onerror=alert(1)>"
+        status, headers, body = self._browser_request(
+            "POST",
+            "/form",
+            body=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 200)
+        self._assert_browser_security_headers(headers)
+        resp_text = body.decode("utf-8")
+        self.assertIn(str(len(payload)), resp_text)
+        self.assertIn(hashlib.sha256(payload).hexdigest(), resp_text)
+        self.assertNotIn("alert(1)", resp_text)
+        self.assertNotIn("<script", resp_text.lower())
+
+        # Unknown path -> 404 + Connection: close
+        status, headers, _ = self._browser_request("GET", "/nonexistent")
+        self.assertEqual(status, 404)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # Disallowed methods -> 405 + Connection: close
+        for method, path in (("PUT", "/docs"), ("DELETE", "/"), ("POST", "/healthz")):
+            with self.subTest(method=method, path=path):
+                status, headers, _ = self._browser_request(method, path, body=b"")
+                self.assertEqual(status, 405)
+                self._assert_browser_security_headers(headers)
+                self.assertEqual(headers.get("connection"), "close")
+
+    def test_browser_mock_http_parser_limits_and_path_traversal(self) -> None:
+        # 1. Oversized request line (> 4096 bytes) -> 414 + Connection: close
+        big_target = "/" + ("a" * 4100)
+        status, headers, _ = self._browser_raw_request(
+            f"GET {big_target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+        )
+        self.assertEqual(status, 414)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # 2. Oversized total headers (> 16384 bytes) -> 431 + Connection: close
+        big_hdr = "X-Pad: " + ("b" * 16500) + "\r\n"
+        status, headers, _ = self._browser_raw_request(
+            f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n{big_hdr}\r\n".encode("ascii")
+        )
+        self.assertEqual(status, 431)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # 3. Header count > 64 -> 431 + Connection: close
+        many_hdrs = "".join(f"X-H{i}: v\r\n" for i in range(65))
+        status, headers, _ = self._browser_raw_request(
+            f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n{many_hdrs}\r\n".encode("ascii")
+        )
+        self.assertEqual(status, 431)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # 4. Transfer-Encoding rejected (400/501) + Connection: close
+        status, headers, _ = self._browser_raw_request(
+            b"POST /form HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        self.assertIn(status, (400, 501))
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # 5. Duplicate and non-digit Content-Length rejected with 400 + Connection: close
+        for cl_hdrs in (
+            "Content-Length: 5\r\nContent-Length: 5\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: -1\r\n",
+            "Content-Length: 1_0\r\n",
+            "Content-Length: abc\r\n",
+        ):
+            with self.subTest(cl=cl_hdrs):
+                status, headers, _ = self._browser_raw_request(
+                    f"POST /form HTTP/1.1\r\nHost: 127.0.0.1\r\n{cl_hdrs}\r\n".encode("ascii")
+                )
+                self.assertEqual(status, 400)
+                self._assert_browser_security_headers(headers)
+                self.assertEqual(headers.get("connection"), "close")
+
+        # 6. Content-Length > 4096 rejected with 413 BEFORE read() (client sends zero body bytes)
+        status, headers, _ = self._browser_raw_request(
+            b"POST /form HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4097\r\n\r\n"
+        )
+        self.assertEqual(status, 413)
+        self._assert_browser_security_headers(headers)
+        self.assertEqual(headers.get("connection"), "close")
+
+        # 7. Double-unquote and traversal patterns rejected with 400 + Connection: close
+        for bad_path in (
+            "/../secret",
+            "/%2e%2e/secret",
+            "/%252e%252e/secret",
+            "/docs%5cfoo",
+            "/docs%255cfoo",
+            "/docs%00",
+        ):
+            with self.subTest(bad_path=bad_path):
+                status, headers, _ = self._browser_raw_request(
+                    f"GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+                )
+                self.assertEqual(status, 400)
+                self._assert_browser_security_headers(headers)
+                self.assertEqual(headers.get("connection"), "close")
+
+    def test_browser_mock_log_message_suppressed_and_standalone_port_zero_works(self) -> None:
+        import mock_responder  # type: ignore[import-not-found]
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        stub = object.__new__(mock_responder.BrowserMockHandler)
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            stub.log_message("%s %s %s", "GET", "/secret-token", "200")
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "")
+
+        # Standalone --port 0 --browser-port <port> boots without --ca-cert/--server-cert/--server-key
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_port = int(probe.getsockname()[1])
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(MOCK_RESPONDER_PATH),
+                "--port",
+                "0",
+                "--browser-host",
+                "127.0.0.1",
+                "--browser-port",
+                str(free_port),
+                "--browser-cert",
+                str(self.browser_crt),
+                "--browser-key",
+                str(self.browser_key),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ctx = self._browser_client_context()
+            deadline = time.monotonic() + 5.0
+            ok = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    conn = http.client.HTTPSConnection("127.0.0.1", free_port, context=ctx, timeout=1)
+                    try:
+                        conn.request("GET", "/healthz")
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        if resp.status == 200 and json.loads(data.decode("utf-8")).get("mode") == "browser-mock":
+                            ok = True
+                            break
+                    finally:
+                        conn.close()
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(ok, "Standalone --port 0 --browser-port server failed to serve /healthz")
+        finally:
+            proc.terminate()
+            stdout_txt, stderr_txt = proc.communicate(timeout=5)
+        self.assertEqual(stdout_txt, "")
+        self.assertEqual(stderr_txt, "")
 
 
 if __name__ == "__main__":

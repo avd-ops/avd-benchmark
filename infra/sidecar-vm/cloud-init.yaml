@@ -12,39 +12,44 @@ write_files:
     content: |
       #!/bin/sh
       set -eu
-
-      mkdir -p /etc/avdbm/secrets /var/lib/avdbm
-      chown root:root /etc/avdbm/secrets
-      chmod 0700 /etc/avdbm/secrets
-
-      for secret_file in /etc/avdbm/secrets/*; do
-        if [ -e "$secret_file" ]; then
-          chown root:root "$secret_file"
-          chmod 0600 "$secret_file"
-        fi
-      done
-
-      if [ ! -f /opt/avdbm/manifest.sha256 ]; then
-        echo "Missing staged payload manifest: /opt/avdbm/manifest.sha256" >&2
-        exit 1
-      fi
+      mkdir -p /etc/avdbm/secrets /etc/avdbm/browser-secrets /var/lib/avdbm
+      if [ ! -f /opt/avdbm/manifest.sha256 ]; then exit 1; fi
       (cd /opt/avdbm && sha256sum -c manifest.sha256)
-
-      # Negative external-reachability probe: fail boot if outbound Internet succeeds.
       python3 - <<'PY'
-      import socket
-      import sys
-
-      sock = None
-      try:
-          sock = socket.create_connection(("example.com", 443), timeout=3.0)
-      except OSError:
-          sys.exit(0)
+      import glob, os, re, socket, stat, sys
+      pem_re, m6, m7 = re.compile(r"BEGIN[^\n]*PRIVATE KEY"), int("0600", 8), int("0700", 8)
+      for d in ("/etc/avdbm/secrets", "/etc/avdbm/browser-secrets"):
+        os.chown(d, 0, 0); os.chmod(d, m7)
+        st = os.stat(d)
+        if st.st_uid != 0 or stat.S_IMODE(st.st_mode) != m7: sys.exit(f"Bad dir: {d}")
+        for f in os.listdir(d):
+          p = os.path.join(d, f)
+          if os.path.isfile(p) and not os.path.islink(p):
+            os.chown(p, 0, 0); os.chmod(p, m6)
+            pst = os.stat(p)
+            if pst.st_uid != 0 or stat.S_IMODE(pst.st_mode) != m6: sys.exit(f"Bad file: {p}")
+      ovf = "/var/lib/waagent/ovf-env.xml"
+      for pat in ("/var/lib/waagent/CustomData", ovf, "/var/lib/cloud/instances/*/user-data.txt", "/var/lib/cloud/instances/*/user-data.txt.i", "/var/lib/cloud/instance/user-data.txt*", "/var/lib/cloud/seed/nocloud*/user-data"):
+        for fp in glob.glob(pat):
+          if os.path.isfile(fp) and not os.path.islink(fp):
+            os.chown(fp, 0, 0); os.chmod(fp, m6)
+            scrubbed = ""
+            if fp == ovf:
+              with open(fp, encoding="utf-8", errors="replace") as rf:
+                scrubbed = re.sub(r"<CustomData>.*?</CustomData>", "<CustomData></CustomData>", rf.read(), flags=re.DOTALL)
+            with open(fp, "w", encoding="utf-8") as wf:
+              wf.write(scrubbed)
+            with open(fp, encoding="utf-8", errors="replace") as vf:
+              if os.stat(fp).st_uid != 0 or stat.S_IMODE(os.stat(fp).st_mode) != m6 or pem_re.search(vf.read()): sys.exit(f"Unscrubbed: {fp}")
+      for pat in ("/var/log/cloud-init*.log", "/var/log/waagent*.log"):
+        for fp in glob.glob(pat):
+          if os.path.isfile(fp) and not os.path.islink(fp) and pem_re.search(open(fp, encoding="utf-8", errors="replace").read()): sys.exit(f"PEM in log: {fp}")
+      s = None
+      try: s = socket.create_connection(("example.com", 443), timeout=3.0)
+      except OSError: sys.exit(0)
       finally:
-          if sock is not None:
-              sock.close()
-      sys.stderr.write("External reachability probe unexpectedly succeeded; defaultOutboundAccess=false violated.\n")
-      sys.exit(1)
+        if s is not None: s.close()
+      sys.exit("External reachability probe unexpectedly succeeded.\n")
       PY
 
   - path: /etc/systemd/system/avdbm-mock-responder.service
@@ -72,10 +77,43 @@ write_files:
       [Install]
       WantedBy=multi-user.target
 
+  - path: /etc/systemd/system/avdbm-browser-mock.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=AVD Benchmark Server-TLS Browser Mock Sidecar Listener
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      DynamicUser=yes
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      NoNewPrivileges=true
+      PrivateTmp=true
+      PrivateDevices=yes
+      ProtectSystem=strict
+      ProtectHome=true
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      ProtectControlGroups=yes
+      RestrictAddressFamilies=AF_INET AF_INET6
+      ReadOnlyPaths=/opt/avdbm
+      LoadCredential=browser.crt:/etc/avdbm/browser-secrets/browser.crt
+      LoadCredential=browser.key:/etc/avdbm/browser-secrets/browser.key
+      ExecStart=/usr/bin/python3 /opt/avdbm/mock_responder.py --port 0 --browser-host 0.0.0.0 --browser-port 443 --browser-cert %d/browser.crt --browser-key %d/browser.key
+      Restart=on-failure
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
 runcmd:
-  - [mkdir, -p, /etc/avdbm/secrets]
-  - [chown, root:root, /etc/avdbm/secrets]
-  - [chmod, '0700', /etc/avdbm/secrets]
+  - [mkdir, -p, /etc/avdbm/secrets, /etc/avdbm/browser-secrets]
+  - [chown, root:root, /etc/avdbm/secrets, /etc/avdbm/browser-secrets]
+  - [chmod, '0700', /etc/avdbm/secrets, /etc/avdbm/browser-secrets]
   - [/opt/avdbm/verify_offline_boot.sh]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, avdbm-mock-responder.service]

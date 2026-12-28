@@ -22,6 +22,7 @@ BeforeAll {
         $now = [DateTimeOffset]::UtcNow
         $caKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
         $sidecarKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        $browserKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
         try {
             $caReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
                 'CN=avdbm-ca-b20261227-0000',
@@ -58,34 +59,83 @@ BeforeAll {
             $serial[0] = ($serial[0] -band 0x7F) -bor 0x01
             $sidecarCert = $leafReq.Create($caCert, $now.AddMinutes(-2), $now.AddHours(4), $serial)
 
+            $browserReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=mock.internal.example.com',
+                $browserKey,
+                [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            $browserReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+            )
+            $browserReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
+                    $true
+                )
+            )
+            $browserSerial = [byte[]]::new(8)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($browserSerial)
+            $browserSerial[0] = ($browserSerial[0] -band 0x7F) -bor 0x02
+            $browserCert = $browserReq.Create($caCert, $now.AddMinutes(-2), $now.AddHours(4), $browserSerial)
+
+            $reusedSpkiReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=reused.internal.example.com',
+                $sidecarKey,
+                [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            $reusedSpkiReq.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+            )
+            $reusedSerial = [byte[]]::new(8)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($reusedSerial)
+            $reusedSerial[0] = ($reusedSerial[0] -band 0x7F) -bor 0x03
+            $reusedSpkiCert = $reusedSpkiReq.Create($caCert, $now.AddMinutes(-2), $now.AddHours(4), $reusedSerial)
+
             $newline = if ($UseCrLf) { "`r`n" } else { "`n" }
             $caPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $caCert.RawData))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
             $sidecarCertPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $sidecarCert.RawData))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
             $sidecarKeyPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('PRIVATE KEY', $sidecarKey.ExportPkcs8PrivateKey()))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
+            $browserCertPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $browserCert.RawData))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
+            $browserKeyPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('PRIVATE KEY', $browserKey.ExportPkcs8PrivateKey()))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
+            $reusedSpkiPem = ([string]::new([System.Security.Cryptography.PemEncoding]::Write('CERTIFICATE', $reusedSpkiCert.RawData))).Replace("`r`n", "`n").TrimEnd("`n").Replace("`n", $newline) + $newline
 
             $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
             $caPath = Join-Path $OutDir 'ca.crt'
             $certPath = Join-Path $OutDir 'sidecar.crt'
             $keyPath = Join-Path $OutDir 'sidecar.key'
+            $browserCertPath = Join-Path $OutDir 'browser.crt'
+            $browserKeyPath = Join-Path $OutDir 'browser.key'
+            $reusedSpkiPath = Join-Path $OutDir 'reused-spki.crt'
             [System.IO.File]::WriteAllText($caPath, $caPem, $utf8NoBom)
             [System.IO.File]::WriteAllText($certPath, $sidecarCertPem, $utf8NoBom)
             [System.IO.File]::WriteAllText($keyPath, $sidecarKeyPem, $utf8NoBom)
+            [System.IO.File]::WriteAllText($browserCertPath, $browserCertPem, $utf8NoBom)
+            [System.IO.File]::WriteAllText($browserKeyPath, $browserKeyPem, $utf8NoBom)
+            [System.IO.File]::WriteAllText($reusedSpkiPath, $reusedSpkiPem, $utf8NoBom)
 
             $caCert.Dispose()
             $sidecarCert.Dispose()
+            $browserCert.Dispose()
+            $reusedSpkiCert.Dispose()
 
             return [pscustomobject]@{
-                CaCertPath      = $caPath
-                SidecarCertPath = $certPath
-                SidecarKeyPath  = $keyPath
-                CaPemLf         = $caPem.Replace("`r`n", "`n")
-                SidecarCertLf   = $sidecarCertPem.Replace("`r`n", "`n")
-                SidecarKeyLf    = $sidecarKeyPem.Replace("`r`n", "`n")
+                CaCertPath           = $caPath
+                SidecarCertPath      = $certPath
+                SidecarKeyPath       = $keyPath
+                BrowserCertPath      = $browserCertPath
+                BrowserKeyPath       = $browserKeyPath
+                ReusedSpkiCertPath   = $reusedSpkiPath
+                CaPemLf              = $caPem.Replace("`r`n", "`n")
+                SidecarCertLf        = $sidecarCertPem.Replace("`r`n", "`n")
+                SidecarKeyLf         = $sidecarKeyPem.Replace("`r`n", "`n")
+                BrowserCertLf        = $browserCertPem.Replace("`r`n", "`n")
+                BrowserKeyLf         = $browserKeyPem.Replace("`r`n", "`n")
             }
         }
         finally {
             $caKey.Dispose()
             $sidecarKey.Dispose()
+            $browserKey.Dispose()
         }
     }
 
@@ -193,7 +243,9 @@ Describe 'Sidecar VM customDataBase64 packager & Standard_B2s retail snapshot' {
         $res1.ManifestSha256 | Should -Be $res2.ManifestSha256
         $res1.RenderedCloudInitSha256 | Should -Be $res2.RenderedCloudInitSha256
         $res1.Base64ByteLength | Should -BeLessThan 65536
-        ($res1.PayloadFiles -join ',') | Should -Be 'mock_responder.py,verify_offline_boot.sh'
+        $res1.BrowserMockEnabled | Should -BeFalse
+        $res1.BrowserPort | Should -Be 0
+        ($res1.PayloadFiles -join ',') | Should -Be '/etc/systemd/system/avdbm-browser-mock.service,/etc/systemd/system/avdbm-mock-responder.service,mock_responder.py,verify_offline_boot.sh'
 
         Test-Path -LiteralPath $outFile -PathType Leaf | Should -BeTrue
         $outBytes = [System.IO.File]::ReadAllBytes($outFile)
@@ -208,8 +260,13 @@ Describe 'Sidecar VM customDataBase64 packager & Standard_B2s retail snapshot' {
         $decodedYaml.Contains("`r") | Should -BeFalse
         $decodedYaml | Should -Match '^#cloud-config\n'
         $decodedYaml | Should -Not -Match '\b(apt-get|apt\s+install|yum\s+install|dnf\s+install|pip\s+install)\b'
+        $decodedYaml | Should -Not -Match '(?m)^[ ]*-[ ]+path:[ ]+/etc/avdbm/browser-secrets/browser\.crt'
+        $decodedYaml | Should -Not -Match '(?m)^[ ]*-[ ]+path:[ ]+/etc/avdbm/browser-secrets/browser\.key'
+        $decodedYaml | Should -Not -Match 'systemctl, enable, --now, avdbm-browser-mock\.service'
 
         $verifyEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/opt/avdbm/verify_offline_boot.sh'
+        $mtlsSvcEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/systemd/system/avdbm-mock-responder.service'
+        $browserSvcEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/systemd/system/avdbm-browser-mock.service'
         $mockEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/opt/avdbm/mock_responder.py'
         $manifestEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/opt/avdbm/manifest.sha256'
         $caEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/avdbm/secrets/ca.crt'
@@ -217,6 +274,8 @@ Describe 'Sidecar VM customDataBase64 packager & Standard_B2s retail snapshot' {
         $keyEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/avdbm/secrets/sidecar.key'
 
         $verifyEntry.Permissions | Should -Be '0700'
+        $mtlsSvcEntry.Permissions | Should -Be '0644'
+        $browserSvcEntry.Permissions | Should -Be '0644'
         $mockEntry.Permissions | Should -Be '0644'
         $manifestEntry.Permissions | Should -Be '0644'
         $caEntry.Owner | Should -Be 'root:root'
@@ -237,18 +296,85 @@ Describe 'Sidecar VM customDataBase64 packager & Standard_B2s retail snapshot' {
         (Get-Utf8Sha256HexLocal -Text $manifestEntry.Content) | Should -Be $res1.ManifestSha256
 
         $manifestLines = $manifestEntry.Content.TrimEnd("`n").Split([char]"`n")
-        $manifestLines.Count | Should -Be 2
-        $manifestLines[0] | Should -Match '^[0-9a-f]{64}  mock_responder\.py$'
-        $manifestLines[1] | Should -Match '^[0-9a-f]{64}  verify_offline_boot\.sh$'
+        $manifestLines.Count | Should -Be 4
+        $manifestLines[0] | Should -Match '^[0-9a-f]{64}  /etc/systemd/system/avdbm-browser-mock\.service$'
+        $manifestLines[1] | Should -Match '^[0-9a-f]{64}  /etc/systemd/system/avdbm-mock-responder\.service$'
+        $manifestLines[2] | Should -Match '^[0-9a-f]{64}  mock_responder\.py$'
+        $manifestLines[3] | Should -Match '^[0-9a-f]{64}  verify_offline_boot\.sh$'
 
         $actualHashes = @{
-            'mock_responder.py'      = (Get-Utf8Sha256HexLocal -Text $mockEntry.Content)
-            'verify_offline_boot.sh' = (Get-Utf8Sha256HexLocal -Text $verifyEntry.Content)
+            '/etc/systemd/system/avdbm-browser-mock.service'  = (Get-Utf8Sha256HexLocal -Text $browserSvcEntry.Content)
+            '/etc/systemd/system/avdbm-mock-responder.service' = (Get-Utf8Sha256HexLocal -Text $mtlsSvcEntry.Content)
+            'mock_responder.py'                               = (Get-Utf8Sha256HexLocal -Text $mockEntry.Content)
+            'verify_offline_boot.sh'                          = (Get-Utf8Sha256HexLocal -Text $verifyEntry.Content)
         }
         foreach ($line in $manifestLines) {
             $parts = $line -split '  ', 2
             $parts[0] | Should -Be $actualHashes[$parts[1]]
         }
+    }
+
+    It 'Packages opt-in -EnableBrowserMock with distinct cert/SPKI checks, 0600 browser secrets, and custom port manifest parity' {
+        $pemDir = Join-Path $TestDrive 'pems-browser'
+        $pems = New-SidecarTestPemBundle -OutDir $pemDir -UseCrLf
+
+        $browserOut = & $script:PackagerScript `
+            -CaCertificatePath $pems.CaCertPath `
+            -SidecarCertificatePath $pems.SidecarCertPath `
+            -SidecarKeyPath $pems.SidecarKeyPath `
+            -EnableBrowserMock `
+            -BrowserPort 8445 `
+            -BrowserCertificatePath $pems.BrowserCertPath `
+            -BrowserKeyPath $pems.BrowserKeyPath
+
+        $browserOut.Base64ByteLength | Should -BeLessThan 65536
+        $browserOut.BrowserMockEnabled | Should -BeTrue
+        $browserOut.BrowserPort | Should -Be 8445
+
+        $decodedYaml = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($browserOut.CustomDataBase64))
+        $decodedYaml | Should -Match '\[systemctl, enable, --now, avdbm-browser-mock\.service\]'
+
+        $bCertEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/avdbm/browser-secrets/browser.crt'
+        $bKeyEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/avdbm/browser-secrets/browser.key'
+        $bSvcEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/etc/systemd/system/avdbm-browser-mock.service'
+        $manifestEntry = Get-WriteFileEntryFromCloudInit -YamlText $decodedYaml -TargetPath '/opt/avdbm/manifest.sha256'
+
+        $bCertEntry.Owner | Should -Be 'root:root'
+        $bCertEntry.Permissions | Should -Be '0600'
+        $bCertEntry.Content | Should -Be $pems.BrowserCertLf
+        $bKeyEntry.Owner | Should -Be 'root:root'
+        $bKeyEntry.Permissions | Should -Be '0600'
+        $bKeyEntry.Content | Should -Be $pems.BrowserKeyLf
+        $bSvcEntry.Content | Should -Match '--browser-port 8445\b'
+        $bSvcEntry.Content | Should -Not -Match '--browser-port 443\b'
+
+        $expectedSvcHash = Get-Utf8Sha256HexLocal -Text $bSvcEntry.Content
+        $manifestLines = $manifestEntry.Content.TrimEnd("`n").Split([char]"`n")
+        $manifestLines[0] | Should -Be "$expectedSvcHash  /etc/systemd/system/avdbm-browser-mock.service"
+
+        # Fail closed on missing browser cert/key, port collision, identical thumbprint, and identical SPKI
+        {
+            & $script:PackagerScript -CaCertificatePath $pems.CaCertPath -SidecarCertificatePath $pems.SidecarCertPath -SidecarKeyPath $pems.SidecarKeyPath -EnableBrowserMock
+        } | Should -Throw '*BrowserCertificatePath*'
+
+        foreach ($badPort in @(8443, 8444)) {
+            {
+                & $script:PackagerScript -CaCertificatePath $pems.CaCertPath -SidecarCertificatePath $pems.SidecarCertPath -SidecarKeyPath $pems.SidecarKeyPath `
+                    -EnableBrowserMock -BrowserPort $badPort -BrowserCertificatePath $pems.BrowserCertPath -BrowserKeyPath $pems.BrowserKeyPath
+            } | Should -Throw '*collide*'
+        }
+
+        $dupCert = Join-Path $pemDir 'dup-sidecar.crt'
+        Copy-Item -LiteralPath $pems.SidecarCertPath -Destination $dupCert
+        {
+            & $script:PackagerScript -CaCertificatePath $pems.CaCertPath -SidecarCertificatePath $pems.SidecarCertPath -SidecarKeyPath $pems.SidecarKeyPath `
+                -EnableBrowserMock -BrowserCertificatePath $dupCert -BrowserKeyPath $pems.BrowserKeyPath
+        } | Should -Throw '*thumbprint*'
+
+        {
+            & $script:PackagerScript -CaCertificatePath $pems.CaCertPath -SidecarCertificatePath $pems.SidecarCertPath -SidecarKeyPath $pems.SidecarKeyPath `
+                -EnableBrowserMock -BrowserCertificatePath $pems.ReusedSpkiCertPath -BrowserKeyPath $pems.BrowserKeyPath
+        } | Should -Throw '*SPKI*'
     }
 
     It 'Fails closed on PRIVATE KEY in cert, missing PRIVATE KEY in key, >= 64 KiB budget, and reparse points' {
