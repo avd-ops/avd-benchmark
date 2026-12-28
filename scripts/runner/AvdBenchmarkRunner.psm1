@@ -57,6 +57,18 @@ $script:DefaultAzureDnsSuffixes = @(
     'opinsights.azure.us',
     'opinsights.azure.microsoft.scloud',
     'opinsights.azure.eaglex.ic.gov',
+    'monitor.azure.com',
+    'monitor.azure.us',
+    'monitor.azure.microsoft.scloud',
+    'monitor.azure.eaglex.ic.gov',
+    'blob.core.windows.net',
+    'blob.core.usgovcloudapi.net',
+    'blob.core.microsoft.scloud',
+    'blob.core.eaglex.ic.gov',
+    'file.core.windows.net',
+    'file.core.usgovcloudapi.net',
+    'file.core.microsoft.scloud',
+    'file.core.eaglex.ic.gov',
     'vault.azure.net',
     'vault.usgovcloudapi.net',
     'vault.microsoft.scloud',
@@ -80,7 +92,8 @@ function Remove-RunnerControlAndAnsiInternal {
     param([AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
     $noAnsi = [regex]::Replace($Text, '\x1b\[[0-9;?]*[A-Za-z]|\x1b.', '', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
-    return [regex]::Replace($noAnsi, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]', '', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
+    $noCtrl = [regex]::Replace($noAnsi, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]', '', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
+    return [regex]::Replace($noCtrl, '[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]', '', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
 }
 
 function Assert-RunnerSafeLocalPathInternal {
@@ -2489,6 +2502,7 @@ Optional repository root path used to augment suffix definitions when available.
     $rxIgnoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor $rxCulture
 
     $out = Remove-RunnerControlAndAnsiInternal -Text $out
+    $out = [regex]::Replace($out, '\\u200[b-fB-F]|\\u202[a-eA-E]|\\u206[6-9]|\\u[fF][eE][fF][fF]|\\u[dD][bB]40\\u[dD][cC][0-7][0-9a-fA-F]', '', $rxCulture, $script:RegexTimeout)
 
     $maps = @{}
     $getToken = {
@@ -2520,8 +2534,9 @@ Optional repository root path used to augment suffix definitions when available.
 
     # PEM private keys
     $out = [regex]::Replace($out, '-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----', '<secret>', $rxIgnoreCase, $script:RegexTimeout)
-    # JWTs
+    # JWTs & provider tokens
     $out = [regex]::Replace($out, '\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '<token>', $rxCulture, $script:RegexTimeout)
+    $out = [regex]::Replace($out, '\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b', '<token>', $rxCulture, $script:RegexTimeout)
     # Bearer & Authorization headers
     $out = [regex]::Replace($out, '\b(Bearer\s+)(?!<)[A-Za-z0-9._~+/=-]{16,}', '$1<token>', $rxIgnoreCase, $script:RegexTimeout)
     $out = [regex]::Replace($out, '(Authorization["'']?\s*[:=]\s*["'']?(?:Basic|Token|SAS|Digest)\s+)[^\s"'',;\}]+', '$1<token>', $rxIgnoreCase, $script:RegexTimeout)
@@ -2728,9 +2743,13 @@ Descriptive context label included in failure error messages.
     }
     if ([regex]::IsMatch($text, '-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----', $rxIgnoreCase, $script:RegexTimeout) -or
         [regex]::IsMatch($text, '\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}', $rxCulture, $script:RegexTimeout) -or
+        [regex]::IsMatch($text, '\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b', $rxCulture, $script:RegexTimeout) -or
         [regex]::IsMatch($text, '(?:(?:[?&]|%26)(?:sig|se|sv|st|sp|spr|srt|ss)(?:=|%3[dD])|AccountKey=|SharedAccessKey=)(?!<secret>)(?:(?!%26)[^&\s"'';\}])+', $rxIgnoreCase, $script:RegexTimeout) -or
         [regex]::IsMatch($text, 'SharedAccessSignature(?:\s*=\s*|%3[dD])(?!<secret>)\S+', $rxIgnoreCase, $script:RegexTimeout)) {
         $violations.Add('secret/token/PEM pattern survived')
+    }
+    if ([regex]::IsMatch($text, '[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]', $rxCulture, $script:RegexTimeout)) {
+        $violations.Add('Unicode bidi or Tag character survived')
     }
     if ($text.IndexOf([char]0x1B) -ge 0) {
         $violations.Add('ANSI escape sequence survived')

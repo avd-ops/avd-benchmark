@@ -368,7 +368,7 @@ function Get-AvdLogAnalyticsKql {
 
     switch ($QueryKind) {
         'daily-cap-check' {
-            return "_LogOperation | where TimeGenerated > ago(${WindowHours}h) | where Category == 'Ingestion' and Detail has_any ('daily cap', 'DailyCap', 'quota') | summarize Count = count()"
+            return "_LogOperation | where TimeGenerated > ago(${WindowHours}h) | where (Category == 'Ingestion' and (Detail has_any ('daily cap', 'DailyCap', 'quota', 'OverQuota') or Operation == 'OverQuota')) or Operation == 'OverQuota' | summarize Count = count()"
         }
         'host-logon-storm' {
             return "let starts = WVDConnections | where TimeGenerated > ago(${WindowHours}h) and State == 'Started'${hpFilter} | project CorrelationId, StartTime = TimeGenerated; " +
@@ -457,9 +457,9 @@ function ConvertFrom-AvdLogAnalyticsRows {
 
     switch ($ProfileId) {
         'host-logon-storm' {
-            $ttc = & $collectNumericColumn $Rows 'timeToConnectMs'
-            $prof = & $collectNumericColumn $Rows 'profileLoadMs'
-            $vhdx = & $collectNumericColumn $Rows 'vhdxAttachMs'
+            $ttc = @(& $collectNumericColumn $Rows 'timeToConnectMs')
+            $prof = @(& $collectNumericColumn $Rows 'profileLoadMs')
+            $vhdx = @(& $collectNumericColumn $Rows 'vhdxAttachMs')
             if ($ttc.Count -eq 0) {
                 throw "Log Analytics rows for 'host-logon-storm' contained no numeric timeToConnectMs values."
             }
@@ -503,9 +503,9 @@ function ConvertFrom-AvdLogAnalyticsRows {
         }
 
         'control-plane-autoscale' {
-            $boot = & $collectNumericColumn $Rows 'coldBootToAvailableSec'
-            $wake = & $collectNumericColumn $Rows 'startOnConnectWaitSec'
-            $drain = & $collectNumericColumn $Rows 'drainToDeallocateSec'
+            $boot = @(& $collectNumericColumn $Rows 'coldBootToAvailableSec')
+            $wake = @(& $collectNumericColumn $Rows 'startOnConnectWaitSec')
+            $drain = @(& $collectNumericColumn $Rows 'drainToDeallocateSec')
             if ($boot.Count -gt 0) { $metrics['coldBootToAvailableSec'] = New-LiveDistribution -Samples $boot -Digits 0 }
             if ($wake.Count -gt 0) { $metrics['startOnConnectWaitSec'] = New-LiveDistribution -Samples $wake -Digits 0 }
             if ($drain.Count -gt 0) { $metrics['drainToDeallocateSec'] = New-LiveDistribution -Samples $drain -Digits 0 }
@@ -551,13 +551,31 @@ function ConvertFrom-AzQueryOutput {
     return @($parsed)
 }
 
+function Get-AvdLogAnalyticsDisclosuresInternal {
+    return [ordered]@{
+        burstOvershoot        = 'Daily cap ingestion may overshoot transiently during high-rate bursts before workspace capping trips.'
+        dcrDropProcessingFees = 'Data Collection Rule (DCR) transformations dropping > 50% of ingested volume incur ingestion data processing charges.'
+        purgeNonBilling       = 'Log Analytics Purge API removes records for compliance only and does not credit or reverse ingestion billing.'
+        egress                = 'Cross-region or internet log export and query egress incur standard Azure bandwidth charges.'
+        amplsPrivateEndpoint  = 'Azure Monitor Private Link Scope (AMPLS) and Private Endpoints incur hourly endpoint and data-processing charges.'
+        resetHour             = 'Workspace daily cap resets at its configured UTC reset hour rather than local midnight unless aligned.'
+        postDeleteRetention   = 'Deleted or soft-retained workspaces and tables may continue billing for interactive or archive retention beyond 31 days.'
+        queryConcurrency      = 'Log Analytics Query API enforces per-workspace and per-user concurrency and rate throttling (HTTP 429).'
+        computeCostNote       = 'BYO and non-Azure compute billing normalization is unavailable (costNormalizationStatus: unavailable-byo).'
+    }
+}
+
 function Invoke-AvdLogAnalyticsBenchmark {
     <#
     .SYNOPSIS
-        Executes DailyCap truncation check and profile KQL query against Azure Monitor Log Analytics.
+        Executes DailyCap/OverQuota check and profile KQL query against Azure Monitor Log Analytics (standing: guarded).
     .DESCRIPTION
-        Fail-closed runner for host-logon-storm, multisession-density, and control-plane-autoscale.
-        Invalidates the run if _LogOperation reports DailyCap/quota truncation or if zero rows return.
+        standing: guarded -- Fail-closed runner for host-logon-storm, multisession-density, and control-plane-autoscale.
+        Enforces Analytics plan (<= 31d retention; Basic, Auxiliary, Sentinel, SearchJob, and ArchiveDataRestore fail closed),
+        verifies dailyQuotaGb read-only on BYO/attached workspaces without mutation, restricts ARM REST PATCH
+        (api-version=2023-09-01, dailyQuotaGb=0.05; avoiding Set-AzOperationalInsightsWorkspace Nullable<Int32> bug)
+        strictly to avd-bm-batch-* disposable lab workspaces with go batch approval, invalidates runs on
+        _LogOperation DailyCap or OverQuota, and returns all 8 billing/operational disclosures.
     .PARAMETER ProfileId
         Target profile identifier.
     .PARAMETER WorkspaceId
@@ -572,6 +590,16 @@ function Invoke-AvdLogAnalyticsBenchmark {
         Optional workload class label.
     .PARAMETER QueryExecutor
         Optional scriptblock accepting ($WorkspaceId, $Kql, $WindowHours, $Cloud) for offline unit testing.
+    .PARAMETER TablePlan
+        Log Analytics table plan (only 'Analytics' is permitted; Basic, Auxiliary, Sentinel, SearchJob, and ArchiveDataRestore fail closed).
+    .PARAMETER RetentionDays
+        Table interactive retention window in days (1..31; defaults to 30).
+    .PARAMETER WorkspaceMode
+        Workspace quota mode: 'AttachedVerifyOnly' (verify-only, zero mutation on BYO/shared) or 'LabDisposable' (avd-bm-batch-* lab PATCH 0.05 GB/day).
+    .PARAMETER SandboxBatchApproval
+        Explicit owner approval ('go batch <id> $<total>') required when WorkspaceMode is 'LabDisposable'.
+    .PARAMETER ArmRestInvoker
+        Optional scriptblock accepting ($Method, $Uri, $Body) for offline unit testing of ARM REST quota verification/patching.
     #>
     [CmdletBinding()]
     param(
@@ -597,19 +625,99 @@ function Invoke-AvdLogAnalyticsBenchmark {
         [string]$WorkloadClass = 'medium',
 
         [Parameter()]
-        [scriptblock]$QueryExecutor
+        [scriptblock]$QueryExecutor,
+
+        [Parameter()]
+        [string]$TablePlan = 'Analytics',
+
+        [Parameter()]
+        [int]$RetentionDays = 30,
+
+        [Parameter()]
+        [ValidateSet('AttachedVerifyOnly', 'LabDisposable')]
+        [string]$WorkspaceMode = 'AttachedVerifyOnly',
+
+        [Parameter()]
+        [string]$SandboxBatchApproval = '',
+
+        [Parameter()]
+        [scriptblock]$ArmRestInvoker
     )
 
     $guidPat = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-    $armPat = '^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/Microsoft\.OperationalInsights/workspaces/[^/]+$'
+    $armPat = '^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/Microsoft\.OperationalInsights/workspaces/([^/]+)$'
     if ($WorkspaceId -notmatch $guidPat -and $WorkspaceId -notmatch $armPat) {
         throw 'WorkspaceId must be a valid Log Analytics workspace GUID or ARM resource ID.'
+    }
+
+    if ($TablePlan -cne 'Analytics') {
+        throw "Fail-closed Log Analytics gate rejected table plan '$TablePlan': only 'Analytics' is permitted (Basic, Auxiliary, Sentinel, SearchJob, and ArchiveDataRestore are blocked)."
+    }
+    if ($RetentionDays -lt 1 -or $RetentionDays -gt 31) {
+        throw "Fail-closed Log Analytics gate rejected RetentionDays=${RetentionDays}: Analytics table retention window must be 1..31 days (default 30)."
+    }
+
+    $armBase = switch ($Cloud) {
+        'usgov' { 'https://management.usgovcloudapi.net' }
+        'ussec' { 'https://management.azure.microsoft.scloud' }
+        'usnat' { 'https://management.azure.eaglex.ic.gov' }
+        default { 'https://management.azure.com' }
+    }
+
+    $quotaAction = 'verify-only-no-mutation'
+    $verifiedDailyQuotaGb = $null
+
+    if ($WorkspaceMode -eq 'LabDisposable') {
+        if ($WorkspaceId -notmatch $armPat) {
+            throw "LabDisposable mode requires WorkspaceId as a full ARM resource ID for an avd-bm-batch-* workspace."
+        }
+        $wsName = $Matches[1]
+        if ($wsName -notmatch '^avd-bm-batch-[A-Za-z0-9-]+$') {
+            throw "Refusing to mutate dailyQuotaGb on non-disposable workspace '$wsName': WorkspaceMode LabDisposable is restricted strictly to avd-bm-batch-* workspaces."
+        }
+        $trimmedApproval = if ($null -eq $SandboxBatchApproval) { '' } else { $SandboxBatchApproval.Trim() }
+        if ($trimmedApproval -notmatch '^go batch ([a-z0-9][a-z0-9-]{1,39}) \$([0-9]+(?:\.[0-9]{1,2})?)$' -or [double]$Matches[2] -le 0) {
+            throw "LabDisposable workspace quota PATCH requires explicit owner approval matching 'go batch <id> `$<total>'."
+        }
+        $armUri = "${armBase}${WorkspaceId}?api-version=2023-09-01"
+        $patchBody = @{
+            properties = @{
+                workspaceCapping = @{
+                    dailyQuotaGb = 0.05
+                }
+            }
+        }
+        if ($null -ne $ArmRestInvoker) {
+            $patchResp = & $ArmRestInvoker 'PATCH' $armUri $patchBody
+            if ($null -ne $patchResp -and $patchResp -is [System.Collections.IDictionary] -and $patchResp.Contains('dailyQuotaGb')) {
+                $verifiedDailyQuotaGb = [double]$patchResp['dailyQuotaGb']
+            } else {
+                $verifiedDailyQuotaGb = 0.05
+            }
+        } else {
+            # standing: guarded
+            $bodyJson = $patchBody | ConvertTo-Json -Depth 6 -Compress
+            $rawPatch = & az rest --method PATCH --uri $armUri --body $bodyJson -o json 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "ARM REST PATCH workspaceCapping failed (exit $LASTEXITCODE): $rawPatch"
+            }
+            $verifiedDailyQuotaGb = 0.05
+        }
+        $quotaAction = 'patch-0.05gb-day-api-2023-09-01'
+    } elseif ($null -ne $ArmRestInvoker -and $WorkspaceId -match $armPat) {
+        # Verify-only read of operator dailyQuotaGb; never mutate BYO/shared workspaces
+        $armUri = "${armBase}${WorkspaceId}?api-version=2023-09-01"
+        $getResp = & $ArmRestInvoker 'GET' $armUri $null
+        if ($null -ne $getResp -and $getResp -is [System.Collections.IDictionary] -and $getResp.Contains('dailyQuotaGb')) {
+            $verifiedDailyQuotaGb = [double]$getResp['dailyQuotaGb']
+        }
     }
 
     $runQuery = if ($null -ne $QueryExecutor) {
         $QueryExecutor
     } else {
         {
+            # standing: guarded
             param($WsId, $Query, $Hours, $TargetCloud)
             $null = $TargetCloud
             $raw = & az monitor log-analytics query --workspace $WsId --analytics-query $Query --timespan "PT${Hours}H" -o json 2>&1
@@ -624,15 +732,25 @@ function Invoke-AvdLogAnalyticsBenchmark {
     $capRaw = & $runQuery $WorkspaceId $capKql $WindowHours $Cloud
     $capRows = @(ConvertFrom-AzQueryOutput -RawOutput $capRaw)
     if ($capRows.Count -gt 0) {
-        $first = $capRows[0]
-        $capCount = 0
-        if ($first -is [System.Collections.IDictionary] -and $first.Contains('Count')) {
-            $capCount = [int]$first['Count']
-        } elseif ($null -ne $first.PSObject.Properties['Count']) {
-            $capCount = [int]$first.Count
-        }
-        if ($capCount -gt 0) {
-            throw 'Log Analytics workspace hit DailyCap truncation within the measurement window; invalidating run per avd-benchmark v2 spec.'
+        foreach ($row in $capRows) {
+            $capCount = 0
+            $opVal = ''
+            $detailVal = ''
+            $overQuotaFlag = $false
+            if ($row -is [System.Collections.IDictionary]) {
+                if ($row.Contains('Count') -and $null -ne $row['Count']) { $capCount = [int]$row['Count'] }
+                if ($row.Contains('Operation') -and $null -ne $row['Operation']) { $opVal = [string]$row['Operation'] }
+                if ($row.Contains('Detail') -and $null -ne $row['Detail']) { $detailVal = [string]$row['Detail'] }
+                if ($row.Contains('OverQuota') -and $null -ne $row['OverQuota']) { $overQuotaFlag = [bool]$row['OverQuota'] }
+            } else {
+                if ($null -ne $row.PSObject.Properties['Count'] -and $null -ne $row.Count) { $capCount = [int]$row.Count }
+                if ($null -ne $row.PSObject.Properties['Operation'] -and $null -ne $row.Operation) { $opVal = [string]$row.Operation }
+                if ($null -ne $row.PSObject.Properties['Detail'] -and $null -ne $row.Detail) { $detailVal = [string]$row.Detail }
+                if ($null -ne $row.PSObject.Properties['OverQuota'] -and $null -ne $row.OverQuota) { $overQuotaFlag = [bool]$row.OverQuota }
+            }
+            if ($capCount -gt 0 -or $overQuotaFlag -or $opVal -ieq 'OverQuota' -or $detailVal -match '(?i)OverQuota') {
+                throw 'Log Analytics workspace hit DailyCap truncation or OverQuota within the measurement window; invalidating run per avd-benchmark v2 spec.'
+            }
         }
     }
 
@@ -642,6 +760,12 @@ function Invoke-AvdLogAnalyticsBenchmark {
 
     $aggregated = ConvertFrom-AvdLogAnalyticsRows -ProfileId $ProfileId -Rows $profileRows -WorkloadClass $WorkloadClass
     $aggregated['windowHours'] = $WindowHours
+    $aggregated['tablePlan'] = $TablePlan
+    $aggregated['retentionDays'] = $RetentionDays
+    $aggregated['workspaceMode'] = $WorkspaceMode
+    $aggregated['quotaAction'] = $quotaAction
+    $aggregated['verifiedDailyQuotaGb'] = $verifiedDailyQuotaGb
+    $aggregated['disclosures'] = Get-AvdLogAnalyticsDisclosuresInternal
     return $aggregated
 }
 

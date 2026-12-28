@@ -436,3 +436,119 @@ Describe 'Microsoft Linux Broker for AVD Access Telemetry Adapter' {
         (Test-AvdBenchmarkResult -InputObject $res).IsValid | Should -BeTrue
     }
 }
+
+Describe 'Wave 2A Log Analytics Verify-Only, Lab PATCH Guard, OverQuota, Retention & 8 Disclosures' {
+    It 'Enforces verify-only on BYO/shared workspaces and restricts PATCH 0.05 GB/day (api-version=2023-09-01) to avd-bm-batch-* lab workspaces' {
+        $byoArmId = '/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-byo/providers/Microsoft.OperationalInsights/workspaces/ws-operator-shared'
+        $armCalls = [System.Collections.Generic.List[object]]::new()
+        $armExec = {
+            param($Method, $Uri, $Body)
+            $armCalls.Add(@{ Method = $Method; Uri = $Uri; Body = $Body })
+            return @{ dailyQuotaGb = 5.0 }
+        }
+        $rowExec = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":0}]' }
+            return '[{"timeToConnectMs":12000},{"timeToConnectMs":14000}]'
+        }
+
+        $verifyRes = Invoke-AvdLogAnalyticsBenchmark `
+            -ProfileId 'host-logon-storm' `
+            -WorkspaceId $byoArmId `
+            -WorkspaceMode 'AttachedVerifyOnly' `
+            -QueryExecutor $rowExec `
+            -ArmRestInvoker $armExec
+
+        $armCalls.Count | Should -Be 1
+        $armCalls[0].Method | Should -Be 'GET'
+        $armCalls[0].Uri | Should -Match 'api-version=2023-09-01'
+        $verifyRes.quotaAction | Should -Be 'verify-only-no-mutation'
+        $verifyRes.verifiedDailyQuotaGb | Should -Be 5.0
+        $verifyRes.tablePlan | Should -Be 'Analytics'
+        $verifyRes.retentionDays | Should -Be 30
+
+        # Non-prefixed workspace must fail closed on LabDisposable
+        {
+            Invoke-AvdLogAnalyticsBenchmark `
+                -ProfileId 'host-logon-storm' `
+                -WorkspaceId $byoArmId `
+                -WorkspaceMode 'LabDisposable' `
+                -SandboxBatchApproval 'go batch bm-la-01 $5.00' `
+                -QueryExecutor $rowExec `
+                -ArmRestInvoker $armExec
+        } | Should -Throw '*avd-bm-batch-*'
+
+        # LabDisposable without go batch approval must fail closed
+        $labArmId = '/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-lab/providers/Microsoft.OperationalInsights/workspaces/avd-bm-batch-la01'
+        {
+            Invoke-AvdLogAnalyticsBenchmark `
+                -ProfileId 'host-logon-storm' `
+                -WorkspaceId $labArmId `
+                -WorkspaceMode 'LabDisposable' `
+                -SandboxBatchApproval 'go' `
+                -QueryExecutor $rowExec `
+                -ArmRestInvoker $armExec
+        } | Should -Throw '*go batch*'
+
+        # Valid avd-bm-batch-* lab workspace invokes ARM REST PATCH api-version=2023-09-01 with dailyQuotaGb=0.05
+        $armCalls.Clear()
+        $labRes = Invoke-AvdLogAnalyticsBenchmark `
+            -ProfileId 'host-logon-storm' `
+            -WorkspaceId $labArmId `
+            -WorkspaceMode 'LabDisposable' `
+            -SandboxBatchApproval 'go batch bm-la-01 $5.00' `
+            -QueryExecutor $rowExec `
+            -ArmRestInvoker $armExec
+
+        $armCalls.Count | Should -Be 1
+        $armCalls[0].Method | Should -Be 'PATCH'
+        $armCalls[0].Uri | Should -Match 'api-version=2023-09-01'
+        $armCalls[0].Body.properties.workspaceCapping.dailyQuotaGb | Should -Be 0.05
+        $labRes.quotaAction | Should -Be 'patch-0.05gb-day-api-2023-09-01'
+    }
+
+    It 'Invalidates runs on _LogOperation OverQuota, rejects non-Analytics plans and >31d retention, and returns all 8 disclosures' {
+        $wsId = '11111111-2222-3333-4444-555555555555'
+        $kqlCap = Get-AvdLogAnalyticsKql -QueryKind 'daily-cap-check' -WindowHours 2
+        $kqlCap | Should -Match 'OverQuota'
+
+        $overQuotaExec = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":0,"Operation":"OverQuota","Detail":"OverQuota"}]' }
+            return '[{"timeToConnectMs":12000}]'
+        }
+        { Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -QueryExecutor $overQuotaExec } |
+            Should -Throw '*OverQuota*'
+
+        $cleanExec = {
+            param($w, $q, $h, $c)
+            if ($q -match '_LogOperation') { return '[{"Count":0}]' }
+            return '[{"timeToConnectMs":11000},{"timeToConnectMs":13000}]'
+        }
+
+        foreach ($badPlan in @('Basic', 'Auxiliary', 'Sentinel', 'SearchJob', 'ArchiveDataRestore')) {
+            {
+                Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -TablePlan $badPlan -QueryExecutor $cleanExec
+            } | Should -Throw '*Analytics*'
+        }
+
+        {
+            Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -RetentionDays 32 -QueryExecutor $cleanExec
+        } | Should -Throw '*1..31 days*'
+
+        $ok = Invoke-AvdLogAnalyticsBenchmark -ProfileId 'host-logon-storm' -WorkspaceId $wsId -RetentionDays 31 -QueryExecutor $cleanExec
+        foreach ($dKey in @(
+            'burstOvershoot',
+            'dcrDropProcessingFees',
+            'purgeNonBilling',
+            'egress',
+            'amplsPrivateEndpoint',
+            'resetHour',
+            'postDeleteRetention',
+            'queryConcurrency'
+        )) {
+            $ok.disclosures.Contains($dKey) | Should -BeTrue -Because "Missing disclosure '$dKey'"
+            $ok.disclosures[$dKey] | Should -Not -BeNullOrEmpty
+        }
+    }
+}

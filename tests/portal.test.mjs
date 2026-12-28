@@ -253,3 +253,34 @@ test('portal supports v6 D/E-series VM SKUs matching AvdBenchmark.psm1', () => {
   });
   assert.match(d4.command, /-VmSku Standard_D4as_v6/);
 });
+
+test('corpus.json and filterCorpusForCatalog quarantine observational-only, OfflineFixture, estate, fixture, and non-azure placements', () => {
+  const corpus = JSON.parse(read('site/portal/corpus.json'));
+  for (const rec of corpus.records) {
+    assert.notEqual(rec.inferenceClass, 'observational-only');
+    assert.notEqual(rec.mode, 'OfflineFixture');
+    assert.notEqual(rec.source, 'estate');
+    assert.notEqual(rec.source, 'fixture');
+    assert.notEqual(rec.costNormalizationStatus, 'unavailable-byo');
+    assert.ok(!rec.hostPlacement || rec.hostPlacement === 'azure');
+  }
+
+  const baseRec = JSON.parse(JSON.stringify(corpus.records[0]));
+  const obsRec = Object.assign({}, baseRec, { id: 'bm-20261228-obs', inferenceClass: 'observational-only' });
+  const estRec = Object.assign({}, baseRec, { id: 'bm-20261228-est', source: 'estate', inferenceClass: 'observational-only' });
+  const fixRec = Object.assign({}, baseRec, { id: 'bm-20261228-fix', source: 'fixture', mode: 'OfflineFixture' });
+  const modeFixRec = Object.assign({}, baseRec, { id: 'bm-20261228-mfix', mode: 'OfflineFixture' });
+  const azLocalRec = Object.assign({}, baseRec, { id: 'bm-20261228-azl', hostPlacement: 'azure-local', costNormalizationStatus: 'unavailable-byo' });
+  const hybridRec = Object.assign({}, baseRec, { id: 'bm-20261228-hyb', hostPlacement: 'avd-hybrid', costNormalizationStatus: 'unavailable-byo' });
+
+  const catalog = core.filterCorpusForCatalog([baseRec, obsRec, estRec, fixRec, modeFixRec, azLocalRec, hybridRec]);
+  assert.equal(catalog.length, 1);
+  assert.equal(catalog[0].id, baseRec.id);
+
+  const filtered = core.filterCorpus([baseRec, obsRec, estRec, fixRec, modeFixRec, azLocalRec, hybridRec], { includeExternal: true });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, baseRec.id);
+
+  const html = read('site/portal/index.html');
+  assert.match(html, /id="c25-submit-link"[^>]*rel="noopener noreferrer"/);
+});

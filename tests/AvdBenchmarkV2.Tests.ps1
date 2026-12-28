@@ -706,3 +706,270 @@ Describe 'Four-Cloud Profiles & FederalAVD Alignment (Decision 0052)' {
         }
     }
 }
+
+Describe 'Wave 2A Hybrid & Azure Local Contracts, Quarantine, BYO Target Adapter & Redaction' {
+    BeforeAll {
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'runner' 'AvdBenchmarkRunner.psm1') -Force
+        $script:RunV2Schema = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'contracts' 'benchmark-run-v2.schema.json')
+        $script:AdapterSchema = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'contracts' 'target-adapter.schema.json')
+    }
+
+    It 'Enforces C25 /v2 byte-freeze SHA-256 on contracts/benchmark-result.schema.json' {
+        $c25Path = Join-Path $script:RepoRoot 'contracts' 'benchmark-result.schema.json'
+        $actualHash = (Get-FileHash -LiteralPath $c25Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actualHash | Should -Be '1f8e18c407cf1cc21368664ff4929ebddea2b4fa1f5d97d78c402e999cc6ed35'
+    }
+
+    It 'Validates target-adapter.schema.json for byo-external-attach, deprecated external-byo, L3/mixed rejection, and Decision 5 arc-run-command gate' {
+        $byoAdapter = (ConvertFrom-ByoAvdTarget -HostPlacement 'avd-hybrid' -ExecutionTransport 'log-analytics-only').TargetAdapter
+        $byoAdapter['targetSource'] | Should -Be 'byo-external-attach'
+        $byoJson = $byoAdapter | ConvertTo-Json -Depth 6
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $byoJson) -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Not -Throw
+
+        $legacyAdapter = Read-RunnerJsonSafe -RawText $byoJson
+        $legacyAdapter['targetSource'] = 'external-byo'
+        { Test-RunnerJsonSchema -Data $legacyAdapter -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Not -Throw
+
+        foreach ($badPlacement in @('mixed', 'L3')) {
+            $bad = Read-RunnerJsonSafe -RawText $byoJson
+            $bad['hostPlacement'] = $badPlacement
+            { Test-RunnerJsonSchema -Data $bad -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Throw
+        }
+
+        $arcGood = (ConvertFrom-ByoAvdTarget `
+            -HostPlacement 'azure-local' `
+            -ExecutionTransport 'arc-run-command' `
+            -ProductionPool $false `
+            -AllowInvasiveProbes $false `
+            -GoBatchApproved $true `
+            -WrittenCostEstimateUsd 12.5 `
+            -ApprovalBatchHash ('b' * 64) `
+            -TeardownDeadlineUtc '2026-12-29T00:00:00Z').TargetAdapter
+        $arcGoodJson = $arcGood | ConvertTo-Json -Depth 6
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $arcGoodJson) -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Not -Throw
+
+        $arcProdPool = Read-RunnerJsonSafe -RawText $arcGoodJson
+        $arcProdPool['productionPool'] = $true
+        { Test-RunnerJsonSchema -Data $arcProdPool -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Throw
+
+        $arcMissingHash = Read-RunnerJsonSafe -RawText $arcGoodJson
+        $arcMissingHash.Remove('approvalBatchHash')
+        { Test-RunnerJsonSchema -Data $arcMissingHash -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Throw
+
+        $arcInputJson = @{
+            hostPlacement          = 'azure-local'
+            executionTransport     = 'arc-run-command'
+            productionPool         = $false
+            allowInvasiveProbes    = $false
+            goBatchApproved        = $true
+            writtenCostEstimateUsd = 14.25
+            approvalBatchHash      = ('e' * 64)
+            teardownDeadlineUtc    = '2026-12-29T00:00:00Z'
+        } | ConvertTo-Json -Depth 4
+        $arcFromInput = (ConvertFrom-ByoAvdTarget -InputObject $arcInputJson).TargetAdapter
+        $arcFromInput['productionPool'] | Should -BeFalse
+        $arcFromInput['allowInvasiveProbes'] | Should -BeFalse
+        $arcFromInput['goBatchApproved'] | Should -BeTrue
+        $arcFromInput['writtenCostEstimateUsd'] | Should -Be 14.25
+        $arcFromInput['approvalBatchHash'] | Should -Be ('e' * 64)
+        $arcFromInput['teardownDeadlineUtc'] | Should -Be '2026-12-29T00:00:00Z'
+        $arcFromInputJson = $arcFromInput | ConvertTo-Json -Depth 6
+        $adapterSchemaPath = Join-Path $script:RepoRoot 'contracts' 'target-adapter.schema.json'
+        ($arcFromInputJson | Test-Json -SchemaFile $adapterSchemaPath) | Should -BeTrue
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $arcFromInputJson) -Schema $script:AdapterSchema -RootSchema $script:AdapterSchema -ThrowOnError } | Should -Not -Throw
+    }
+
+    It 'Enforces placement-bound <=48-char vmSku, trailing-newline safety, hypervisor/storage enums, and Decision 6 source quarantine in benchmark-run-v2.schema.json' {
+        $azBase = New-AvdV2OfflineRunBundle -ScenarioId 'knowledge-worker-multiapp' -Cloud 'commercial' -VmSku 'Standard_D8ads_v5'
+        $azJson = $azBase | ConvertTo-Json -Depth 12
+        $azParsed = Read-RunnerJsonSafe -RawText $azJson
+        { Test-RunnerJsonSchema -Data $azParsed -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Not -Throw
+
+        # Positive Azure Local estate observational-only run
+        $azLocal = Read-RunnerJsonSafe -RawText $azJson
+        $azLocal['mode'] = 'ExternalAttach'
+        $azLocal['source'] = 'estate'
+        $azLocal['platform'] = 'local'
+        $azLocal['hostPlacement'] = 'azure-local'
+        $azLocal['hypervisor'] = 'azure-local-hci'
+        $azLocal['costNormalizationStatus'] = 'unavailable-byo'
+        $azLocal['inferenceClass'] = 'observational-only'
+        $azLocal['executionTransport'] = 'log-analytics-only'
+        $azLocal['hardwareDescriptor']['vmSku'] = 'AzureLocal_8vCPU_32GiB'
+        $azLocal['hardwareDescriptor']['osDiskType'] = 'LocalStorageSpacesDirect'
+        $azLocal['middleware']['profileStorageSku'] = 'LocalSMB'
+        { Test-RunnerJsonSchema -Data $azLocal -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Not -Throw
+
+        # Positive AVD Hybrid manual-ingest run with manualIngest metadata
+        $hybrid = Read-RunnerJsonSafe -RawText $azJson
+        $hybrid['mode'] = 'ExternalAttach'
+        $hybrid['source'] = 'estate'
+        $hybrid['hostPlacement'] = 'avd-hybrid'
+        $hybrid['hypervisor'] = 'hyper-v'
+        $hybrid['costNormalizationStatus'] = 'unavailable-byo'
+        $hybrid['inferenceClass'] = 'observational-only'
+        $hybrid['executionTransport'] = 'manual-ingest'
+        $hybrid['manualIngest'] = @{
+            maxClockSkewMs = 250
+            operatorSigned = $true
+            evidenceSha256 = ('c' * 64)
+            harnessVersion = '2.1.0'
+        }
+        $hybrid['hardwareDescriptor']['vmSku'] = 'Hybrid_16vCPU_64GiB'
+        $hybrid['hardwareDescriptor']['osDiskType'] = 'LocalNVMe'
+        $hybrid['middleware']['profileStorageSku'] = 'ExternalSMB'
+        { Test-RunnerJsonSchema -Data $hybrid -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Not -Throw
+
+        $hybridCustom = Read-RunnerJsonSafe -RawText ($hybrid | ConvertTo-Json -Depth 12)
+        $hybridCustom['hardwareDescriptor']['vmSku'] = 'Custom_8vCPU_32GiB'
+        { Test-RunnerJsonSchema -Data $hybridCustom -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Not -Throw
+
+        # Negative: mixed and L3 rejected
+        foreach ($badHp in @('mixed', 'L3')) {
+            $bad = Read-RunnerJsonSafe -RawText $azJson
+            $bad['hostPlacement'] = $badHp
+            { Test-RunnerJsonSchema -Data $bad -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+        }
+
+        # Negative: 0vCPU, 0GiB, 49-char vmSku, trailing-newline vmSku, cross-placement SKU mismatch
+        $badZeroCpu = Read-RunnerJsonSafe -RawText ($azLocal | ConvertTo-Json -Depth 12)
+        $badZeroCpu['hardwareDescriptor']['vmSku'] = 'AzureLocal_0vCPU_32GiB'
+        { Test-RunnerJsonSchema -Data $badZeroCpu -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badZeroMem = Read-RunnerJsonSafe -RawText ($azLocal | ConvertTo-Json -Depth 12)
+        $badZeroMem['hardwareDescriptor']['vmSku'] = 'AzureLocal_8vCPU_0GiB'
+        { Test-RunnerJsonSchema -Data $badZeroMem -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badLen49 = Read-RunnerJsonSafe -RawText $azJson
+        $badLen49['hardwareDescriptor']['vmSku'] = 'Standard_' + ('A' * 40)
+        { Test-RunnerJsonSchema -Data $badLen49 -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badTrailingNl = Read-RunnerJsonSafe -RawText $azJson
+        $badTrailingNl['hardwareDescriptor']['vmSku'] = "Standard_D8s_v5`n"
+        { Test-RunnerJsonSchema -Data $badTrailingNl -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badCrossSku = Read-RunnerJsonSafe -RawText ($azLocal | ConvertTo-Json -Depth 12)
+        $badCrossSku['hardwareDescriptor']['vmSku'] = 'Standard_D8s_v5'
+        { Test-RunnerJsonSchema -Data $badCrossSku -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        # Negative: estate without observational-only, fixture when mode != OfflineFixture
+        $badEstateConf = Read-RunnerJsonSafe -RawText ($azLocal | ConvertTo-Json -Depth 12)
+        $badEstateConf['inferenceClass'] = 'confirmatory'
+        { Test-RunnerJsonSchema -Data $badEstateConf -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badFixtureMode = Read-RunnerJsonSafe -RawText $azJson
+        $badFixtureMode['mode'] = 'SandboxBatch'
+        $badFixtureMode['source'] = 'fixture'
+        { Test-RunnerJsonSchema -Data $badFixtureMode -Schema $script:RunV2Schema -RootSchema $script:RunV2Schema -ThrowOnError } | Should -Throw
+
+        # Corpus quarantine in Export-AvdV2Corpus
+        $azureSandbox = Read-RunnerJsonSafe -RawText $azJson
+        $azureSandbox['mode'] = 'SandboxBatch'
+        $azureSandbox['source'] = 'sandbox'
+        $azureSandbox['hostPlacement'] = 'azure'
+        $azureSandbox['inferenceClass'] = 'confirmatory'
+        $admitted = @(Export-AvdV2Corpus -Records @($azureSandbox, $azLocal, $hybrid, $azParsed))
+        $admitted.Count | Should -Be 1
+        $admitted[0]['source'] | Should -Be 'sandbox'
+
+        { Export-AvdV2Corpus -Records @($azLocal) -ThrowOnQuarantined } | Should -Throw '*quarantined*'
+    }
+
+    It 'Supports ConvertFrom-ByoAvdTarget from handoff JSON or C11 pool slice, blocks placement spoofing, and fails closed on live arc-run-command' {
+        $handoffJson = @{
+            schema             = 'byo-deployer-handoff/v1'
+            hostPlacement      = 'avd-hybrid'
+            cloud              = 'usgov'
+            connectivity       = 'connected'
+            profileStorageType = 'local-smb'
+        } | ConvertTo-Json -Depth 4
+        $res = ConvertFrom-ByoAvdTarget -InputObject $handoffJson -Vcpu 8 -MemoryGiB 32
+        $res.TargetAdapter.targetSource | Should -Be 'byo-external-attach'
+        $res.HostPlacement | Should -Be 'avd-hybrid'
+        $res.CostNormalizationStatus | Should -Be 'unavailable-byo'
+        $res.InferenceClass | Should -Be 'observational-only'
+        $res.VmSku | Should -Be 'Hybrid_8vCPU_32GiB'
+        $res.ProfileStorageSku | Should -Be 'LocalSMB'
+        $res.PostIngestionRedaction | Should -BeTrue
+
+        $c11Local = @{
+            hostPlacement = 'azure-local'
+            sessionHosts  = @{ total = 4; azureLocalHosts = 4; arcConnected = 4 }
+        }
+        $localRes = ConvertFrom-ByoAvdTarget -InputObject $c11Local -Vcpu 16 -MemoryGiB 64
+        $localRes.VmSku | Should -Be 'AzureLocal_16vCPU_64GiB'
+        $localRes.OsDiskType | Should -Be 'LocalStorageSpacesDirect'
+
+        # Placement spoofing & L3 / mixed rejections
+        { ConvertFrom-ByoAvdTarget -InputObject @{ hostPlacement = 'azure'; sessionHosts = @{ arcConnected = 2; azureLocalHosts = 0 } } } | Should -Throw '*spoofing*'
+        { ConvertFrom-ByoAvdTarget -InputObject @{ hostPlacement = 'azure-local'; sessionHosts = @{ arcConnected = 2; azureLocalHosts = 0 } } } | Should -Throw '*azureLocalHosts*'
+        { ConvertFrom-ByoAvdTarget -HostPlacement 'mixed' } | Should -Throw '*mixed*'
+        { ConvertFrom-ByoAvdTarget -HostPlacement 'azure-local' -Connectivity 'disconnected' } | Should -Throw '*L3*'
+        { ConvertFrom-ByoAvdTarget -HostPlacement 'azure-local' -Connectivity 'L3' } | Should -Throw '*L3*'
+
+        # Live arc-run-command fail-closed guard until Wave 2C
+        {
+            ConvertFrom-ByoAvdTarget `
+                -HostPlacement 'azure-local' `
+                -ExecutionTransport 'arc-run-command' `
+                -ProductionPool $false `
+                -AllowInvasiveProbes $false `
+                -GoBatchApproved $true `
+                -WrittenCostEstimateUsd 5.0 `
+                -ApprovalBatchHash ('d' * 64) `
+                -TeardownDeadlineUtc '2026-12-29T00:00:00Z' `
+                -ExecuteLive
+        } | Should -Throw '*not implemented until Wave 2C*'
+    }
+
+    It 'Expands Protect-AvdV2RunRedaction and Protect-RunnerRedactedText for IPv4 private/public, IPv6, Unicode Tags/bidi, Azure endpoints, provider tokens, and KnownHostnames' {
+        $privIp = @('10', '24', '16', '8') -join '.'
+        $pubIp = @('198', '51', '100', '44') -join '.'
+        $ip6 = @('2001', 'db8', '0', '0', '0', '0', '0', '9') -join ':'
+        $bidi = [string][char]0x202E
+        $tagChar = [char]::ConvertFromUtf32(0xE0020)
+        $pem = ('-----BEGIN PRIVATE ' + 'KEY-----') + "`nAAAA`n" + ('-----END PRIVATE ' + 'KEY-----')
+        $sas = 'https://st01.blob.core.windows.net/c?sv=2023-01-03&sig=AbCdEf123456%3D'
+        $ghTok = 'ghp_' + ('A1b2C3d4E5' * 3)
+        $awsTok = 'AKIA' + 'IOSFODNN7EXAMPLE'
+
+        $dirty = [pscustomobject]@{
+            privIp  = $privIp
+            pubIp   = $pubIp
+            ip6     = $ip6
+            stealth = "host$bidi$tagChar"
+            opins   = 'ws01.ods.opinsights.azure.com'
+            monitor = 'dce01.eastus2-1.ingest.monitor.azure.com'
+            blob    = $sas
+            pem     = $pem
+            gh      = $ghTok
+            aws     = $awsTok
+            known   = 'azl-node-09.corp.local'
+        }
+
+        $scan = Protect-AvdV2RunRedaction -RunObject $dirty -KnownHostnames @('azl-node-09.corp.local')
+        $scan.Passed | Should -BeFalse
+        $scan.Violations | Should -Contain 'ipv4'
+        $scan.Violations | Should -Contain 'ipv4-private'
+        $scan.Violations | Should -Contain 'ipv4-public'
+        $scan.Violations | Should -Contain 'ipv6'
+        $scan.Violations | Should -Contain 'unicode-bidi-or-tag'
+        $scan.Violations | Should -Contain 'azure-endpoint'
+        $scan.Violations | Should -Contain 'pem-private-key'
+        $scan.Violations | Should -Contain 'sas-token'
+        $scan.Violations | Should -Contain 'provider-token'
+        $scan.Violations | Should -Contain 'known-hostname'
+
+        $rawText = "priv=$privIp pub=$pubIp ip6=$ip6 stealth=ok$bidi$tagChar op=ws01.ods.opinsights.azure.com mon=dce01.ingest.monitor.azure.com gh=$ghTok aws=$awsTok host=azl-node-09.corp.local"
+        $redacted = Protect-RunnerRedactedText -Text $rawText -ExtraKnownValues @('azl-node-09.corp.local')
+        $redacted | Should -Not -Match ([regex]::Escape($privIp))
+        $redacted | Should -Not -Match ([regex]::Escape($pubIp))
+        $redacted | Should -Not -Match 'opinsights\.azure\.com'
+        $redacted | Should -Not -Match 'monitor\.azure\.com'
+        $redacted | Should -Not -Match ([regex]::Escape($ghTok))
+        $redacted | Should -Not -Match ([regex]::Escape($awsTok))
+        $redacted | Should -Not -Match 'azl-node-09'
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($redacted)
+        { Test-RunnerRedactedBytes -Bytes $bytes -KnownValues @('azl-node-09.corp.local') -ContextLabel 'wave2a-redaction' } | Should -Not -Throw
+    }
+}

@@ -13,6 +13,31 @@
     "operations",
     "teardown"
   ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "executionTransport": { "const": "arc-run-command" }
+        },
+        "required": ["executionTransport"]
+      },
+      "then": {
+        "required": [
+          "productionPool",
+          "allowInvasiveProbes",
+          "goBatchApproved",
+          "writtenCostEstimateUsd",
+          "approvalBatchHash",
+          "teardownDeadlineUtc"
+        ],
+        "properties": {
+          "productionPool": { "const": false },
+          "allowInvasiveProbes": { "const": false },
+          "goBatchApproved": { "const": true }
+        }
+      }
+    }
+  ],
   "properties": {
     "$schema": { "type": "string" },
     "schema": { "const": "avd-target-adapter/v1" },
@@ -20,7 +45,25 @@
     "mode": { "enum": ["SandboxBatch", "ExternalAttach"] },
     "cloud": { "enum": ["commercial", "usgov", "ussec", "usnat"] },
     "airGapped": { "type": "boolean" },
-    "targetSource": { "enum": ["sandbox-batch", "federalavd-handoff", "c11-facts", "external-byo"] },
+    "targetSource": {
+      "description": "byo-external-attach is canonical for Wave 2A+; external-byo is retained as a deprecated alias.",
+      "enum": ["sandbox-batch", "federalavd-handoff", "c11-facts", "external-byo", "byo-external-attach"]
+    },
+    "hostPlacement": {
+      "description": "Normalized host placement target (mixed and L3 disconnected Azure Local are excluded).",
+      "enum": ["azure", "azure-local", "avd-hybrid"]
+    },
+    "executionTransport": {
+      "description": "Benchmark execution/telemetry transport for the target adapter.",
+      "enum": ["azure-run-command", "arc-run-command", "rdp-session-harness", "log-analytics-only", "manual-ingest"]
+    },
+    "residualBillingWindowHours": { "type": "number", "minimum": 0, "maximum": 8760 },
+    "productionPool": { "type": "boolean" },
+    "allowInvasiveProbes": { "type": "boolean" },
+    "goBatchApproved": { "type": "boolean" },
+    "writtenCostEstimateUsd": { "type": "number", "minimum": 0 },
+    "approvalBatchHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "teardownDeadlineUtc": { "type": "string", "format": "date-time" },
     "hostPoolManagement": { "enum": ["standard", "automated", "external"] },
     "automatedPoolPolicySafe": { "type": "boolean" },
     "multiSubscription": {

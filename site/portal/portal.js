@@ -279,8 +279,15 @@
       reply.appendChild(cite);
       statusBox.appendChild(reply);
       if (submitLink) {
-        submitLink.href = core.buildSubmissionIssueUrl(res.doc);
-        submitLink.classList.remove('hidden');
+        const url = core.buildSubmissionIssueUrl(res.doc);
+        if (url) {
+          submitLink.href = url;
+          submitLink.rel = 'noopener noreferrer';
+          submitLink.classList.remove('hidden');
+        } else {
+          submitLink.href = '#';
+          submitLink.classList.add('hidden');
+        }
       }
     } else {
       const errBox = document.createElement('div');
@@ -359,7 +366,8 @@
     fetch('corpus.json')
       .then(function (r) { return r.json(); })
       .then(function (data) {
-        corpusData = data;
+        const admitted = core.filterCorpusForCatalog(data && data.records);
+        corpusData = Object.assign({}, data || {}, { records: admitted });
         renderComparison();
       })
       .catch(function () {
