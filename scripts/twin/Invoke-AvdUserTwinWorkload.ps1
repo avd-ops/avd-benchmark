@@ -500,6 +500,16 @@ namespace AvdBenchmark {
         private const uint PM_REMOVE = 0x0001;
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct KEYBDINPUT {
             public ushort wVk;
             public ushort wScan;
@@ -510,10 +520,8 @@ namespace AvdBenchmark {
 
         [StructLayout(LayoutKind.Explicit)]
         private struct INPUTUNION {
+            [FieldOffset(0)] public MOUSEINPUT mi;
             [FieldOffset(0)] public KEYBDINPUT ki;
-            [FieldOffset(0)] public long pad1;
-            [FieldOffset(8)] public long pad2;
-            [FieldOffset(16)] public long pad3;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -570,6 +578,17 @@ namespace AvdBenchmark {
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
+
+        [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
@@ -599,6 +618,9 @@ namespace AvdBenchmark {
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentProcessId();
 
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
         public static int RunProbe(string text) {
             _wndProc = (h, m, w, l) => DefWindowProcW(h, m, w, l);
             string clsName = "AvdBmProbe_" + GetCurrentProcessId();
@@ -614,6 +636,25 @@ namespace AvdBenchmark {
             try {
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
+                if (GetForegroundWindow() != hwnd) {
+                    IntPtr curFg = GetForegroundWindow();
+                    uint unusedPid = 0;
+                    uint fgTid = (curFg != IntPtr.Zero) ? GetWindowThreadProcessId(curFg, out unusedPid) : 0;
+                    uint curTid = GetCurrentThreadId();
+                    bool attached = false;
+                    if (fgTid != 0 && fgTid != curTid) {
+                        attached = AttachThreadInput(curTid, fgTid, true);
+                    }
+                    try {
+                        BringWindowToTop(hwnd);
+                        SetForegroundWindow(hwnd);
+                        SetFocus(hwnd);
+                    } finally {
+                        if (attached) {
+                            AttachThreadInput(curTid, fgTid, false);
+                        }
+                    }
+                }
                 MSG msg;
                 for (int p = 0; p < 10; p++) {
                     while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
@@ -639,7 +680,10 @@ namespace AvdBenchmark {
                     inputs[1].type = INPUT_KEYBOARD;
                     inputs[1].u.ki.wScan = (ushort)ch;
                     inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-                    SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+                    uint injected = SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+                    if (injected != 2) {
+                        throw new InvalidOperationException("SendInput injected " + injected + " of 2 events (Win32 error " + Marshal.GetLastWin32Error() + ").");
+                    }
                     sent++;
                 }
                 for (int p = 0; p < 5; p++) {
@@ -969,11 +1013,13 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
             $stepResult = if ($null -ne $StepExecutor) {
                 & $StepExecutor $TwinBinaryPath $argList $StepTimeoutSec $paths.HarnessDir ''
             } else {
+                $twinDir = Split-Path -Parent (Resolve-Path -LiteralPath $TwinBinaryPath).Path
                 Invoke-AvdUserTwinWatchdog `
                     -FilePath $TwinBinaryPath `
                     -ArgumentList $argList `
                     -TimeoutSeconds $StepTimeoutSec `
-                    -WorkingDirectory $paths.HarnessDir
+                    -WorkingDirectory $paths.HarnessDir `
+                    -EnvironmentVariables @{ PATH = "$twinDir;$($env:PATH)" }
             }
 
             if ($EnableWin32InputProbe) {
@@ -1056,12 +1102,14 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
         $runResult = if ($null -ne $StepExecutor) {
             & $StepExecutor $TwinBinaryPath @() $RunDurationSec $paths.HarnessDir $paths.StopFilePath
         } else {
+            $twinDir = Split-Path -Parent (Resolve-Path -LiteralPath $TwinBinaryPath).Path
             Invoke-AvdUserTwinWatchdog `
                 -FilePath $TwinBinaryPath `
                 -ArgumentList @() `
                 -TimeoutSeconds $RunDurationSec `
                 -WorkingDirectory $paths.HarnessDir `
-                -StopFilePath $paths.StopFilePath
+                -StopFilePath $paths.StopFilePath `
+                -EnvironmentVariables @{ PATH = "$twinDir;$($env:PATH)" }
         }
 
         if ($EnableWin32InputProbe) {
