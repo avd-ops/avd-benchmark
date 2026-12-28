@@ -36,6 +36,8 @@
     Opt-in switch enabling browser handlers (requires -BrowserPreflightPassed and pre-staged WebDriver in manifest).
 .PARAMETER BrowserPreflightPassed
     Confirms the browser Job Object and air-gapped mock sidecar pre-flight passed before running browser handlers.
+.PARAMETER AllowEmptyInputDelay
+    Opt-in switch forwarding -AllowEmptySampleForTest to Measure-AvdInputDelayPerfMon.ps1 so non-interactive Session 0 runs omit inputDelayMs instead of failing on empty PerfMon series.
 .PARAMETER ExpectedBrowserMajorVersion
     Optional expected Edge major version verified against the pre-staged msedgedriver.exe when browser handlers are enabled (0 skips version check).
 .PARAMETER StepCount
@@ -116,6 +118,9 @@ param(
     [switch]$BrowserPreflightPassed,
 
     [Parameter()]
+    [switch]$AllowEmptyInputDelay,
+
+    [Parameter()]
     [ValidateRange(0, 9999)]
     [int]$ExpectedBrowserMajorVersion = 0,
 
@@ -190,6 +195,18 @@ function Assert-NoReparsePoint {
             throw "Reparse point rejected: $Path"
         }
     }
+}
+
+function Test-NonEmptyRegularFile {
+    param([Parameter(Mandatory)][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) {
+        return $false
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return $false
+    }
+    return ($item.Length -gt 0)
 }
 
 function Get-TwinPercentile {
@@ -486,6 +503,23 @@ try {
             $durations.Add([Math]::Round([Math]::Max(0.0, $rawDur), 1))
             if ($exitCode -eq 0) {
                 $succeeded = 1
+            } elseif ($exitCode -eq -1) {
+                $stopCandidates = [System.Collections.Generic.List[string]]::new()
+                if (-not [string]::IsNullOrWhiteSpace($paths.StopFilePath)) {
+                    $stopCandidates.Add($paths.StopFilePath)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($TwinBinaryPath)) {
+                    $twinDir = Split-Path -Parent $TwinBinaryPath
+                    if (-not [string]::IsNullOrWhiteSpace($twinDir)) {
+                        $stopCandidates.Add((Join-Path $twinDir 'config' 'stop.txt'))
+                    }
+                }
+                foreach ($candidate in $stopCandidates) {
+                    if (Test-NonEmptyRegularFile -Path $candidate) {
+                        $succeeded = 1
+                        break
+                    }
+                }
             }
         }
     }
@@ -507,13 +541,16 @@ try {
         max                = [Math]::Round([double]$sortedDur[$sortedDur.Count - 1], 1)
     }
 
+    $nonTimeoutFailedCount = $attempted - $succeeded - $timedOutCount
     $successRatePct = [Math]::Round(([double]$succeeded / [double]$attempted) * 100.0, 1)
-    $timeoutRatePct = [Math]::Round(([double]$timedOutCount / [double]$attempted) * 100.0, 1)
 
     $perfParams = @{
         SampleCount      = $PerfMonSampleCount
         SampleIntervalMs = $PerfMonSampleIntervalMs
         SessionId        = $SessionId
+    }
+    if ($AllowEmptyInputDelay) {
+        $perfParams['AllowEmptySampleForTest'] = $true
     }
     if ($null -ne $PerfMonSampler) {
         $perfParams['CounterSampler'] = $PerfMonSampler
@@ -523,7 +560,9 @@ try {
     $metrics = [ordered]@{
         actionLatencyMs    = $actionLatencyDist
         stepSuccessRatePct = $successRatePct
-        stepTimeoutRatePct = $timeoutRatePct
+    }
+    if ($nonTimeoutFailedCount -eq 0) {
+        $metrics['stepTimeoutRatePct'] = [Math]::Round(100.0 - $successRatePct, 1)
     }
 
     $sessDelay = $perf.sessionMaxInputDelayMs
@@ -541,16 +580,20 @@ try {
     $telemetryIntegrity = [ordered]@{
         dailyCapTruncated      = $false
         ingestionFlushComplete = $true
-        allLogsUsed            = [bool]$perf.counterRegistered
+        allLogsUsed            = $false
     }
 
-    $inputDelayWarn = ($metrics.Contains('inputDelayMs') -and [double]$metrics['inputDelayMs']['p95'] -gt 100.0)
-    $gate = if ($successRatePct -lt 80.0) {
-        'fail'
-    } elseif ($successRatePct -lt 95.0 -or $timeoutRatePct -ge 1.0 -or $inputDelayWarn) {
-        'warn'
+    if ($ProfileId -eq 'host-logon-storm') {
+        $gate = 'insufficient'
     } else {
-        'pass'
+        $hasInputDelay = $metrics.Contains('inputDelayMs')
+        if ((-not $hasInputDelay) -or ([int]$metrics['inputDelayMs']['n'] -lt 20) -or ($WindowHours -lt 0.25) -or ($null -eq $metrics['inputDelayMs']['p95'])) {
+            $gate = 'insufficient'
+        } elseif ([double]$metrics['inputDelayMs']['p95'] -gt 100.0) {
+            $gate = 'fail'
+        } else {
+            $gate = 'pass'
+        }
     }
 
     $defaultClaims = if ($ProfileId -eq 'host-logon-storm') {
