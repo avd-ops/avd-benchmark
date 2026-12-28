@@ -407,7 +407,7 @@ if (-not [string]::IsNullOrWhiteSpace($SutConfigPath) -or -not [string]::IsNullO
 $lifecycleChain = $null
 if (-not [string]::IsNullOrWhiteSpace($LifecycleChainPath)) {
     $lifecycleChain = ConvertTo-OrderedCopy -Value (Read-RunnerJsonSafe -Path $LifecycleChainPath)
-    if ($sutEstObj -and $sutEstObj.Contains('totalCeilingUsd') -and -not $lifecycleChain.Contains('sutEstimateDigest')) {
+    if ($null -eq $sutConfigObj -and -not $lifecycleChain.Contains('sutEstimateDigest')) {
         throw 'lifecycleChain must supply sutEstimateDigest when SutConfigPath is omitted.'
     }
 }
@@ -550,6 +550,7 @@ $digestParams = @{
 if ($null -ne $sutConfigObj -and $null -ne $sutEstObj) {
     $digestParams['SutConfigObject'] = $sutConfigObj
     $digestParams['SutWrittenCostEstimate'] = $sutEstObj
+    $digestParams['PreferEmbeddedSutEstimateDigest'] = $true
 }
 $digests = Get-RunnerBatchDigests @digestParams
 

@@ -45,6 +45,12 @@ Microsoft Entra tenant GUID mandatory for chained Step A and Step D.5 teardown.
 .PARAMETER ApprovedSubscriptions
 Explicit subscription GUID allowlist mandatory for chained Step A and Step D.5 teardown.
 
+.PARAMETER UseKeyVaultLookup
+Enable Key Vault secret lookup (-UseKeyVaultLookup) when invoking chained Step A Invoke-FederalAvdDeploy.ps1.
+
+.PARAMETER ApprovedKeyVaults
+Explicit Key Vault name allowlist forwarded to chained Step A Invoke-FederalAvdDeploy.ps1 (-ApprovedKeyVaults).
+
 .PARAMETER OutputPath
 Output directory for claims, checkpoints, and default manifest/artifact outputs.
 
@@ -123,6 +129,12 @@ param(
     [string[]]$ApprovedSubscriptions = @(),
 
     [Parameter()]
+    [switch]$UseKeyVaultLookup,
+
+    [Parameter()]
+    [string[]]$ApprovedKeyVaults = @(),
+
+    [Parameter()]
     [string]$OutputPath,
 
     [Parameter()]
@@ -176,6 +188,7 @@ $modulePath = Join-Path $PSScriptRoot 'AvdBenchmarkRunner.psm1'
 Import-Module -Name $modulePath -Force -ErrorAction Stop
 
 $ApprovedSubscriptions = @($ApprovedSubscriptions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$ApprovedKeyVaults = @($ApprovedKeyVaults | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 function Get-MapValue {
     param(
@@ -477,6 +490,7 @@ try {
             throw 'lifecycleChain.sutEstimateDigest must be a valid 64-char SHA-256 hex digest.'
         }
 
+        $sutCfg = $null
         if ($null -eq $StageRegistrar -or -not [string]::IsNullOrWhiteSpace($SutConfigPath)) {
             if ([string]::IsNullOrWhiteSpace($SutConfigPath) -or -not (Test-Path -LiteralPath $SutConfigPath -PathType Leaf)) {
                 throw 'SutConfigPath is required and must exist for chained Step A execution.'
@@ -525,6 +539,36 @@ try {
             }
         }
 
+        $referencedVaults = [System.Collections.Generic.List[string]]::new()
+        $referencedVaultSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if ($null -ne $sutCfg) {
+            $kvRefs = Get-MapValue $sutCfg 'keyVaultSecretRefs'
+            if ($kvRefs -is [System.Collections.IDictionary]) {
+                foreach ($refVal in $kvRefs.Values) {
+                    if ($refVal -is [System.Collections.IDictionary]) {
+                        $refVaultName = [string](Get-MapValue $refVal 'vaultName' '')
+                        if (-not [string]::IsNullOrWhiteSpace($refVaultName) -and $referencedVaultSet.Add($refVaultName.Trim())) {
+                            $referencedVaults.Add($refVaultName.Trim())
+                        }
+                    }
+                }
+            }
+        }
+        if ($UseKeyVaultLookup -and @($ApprovedKeyVaults).Count -eq 0) {
+            throw 'Chained Step A -UseKeyVaultLookup requires non-empty -ApprovedKeyVaults.'
+        }
+        $approvedVaultSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ApprovedKeyVaults), [System.StringComparer]::OrdinalIgnoreCase)
+        if ($UseKeyVaultLookup -or @($ApprovedKeyVaults).Count -gt 0) {
+            foreach ($vName in $referencedVaults) {
+                if (-not $approvedVaultSet.Contains($vName)) {
+                    throw "SutConfigPath keyVaultSecretRefs references unapproved Key Vault '$vName' (not in -ApprovedKeyVaults)."
+                }
+            }
+        }
+        elseif ($referencedVaults.Count -gt 0 -and $null -eq $StageRegistrar) {
+            throw "SutConfigPath declares keyVaultSecretRefs ($($referencedVaults -join ', ')) which requires -UseKeyVaultLookup and -ApprovedKeyVaults for unattended chained Step A."
+        }
+
         if ($null -ne $StageRegistrar) {
             $stepARes = & $StageRegistrar @{
                 stage                 = 'step-a-deploy'
@@ -560,6 +604,10 @@ try {
             }
             if (-not [string]::IsNullOrWhiteSpace($FederalAvdPath)) {
                 $deployParams['FederalAvdPath'] = $FederalAvdPath
+            }
+            if ($UseKeyVaultLookup -or @($ApprovedKeyVaults).Count -gt 0) {
+                $deployParams['UseKeyVaultLookup'] = $true
+                $deployParams['ApprovedKeyVaults'] = @($ApprovedKeyVaults)
             }
 
             if ($UseLiveAzureHandlers) {
