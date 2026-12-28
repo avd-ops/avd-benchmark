@@ -302,6 +302,69 @@ Describe '1. Driver VM Bicep & driver-bootstrap.ps1' {
                 -SessionValidator { return @{ sessionId = 0; desktopName = 'Winlogon' } }
         } | Should -Throw '*SessionId*'
 
+        # Failed Start writes a best-effort phase=failed diagnostic record to driver-progress.jsonl
+        $failProgressPath = Join-Path $scratchRoot 'S-1-5-21-100-200-300-1001' 'driver-progress.jsonl'
+        Test-Path -LiteralPath $failProgressPath -PathType Leaf | Should -BeTrue
+        $failLines = @(Get-Content -LiteralPath $failProgressPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ | ConvertFrom-Json })
+        $failLines.Count | Should -Be 1
+        $failLines[0].phase | Should -Be 'failed'
+        $failLines[0].error | Should -Match 'SessionId'
+
+        if ($IsWindows) {
+            # Verify non-inheriting Traverse|ReadAttributes ACE on ScratchRoot, FullControl on per-SID dir, and zero SID ACE on SecretsRoot
+            $testSidObj = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-100-200-300-1001')
+            $scratchAcl = Get-Acl -LiteralPath $scratchRoot
+            $scratchSidRules = @($scratchAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $testSidObj.Value })
+            $scratchSidRules.Count | Should -Be 1
+            $scratchSidRules[0].AccessControlType | Should -Be 'Allow'
+            $scratchSidRules[0].InheritanceFlags | Should -Be ([System.Security.AccessControl.InheritanceFlags]::None)
+            $expectedTraverse = [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes
+            $actualNoSync = [System.Security.AccessControl.FileSystemRights](([int]$scratchSidRules[0].FileSystemRights) -band (-bnot [int][System.Security.AccessControl.FileSystemRights]::Synchronize))
+            $actualNoSync | Should -Be $expectedTraverse
+            (($scratchSidRules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ListDirectory) -eq 0) | Should -BeTrue
+            (($scratchSidRules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Write) -eq 0) | Should -BeTrue
+
+            $perSidAcl = Get-Acl -LiteralPath (Join-Path $scratchRoot 'S-1-5-21-100-200-300-1001')
+            $perSidRules = @($perSidAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $testSidObj.Value })
+            $perSidRules.Count | Should -Be 1
+            $perSidRules[0].FileSystemRights | Should -Be ([System.Security.AccessControl.FileSystemRights]::FullControl)
+            $perSidRules[0].InheritanceFlags | Should -Be ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+
+            $secretsAcl = Get-Acl -LiteralPath $secretsRoot
+            $secretsSidRules = @($secretsAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $testSidObj.Value })
+            $secretsSidRules.Count | Should -Be 0
+
+            # Live Windows CREATE_SUSPENDED + AssignProcessToJobObject smoke test with a real fast-exiting binary
+            $jobInstallRoot = Join-Path $TestDrive 'drv-live-job-install'
+            $jobScratchRoot = Join-Path $TestDrive 'drv-live-job-scratch'
+            $jobSecretsRoot = Join-Path $TestDrive 'drv-live-job-secrets'
+            New-Item -ItemType Directory -Path $jobInstallRoot -Force | Out-Null
+            $cscPath = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            $liveExe = Join-Path $jobInstallRoot 'fast-probe.exe'
+            $liveCs = Join-Path $TestDrive 'fast-probe.cs'
+            [System.IO.File]::WriteAllText($liveCs, "class P { static int Main(string[] args) { return 0; } }`n", [System.Text.UTF8Encoding]::new($false))
+            & $cscPath /nologo /target:exe /out:$liveExe $liveCs
+            $LASTEXITCODE | Should -Be 0
+            $liveHash = (Get-FileHash -LiteralPath $liveExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText(
+                (Join-Path $jobInstallRoot 'manifest.sha256.json'),
+                (@{ schema = 'avd-benchmark-rpa-manifest/v1'; files = @(@{ path = 'fast-probe.exe'; sha256 = $liveHash }) } | ConvertTo-Json -Depth 4),
+                [System.Text.UTF8Encoding]::new($false)
+            )
+            $null = & $bootstrapPath -Action PrepareScratch -ScratchRoot $jobScratchRoot -SecretsRoot $jobSecretsRoot -DriverSid 'S-1-5-21-100-200-300-1001'
+            $liveStart = & $bootstrapPath -Action Start -ScratchRoot $jobScratchRoot -SecretsRoot $jobSecretsRoot -DriverSid 'S-1-5-21-100-200-300-1001' `
+                -InstallRoot $jobInstallRoot `
+                -ScenarioRunnerPath $liveExe `
+                -CanaryEndpoints @('example.com:443', '203.0.113.1:443') `
+                -InternalHealthEndpoint '10.0.0.4:443' `
+                -EgressProbe { param($ep, $role) return @{ Connected = ($role -eq 'internal') } } `
+                -SessionValidator { return @{ SessionId = 1; InputDesktopName = 'Default' } }
+            $liveStart.KillOnJobClose | Should -BeTrue
+            $liveStart.JobResult.ExitCode | Should -Be 0
+            $liveStart.JobResult.JobLimitFlags | Should -Be '0x00002000'
+            $liveStart.JobResult.Details.ProcessId | Should -BeGreaterThan 0
+        }
+
         # Saturation guard: <30s must not trip, >=30s must trip
         $telemPath = Join-Path $TestDrive 'driver-telem.json'
         $sub30 = & $bootstrapPath -Action CheckSaturation -DriverVmSku 'Standard_D4s_v5' `
