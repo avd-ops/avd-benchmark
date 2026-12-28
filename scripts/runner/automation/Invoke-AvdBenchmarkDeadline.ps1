@@ -284,6 +284,26 @@ function Read-DeadlineJsonStrict {
     }
 }
 
+function Resolve-DeadlineAzEnvironmentName {
+    param([Parameter(Mandatory)][string]$ProfileName)
+    switch ($ProfileName.ToLowerInvariant()) {
+        'commercial' { return 'AzureCloud' }
+        'usgov'      { return 'AzureUSGovernment' }
+        'ussec'      { return 'USSEC' }
+        'usnat'      { return 'USNat' }
+        default      { throw "Unsupported CloudProfile '$ProfileName'." }
+    }
+}
+
+function Connect-DeadlineManagedIdentityIfNeeded {
+    $ctx = Get-AzContext -ErrorAction SilentlyContinue
+    $hasAccount = ($null -ne $ctx -and $null -ne $ctx.PSObject.Properties['Account'] -and $null -ne $ctx.Account)
+    if (-not $hasAccount) {
+        $azEnv = Resolve-DeadlineAzEnvironmentName -ProfileName $CloudProfile
+        Connect-AzAccount -Identity -Environment $azEnv -ErrorAction Stop | Out-Null
+    }
+}
+
 function Read-DeadlineBoundedBlob {
     param(
         [Parameter(Mandatory)][string]$ContainerName,
@@ -323,6 +343,7 @@ function Read-DeadlineBoundedBlob {
         return $rawBytes
     }
 
+    Connect-DeadlineManagedIdentityIfNeeded
     Set-AzContext -SubscriptionId $GuardSubscriptionId -ErrorAction Stop | Out-Null
     $storageCtx = New-AzStorageContext -StorageAccountName $GuardStorageAccountName -UseConnectedAccount -ErrorAction Stop
     $blobItem = Get-AzStorageBlob -Container $ContainerName -Blob $BlobName -Context $storageCtx -ErrorAction SilentlyContinue
@@ -338,8 +359,17 @@ function Read-DeadlineBoundedBlob {
     try {
         $cts = [System.Threading.CancellationTokenSource]::new([timespan]::FromSeconds($TimeoutSeconds))
         try {
-            $task = $blobItem.ICloudBlob.DownloadToFileAsync($tmpBlobPath, [System.IO.FileMode]::Create, $cts.Token)
-            $null = $task.GetAwaiter().GetResult()
+            $blobBaseProp = $blobItem.PSObject.Properties['BlobBaseClient']
+            $icloudProp = $blobItem.PSObject.Properties['ICloudBlob']
+            if ($null -ne $blobBaseProp -and $null -ne $blobBaseProp.Value) {
+                $task = $blobBaseProp.Value.DownloadToAsync($tmpBlobPath, $cts.Token)
+                $null = $task.GetAwaiter().GetResult()
+            } elseif ($null -ne $icloudProp -and $null -ne $icloudProp.Value) {
+                $task = $icloudProp.Value.DownloadToFileAsync($tmpBlobPath, [System.IO.FileMode]::Create, $cts.Token)
+                $null = $task.GetAwaiter().GetResult()
+            } else {
+                Get-AzStorageBlobContent -Container $ContainerName -Blob $BlobName -Destination $tmpBlobPath -Context $storageCtx -Force -ErrorAction Stop | Out-Null
+            }
         } finally {
             $cts.Dispose()
         }
@@ -374,6 +404,7 @@ function Write-DeadlineStorageBlob {
         })
         return
     }
+    Connect-DeadlineManagedIdentityIfNeeded
     Set-AzContext -SubscriptionId $GuardSubscriptionId -ErrorAction Stop | Out-Null
     $storageCtx = New-AzStorageContext -StorageAccountName $GuardStorageAccountName -UseConnectedAccount -ErrorAction Stop
     $tmpUp = Join-Path ([IO.Path]::GetTempPath()) ("avdbm-up-" + [guid]::NewGuid().ToString('N'))
@@ -738,7 +769,11 @@ foreach ($rgId in (Resolve-DeadlineStringArrayParam -Values $RegisteredResourceG
     $allCandidateRgIds.Add($rgId)
 }
 
-$shouldQueryRegistry = ($null -ne $MockBlobDownloader) -or (-not $DryRun -and $null -eq $MockComputeOperator -and $null -eq $MockArtifactExporter -and $null -eq $MockRgDeleter)
+$isLiveAzureMode = (-not $DryRun -and $null -eq $MockComputeOperator -and $null -eq $MockArtifactExporter -and $null -eq $MockRgDeleter)
+$shouldQueryRegistry = ($null -ne $MockBlobDownloader) -or $isLiveAzureMode
+if ($isLiveAzureMode) {
+    Connect-DeadlineManagedIdentityIfNeeded
+}
 if ($shouldQueryRegistry) {
     for ($seq = 0; $seq -le $script:MaxRegistryChunks; $seq++) {
         $chunkBlob = "$BatchId/$GroupId/rg-registry/rg-$seq.json"
@@ -821,7 +856,6 @@ foreach ($ex in (Resolve-DeadlineStringArrayParam -Values $ExcludedResourceGroup
     [void]$excludedSet.Add($ex)
 }
 
-$isLiveAzureMode = (-not $DryRun -and $null -eq $MockComputeOperator -and $null -eq $MockArtifactExporter -and $null -eq $MockRgDeleter)
 $strictAdmission = (-not [string]::IsNullOrWhiteSpace($TargetSubscriptionId)) -or
     [bool]$IncludeChainedFederalAvdTeardown -or
     (-not [string]::IsNullOrWhiteSpace($AllowedSutRgPrefix)) -or

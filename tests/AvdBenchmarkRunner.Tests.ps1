@@ -1901,6 +1901,8 @@ function Get-AzContext { return `$null }
         $roleDef | Should -Not -BeNullOrEmpty
         $roleDef.properties.assignableScopes | Should -Match 'deadlineAssignableScopes'
 
+        $rtRaw | Should -Match "(?s)var\s+baseDeadlineActions\s*=\s*\[[^\]]*'Microsoft\.Resources/subscriptions/resourceGroups/resources/read'" -Because "runner-target.bicep baseDeadlineActions must include resources/read for Get-AzResource in Invoke-AvdBenchmarkDeadline.ps1"
+
         $requiredTeardownActions = @(
             'Microsoft.Authorization/locks/read',
             'Microsoft.Authorization/locks/delete',
@@ -3064,5 +3066,174 @@ exit 0
         [decimal]$cap['approveEstimate'] | Should -Be ([decimal]68.63)
         $cap['goBatchRef'] | Should -Be 'go batch b20261228-1200 $70.10'
         $cap['outputPath'] | Should -Be $outDir
+    }
+
+    It 'Regression: Automation runbooks sign in with managed identity per CloudProfile and Deadline downloads via BlobBaseClient under StrictMode' {
+        $guardStopScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkGuardStop.ps1'
+        $deadlineScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkDeadline.ps1'
+        $guardSub = '11111111-1111-1111-1111-111111111111'
+        $targetSub = '22222222-2222-2222-2222-222222222222'
+        $batchId = 'b20261228-1200'
+        $groupId = 'g1-mi'
+        $batchRgId = "/subscriptions/$targetSub/resourceGroups/avd-bm-batch-$batchId"
+
+        $cloudCases = @(
+            @{ Profile = 'commercial'; AzEnv = 'AzureCloud' },
+            @{ Profile = 'usgov'; AzEnv = 'AzureUSGovernment' },
+            @{ Profile = 'ussec'; AzEnv = 'USSEC' },
+            @{ Profile = 'usnat'; AzEnv = 'USNat' }
+        )
+
+        foreach ($case in $cloudCases) {
+            $prof = $case.Profile
+            $expectedEnv = $case.AzEnv
+            $gsCapture = Join-Path $TestDrive "gs-mi-$prof.json"
+            $rGs = Invoke-RunnerPwsh -ScriptBody @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$global:connected = `$false
+`$global:events = [System.Collections.Generic.List[string]]::new()
+function Get-AzContext {
+    param([string]`$ErrorAction)
+    if (-not `$global:connected) { return `$null }
+    return [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'msi-guard' } }
+}
+function Connect-AzAccount {
+    param([switch]`$Identity, [string]`$Environment, [string]`$ErrorAction)
+    if (-not `$Identity) { throw 'Expected -Identity' }
+    `$global:events.Add("connect:`$Environment")
+    `$global:connected = `$true
+}
+function Set-AzContext {
+    param([string]`$SubscriptionId, [string]`$ErrorAction)
+    if (-not `$global:connected) { throw 'Set-AzContext called before Connect-AzAccount' }
+    `$global:events.Add("setctx:`$SubscriptionId")
+}
+function Invoke-AzRestMethod {
+    param([string]`$Method, [string]`$Path, [string]`$ErrorAction)
+    if (-not `$global:connected) { throw 'Invoke-AzRestMethod called before Connect-AzAccount' }
+    `$global:events.Add("rest:`$Method")
+    return [pscustomobject]@{ StatusCode = 200; Content = '{}' }
+}
+`$out = & '$($guardStopScript.Replace("'", "''"))' -SubscriptionId '$targetSub' -ResourceGroupName 'rg-avdbm-runner-test' -ContainerGroupName 'aci-test' -CloudProfile '$prof'
+`$rc = `$LASTEXITCODE
+if (`$rc -ne 0) { Write-Output (`$out -join "`n") }
+[ordered]@{
+    exitCode = `$rc
+    events   = @(`$global:events.ToArray())
+    result   = ((`$out -join "`n") | ConvertFrom-Json)
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath '$($gsCapture.Replace("'", "''"))' -Encoding utf8
+exit `$rc
+"@
+            $rGs.ExitCode | Should -Be 0 -Because "GuardStop ($prof): $($rGs.Output)"
+            $gs = Read-RunnerJsonSafe -Path $gsCapture
+            $gs['result']['outcome'] | Should -Be 'stopped'
+            $gs['events'][0] | Should -Be "connect:$expectedEnv"
+            $gs['events'][1] | Should -Be "setctx:$targetSub"
+            $gs['events'][2] | Should -Be 'rest:POST'
+        }
+
+        foreach ($case in @(@{ Profile = 'commercial'; AzEnv = 'AzureCloud' }, @{ Profile = 'usgov'; AzEnv = 'AzureUSGovernment' })) {
+            $prof = $case.Profile
+            $expectedEnv = $case.AzEnv
+            $dlCapture = Join-Path $TestDrive "dl-mi-$prof.json"
+            $rDl = Invoke-RunnerPwsh -ScriptBody @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$global:connected = `$false
+`$global:events = [System.Collections.Generic.List[string]]::new()
+`$global:blobBaseCalls = 0
+`$global:uploaded = @{}
+function Get-AzContext {
+    param([string]`$ErrorAction)
+    if (-not `$global:connected) { return `$null }
+    return [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'msi-runs' } }
+}
+function Connect-AzAccount {
+    param([switch]`$Identity, [string]`$Environment, [string]`$ErrorAction)
+    if (-not `$Identity) { throw 'Expected -Identity' }
+    `$global:events.Add("connect:`$Environment")
+    `$global:connected = `$true
+}
+function Set-AzContext {
+    param([string]`$SubscriptionId, [string]`$ErrorAction)
+    if (-not `$global:connected) { throw 'Set-AzContext called before Connect-AzAccount' }
+    `$global:events.Add("setctx:`$SubscriptionId")
+}
+function New-AzStorageContext {
+    param([string]`$StorageAccountName, [switch]`$UseConnectedAccount, [string]`$ErrorAction)
+    return [pscustomobject]@{ StorageAccountName = `$StorageAccountName }
+}
+function Get-AzStorageBlob {
+    param([string]`$Container, [string]`$Blob, `$Context, [string]`$ErrorAction)
+    `$payload = if (`$Blob -eq '$batchId/$groupId/rg-registry/rg-0.json') {
+        (@{ schema = 'avd-rg-registry/v1'; candidate = `$false; resourceGroupIds = @('$batchRgId') } | ConvertTo-Json -Compress)
+    } elseif (`$Blob -eq '$batchId/$groupId/pre-run-rg-snapshot.json') {
+        (@{ resourceGroupIds = @() } | ConvertTo-Json -Compress)
+    } else {
+        return `$null
+    }
+    `$bytes = [System.Text.UTF8Encoding]::new(`$false).GetBytes(`$payload)
+    `$client = [pscustomobject]@{ PayloadBytes = `$bytes }
+    `$client | Add-Member -MemberType ScriptMethod -Name 'DownloadToAsync' -Value {
+        param([string]`$Destination, [System.Threading.CancellationToken]`$Token)
+        `$global:blobBaseCalls++
+        [System.IO.File]::WriteAllBytes(`$Destination, `$this.PayloadBytes)
+        return [System.Threading.Tasks.Task]::CompletedTask
+    }
+    # Deliberately omit ICloudBlob to match Az.Storage >= 5.0 under Set-StrictMode.
+    return [pscustomobject]@{
+        Length         = `$bytes.Length
+        BlobBaseClient = `$client
+    }
+}
+function Set-AzStorageBlobContent {
+    param([string]`$Container, [string]`$File, [string]`$Blob, `$Context, [switch]`$Force, [string]`$ErrorAction)
+    `$global:uploaded["`$Container/`$Blob"] = [System.IO.File]::ReadAllBytes(`$File)
+    return [pscustomobject]@{ Name = `$Blob }
+}
+function Get-AzStorageBlobContent {
+    param([string]`$Container, [string]`$Blob, [string]`$Destination, `$Context, [switch]`$Force, [string]`$ErrorAction)
+    `$key = "`$Container/`$Blob"
+    if (-not `$global:uploaded.ContainsKey(`$key)) { throw "Unexpected blob download: `$key" }
+    [System.IO.File]::WriteAllBytes(`$Destination, `$global:uploaded[`$key])
+}
+function Get-AzResourceGroup {
+    param([string]`$Name, [string]`$ErrorAction)
+    return [pscustomobject]@{ ResourceGroupName = `$Name; Tags = @{ 'avdbm-batch-id' = '$batchId' } }
+}
+function Get-AzVM {
+    param([string]`$ResourceGroupName, [string]`$ErrorAction)
+    return @()
+}
+function Get-AzResource {
+    param([string]`$ResourceGroupName, [string]`$ErrorAction)
+    `$global:events.Add("getres:`$ResourceGroupName")
+    return @()
+}
+function Remove-AzResourceGroup {
+    param([string]`$Name, [switch]`$Force, [string]`$ErrorAction)
+    `$global:events.Add("removerg:`$Name")
+}
+`$out = & '$($deadlineScript.Replace("'", "''"))' -BatchId '$batchId' -GroupId '$groupId' -RegisteredResourceGroupIds @('$batchRgId') -GuardStorageAccountName 'stavdbmguard' -GuardSubscriptionId '$guardSub' -TargetSubscriptionId '$targetSub' -CloudProfile '$prof'
+`$rc = `$LASTEXITCODE
+if (`$rc -ne 0) { Write-Output (`$out -join "`n") }
+[ordered]@{
+    exitCode      = `$rc
+    blobBaseCalls = `$global:blobBaseCalls
+    events        = @(`$global:events.ToArray())
+    result        = ((`$out -join "`n") | ConvertFrom-Json)
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath '$($dlCapture.Replace("'", "''"))' -Encoding utf8
+exit `$rc
+"@
+            $rDl.ExitCode | Should -Be 0 -Because "Deadline ($prof): $($rDl.Output)"
+            $dl = Read-RunnerJsonSafe -Path $dlCapture
+            $dl['result']['outcome'] | Should -Be 'reaped'
+            $dl['blobBaseCalls'] | Should -Be 2
+            $dl['events'][0] | Should -Be "connect:$expectedEnv"
+            $dl['events'][1] | Should -Be "setctx:$guardSub"
+            $dl['events'] | Should -Contain "getres:avd-bm-batch-$batchId"
+            $dl['events'] | Should -Contain "removerg:avd-bm-batch-$batchId"
+        }
     }
 }
