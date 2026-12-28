@@ -58,7 +58,7 @@ Optional path to a federalavd-handoff/v1 JSON file whose SHA-256 is recorded in 
 Optional path to a lifecycleChain JSON object for chained Invoke-FederalAvdDeploy.ps1 execution.
 
 .PARAMETER SutConfigPath
-Optional path to a resolved FederalAVD deploy-config/v1 JSON used to compute sutEstimateDigest.
+Optional path to a resolved FederalAVD deploy-config/v1 or deploy-config/v2 JSON used to compute sutEstimateDigest.
 
 .PARAMETER SutWrittenCostEstimatePath
 Optional path to a FederalAVD written-cost-estimate/v2 JSON used to compute sutEstimateDigest and sutEstimateUsd.
@@ -366,20 +366,21 @@ foreach ($g in $groupsList) {
     $normalizedGroups.Add($groupDict)
 }
 
+if ($regionsSet.Count -gt 1) {
+    throw "Multi-region batches are not supported (fail-closed): all groups must share one region (got: $(@($regionsSet) -join ', '))."
+}
+
 $handoffRef = $null
 if (-not [string]::IsNullOrWhiteSpace($HandoffPath)) {
     $handoffObj = Read-RunnerJsonSafe -Path $HandoffPath
-    $handoffSchemaName = [string](Get-MapValue $handoffObj 'schema' '')
-    if ($handoffSchemaName -notin @('federalavd-handoff/v1', 'avd-federalavd-handoff/v1')) {
-        throw "Unsupported handoff schema: $handoffSchemaName"
-    }
+    $handoffMeta = Resolve-RunnerHandoffMetadata -Handoff $handoffObj -ContractRoot $repoRoot
     $handoffSha = Get-RunnerSha256Hex -Path $HandoffPath
     $handoffRef = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-    $handoffRef['schema'] = $handoffSchemaName
+    $handoffRef['schema'] = [string]$handoffMeta['schema']
     $handoffRef['sha256'] = $handoffSha
-    $hpMgmt = Get-MapValue $handoffObj 'hostPoolManagement'
-    if (-not [string]::IsNullOrWhiteSpace([string]$hpMgmt)) {
-        $handoffRef['hostPoolManagement'] = [string]$hpMgmt
+    $hpMgmt = [string](Get-MapValue $handoffMeta 'hostPoolManagement' '')
+    if (-not [string]::IsNullOrWhiteSpace($hpMgmt)) {
+        $handoffRef['hostPoolManagement'] = $hpMgmt
     }
 }
 
@@ -391,6 +392,10 @@ if (-not [string]::IsNullOrWhiteSpace($SutConfigPath) -or -not [string]::IsNullO
         throw 'Both SutConfigPath and SutWrittenCostEstimatePath must be supplied together to compute sutEstimateDigest.'
     }
     $sutConfigObj = Read-RunnerJsonSafe -Path $SutConfigPath
+    $sutCfgSchema = [string](Get-MapValue $sutConfigObj 'schema' '')
+    if (-not [string]::IsNullOrWhiteSpace($sutCfgSchema) -and $sutCfgSchema -notin @('deploy-config/v1', 'deploy-config/v2')) {
+        throw "Unsupported SutConfigPath schema '$sutCfgSchema' (expected deploy-config/v1 or deploy-config/v2)."
+    }
     $sutEstObj = Read-RunnerJsonSafe -Path $SutWrittenCostEstimatePath
     $sutTotal = Get-MapValue $sutEstObj 'totalCeilingUsd'
     if ($null -eq $sutTotal) {

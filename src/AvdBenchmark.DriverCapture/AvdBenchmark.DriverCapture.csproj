@@ -6,6 +6,7 @@
     <RootNamespace>AvdBenchmark.DriverCapture</RootNamespace>
     <Deterministic>true</Deterministic>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\AvdBenchmark.FixtureApp\BeaconCodec.cs" Link="BeaconCodec.cs" />

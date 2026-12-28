@@ -28,10 +28,10 @@ Target group identifier inside BatchFile to execute.
 Enforces DetachedAci unattended execution mode (requires executionMode == 'detached-aci' and executionClass == 'unattended').
 
 .PARAMETER HandoffFile
-Optional path to a federalavd-handoff/v1 JSON file for ExternalAttach or chained verification.
+Optional path to a federalavd-handoff/v1 or avd-federalavd-handoff/v1 JSON file for ExternalAttach or chained verification.
 
 .PARAMETER SutConfigPath
-Optional path to the FederalAVD deploy-config/v1 JSON used when lifecycleChain is configured.
+Optional path to the FederalAVD deploy-config/v2 JSON used when lifecycleChain is configured.
 
 .PARAMETER FederalAvdPath
 Optional path to the pinned Azure/FederalAVD checkout used in chained lifecycle deployments.
@@ -83,6 +83,9 @@ Optional scriptblock running post-teardown Azure Resource Graph inventory diff i
 
 .PARAMETER IngestionFlushTimeoutMinutes
 Bounded flush timeout in minutes (1..60) between SUT deallocate and KQL collection in chained Step D.3. Defaults to 15.
+
+.PARAMETER UseLiveAzureHandlers
+Enable live Az.* Azure handler functions from AvdBenchmarkAzureHandlers.psm1 instead of offline/mocked execution.
 
 .PARAMETER NowUtc
 Reference UTC timestamp anchoring the Layer 1 schedule. Defaults to current UTC time.
@@ -160,6 +163,9 @@ param(
     [int]$IngestionFlushTimeoutMinutes = 15,
 
     [Parameter()]
+    [switch]$UseLiveAzureHandlers,
+
+    [Parameter()]
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
 )
 
@@ -168,6 +174,8 @@ $ErrorActionPreference = 'Stop'
 
 $modulePath = Join-Path $PSScriptRoot 'AvdBenchmarkRunner.psm1'
 Import-Module -Name $modulePath -Force -ErrorAction Stop
+
+$ApprovedSubscriptions = @($ApprovedSubscriptions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 function Get-MapValue {
     param(
@@ -225,6 +233,64 @@ function Get-RedactedDirectoryAggregateSha256 {
     return (Get-RunnerSha256Hex -Text $sb.ToString())
 }
 
+function Invoke-ChildPwshSplat {
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Parameters
+    )
+    $pwshExe = (Get-Process -Id $PID).Path
+    $tmpSpec = Join-Path ([System.IO.Path]::GetTempPath()) ("avdbm-pwsh-" + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $payload = [ordered]@{
+            scriptPath = $ScriptPath
+            parameters = $Parameters
+        }
+        $json = ConvertTo-RunnerCanonicalJson -InputObject $payload
+        [System.IO.File]::WriteAllText($tmpSpec, $json, [System.Text.UTF8Encoding]::new($false))
+        $childBody = @'
+$ErrorActionPreference = 'Stop'
+$spec = Get-Content -LiteralPath $env:AVDBM_CHILD_SPEC_PATH -Raw | ConvertFrom-Json -AsHashtable
+$sp = [string]$spec['scriptPath']
+$rawP = $spec['parameters']
+$bound = @{}
+foreach ($k in $rawP.Keys) {
+    $v = $rawP[$k]
+    if ($v -is [System.Collections.IList]) {
+        $bound[$k] = [string[]]@($v | ForEach-Object { [string]$_ })
+    }
+    elseif ($v -is [bool]) {
+        $bound[$k] = [bool]$v
+    }
+    elseif ($k -eq 'ApproveEstimate') {
+        $bound[$k] = [decimal]$v
+    }
+    else {
+        $bound[$k] = $v
+    }
+}
+& $sp @bound
+if ($null -ne $LASTEXITCODE) { exit [int]$LASTEXITCODE }
+exit 0
+'@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childBody))
+        $prevSpecEnv = [Environment]::GetEnvironmentVariable('AVDBM_CHILD_SPEC_PATH')
+        [Environment]::SetEnvironmentVariable('AVDBM_CHILD_SPEC_PATH', $tmpSpec)
+        try {
+            & $pwshExe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+            $rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+            return $rc
+        }
+        finally {
+            [Environment]::SetEnvironmentVariable('AVDBM_CHILD_SPEC_PATH', $prevSpecEnv)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmpSpec) {
+            Remove-Item -LiteralPath $tmpSpec -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 $contractRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $batchSchemaPath = Join-Path $contractRoot 'contracts\benchmark-batch.schema.json'
 $approvalSchemaPath = Join-Path $contractRoot 'contracts\approval.schema.json'
@@ -268,6 +334,41 @@ if ([string]::IsNullOrWhiteSpace($FederalAvdDeployScript) -and -not [string]::Is
     }
 }
 
+$liveAzContext = $null
+$preRunGraphBaseline = $null
+$diffSubs = @($targetSub) + @($ApprovedSubscriptions) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique
+$liveStorageAccount = if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_STORAGE_ACCOUNT)) { $env:AVDBM_STORAGE_ACCOUNT } else { 'stavdbmguard' }
+$liveLogsContainer = if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_LOGS_CONTAINER)) { $env:AVDBM_LOGS_CONTAINER } else { 'detached-logs' }
+$cloudProfileName = [string]$batch['cloudProfile']
+
+if ($UseLiveAzureHandlers) {
+    $handlersPath = Join-Path $PSScriptRoot 'AvdBenchmarkAzureHandlers.psm1'
+    if (-not (Test-Path -LiteralPath $handlersPath -PathType Leaf)) {
+        throw "UseLiveAzureHandlers requires missing module: $handlersPath"
+    }
+    Import-Module -Name $handlersPath -Force -ErrorAction Stop
+    $ctxCheckParams = @{
+        ExpectedSubscriptionId = $targetSub
+        CloudProfile           = $cloudProfileName
+        RepoRoot               = $contractRoot
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
+        $ctxCheckParams['ExpectedTenantId'] = $TenantId
+    }
+    if (@($ApprovedSubscriptions).Count -gt 0) {
+        $ctxCheckParams['ApprovedSubscriptions'] = @($ApprovedSubscriptions)
+    }
+    $liveAzContext = Assert-AvdAzureLiveContext @ctxCheckParams
+
+    if ($null -eq $ResourceGraphDiffer) {
+        $preRunGraphBaseline = Invoke-AvdAzureResourceGraphDiff `
+            -Phase 'PreRun' `
+            -SubscriptionIds @($diffSubs) `
+            -BatchId $batchId `
+            -Context $liveAzContext
+    }
+}
+
 # Claim-once conditional write (If-None-Match: * / exclusive lock)
 $claimSpec = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
 $claimSpec['batchId'] = $batchId
@@ -280,6 +381,19 @@ if ($null -ne $ClaimHandler) {
     $claimed = if ($claimRes -is [bool]) { $claimRes } elseif ($null -ne $claimRes) { [bool](Get-MapValue $claimRes 'claimed' $true) } else { $false }
     if (-not $claimed) {
         Write-Error "Duplicate execution blocked: claim-once rejected for $batchId/$GroupId." -ErrorAction Continue
+        exit 1
+    }
+}
+elseif ($UseLiveAzureHandlers) {
+    $claimed = Invoke-AvdAzureClaim `
+        -StorageAccountName $liveStorageAccount `
+        -ContainerName $liveLogsContainer `
+        -BlobName "$batchId/$GroupId/claim.json" `
+        -ClaimPayload $claimSpec `
+        -CloudProfile $cloudProfileName `
+        -Context $liveAzContext
+    if (-not $claimed) {
+        Write-Error "Duplicate execution blocked: Azure conditional claim rejected for $batchId/$GroupId." -ErrorAction Continue
         exit 1
     }
 }
@@ -304,27 +418,43 @@ elseif (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     }
 }
 
+$nextSeq = 1
 $registeredRgs = [System.Collections.Generic.List[string]]::new()
 $batchRgId = "/subscriptions/$targetSub/resourceGroups/avd-bm-batch-$batchId"
 Register-ImmutableRgId -List $registeredRgs -RgId $batchRgId
 if ($null -ne $StageRegistrar) {
     [void](& $StageRegistrar @{ stage = 'batch-init'; batchId = $batchId; groupId = $GroupId; resourceGroupIds = @($batchRgId) })
 }
-
-$handoff = $null
-if (-not [string]::IsNullOrWhiteSpace($HandoffFile)) {
-    $handoff = Read-RunnerJsonSafe -Path $HandoffFile
-    if (Test-Path -LiteralPath $handoffSchemaPath -PathType Leaf) {
-        $handoffSchema = Read-RunnerJsonSafe -Path $handoffSchemaPath
-        [void](Test-RunnerJsonSchema -Data $handoff -Schema $handoffSchema -RootSchema $handoffSchema -ThrowOnError)
-    }
+elseif ($UseLiveAzureHandlers) {
+    $preStepARes = Register-AvdAzureStageRgs `
+        -Mode 'CandidatePreStepA' `
+        -BatchId $batchId `
+        -GroupId $GroupId `
+        -StorageAccountName $liveStorageAccount `
+        -ContainerName $liveLogsContainer `
+        -CandidateResourceGroupIds @($batchRgId) `
+        -CloudProfile $cloudProfileName `
+        -Context $liveAzContext
+    $nextSeq = [int](Get-MapValue $preStepARes 'NextChunkSequence' (Get-MapValue $preStepARes 'ChunkSequence' 1))
 }
 
-$checkpointPath = if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
-    Join-Path $OutputPath 'deploy-checkpoint.json'
+$deployOutputDir = if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
+    Join-Path $OutputPath 'federalavd-deploy'
 }
 else {
-    Join-Path ([System.IO.Path]::GetTempPath()) "deploy-checkpoint-$batchId-$GroupId.json"
+    Join-Path ([System.IO.Path]::GetTempPath()) "avdbm-federalavd-deploy-$batchId-$GroupId"
+}
+$deployCheckpointPath = Join-Path $deployOutputDir 'deploy-checkpoint.json'
+
+$handoff = $null
+$handoffMeta = $null
+if (-not [string]::IsNullOrWhiteSpace($HandoffFile)) {
+    $rawHandoff = Read-RunnerJsonSafe -Path $HandoffFile
+    $handoffMeta = Resolve-RunnerHandoffMetadata -Handoff $rawHandoff -ContractRoot $contractRoot
+    $handoff = $handoffMeta['raw']
+    foreach ($hRg in @(Get-MapValue $handoffMeta 'createdResourceGroups' @())) {
+        Register-ImmutableRgId -List $registeredRgs -RgId ([string]$hRg)
+    }
 }
 
 $schedule = Get-RunnerCascadeSchedule -LaunchTimeUtc $NowUtc -EstimatedHours ([double]$group['estimatedHours'])
@@ -335,6 +465,7 @@ $redactedArtifactSha256 = $null
 $kqlRedactedSha256 = $null
 $inventoryOutcome = 'unknown'
 $teardownSteps = [System.Collections.Generic.List[string]]::new()
+$deallocatedAtUtc = $NowUtc
 
 try {
     if ($hasLifecycleChain) {
@@ -346,49 +477,140 @@ try {
             throw 'lifecycleChain.sutEstimateDigest must be a valid 64-char SHA-256 hex digest.'
         }
 
+        if ($null -eq $StageRegistrar -or -not [string]::IsNullOrWhiteSpace($SutConfigPath)) {
+            if ([string]::IsNullOrWhiteSpace($SutConfigPath) -or -not (Test-Path -LiteralPath $SutConfigPath -PathType Leaf)) {
+                throw 'SutConfigPath is required and must exist for chained Step A execution.'
+            }
+            $sutCfg = Read-RunnerJsonSafe -Path $SutConfigPath
+            $actualCfgDigest = Get-RunnerSha256Hex -Path $SutConfigPath
+            $expectedCfgDigest = [string](Get-MapValue $lifecycleChain 'deployConfigDigest' '')
+            if ($expectedCfgDigest -notmatch '^[0-9a-f]{64}$' -or $actualCfgDigest -cne $expectedCfgDigest) {
+                throw "SutConfigPath SHA-256 ($actualCfgDigest) does not match lifecycleChain.deployConfigDigest ($expectedCfgDigest)."
+            }
+            if ([string](Get-MapValue $sutCfg 'schema' '') -cne 'deploy-config/v2') {
+                throw "SutConfigPath schema must be 'deploy-config/v2' (got '$(Get-MapValue $sutCfg 'schema' '')')."
+            }
+            $chainLabRunId = [string](Get-MapValue $lifecycleChain 'labRunId' '')
+            if (-not [string]::IsNullOrWhiteSpace($chainLabRunId)) {
+                $sutLabRunId = [string](Get-MapValue $sutCfg 'labRunId' '')
+                if ($sutLabRunId -cne $chainLabRunId) {
+                    throw "SutConfigPath labRunId '$sutLabRunId' does not match lifecycleChain.labRunId '$chainLabRunId'."
+                }
+            }
+            if ([string](Get-MapValue $sutCfg 'tenantId' '') -ine $TenantId) {
+                throw 'SutConfigPath tenantId does not match -TenantId.'
+            }
+            $approvedSubSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ApprovedSubscriptions), [System.StringComparer]::OrdinalIgnoreCase)
+            $sutTargetSub = [string](Get-MapValue $sutCfg 'targetSubscriptionId' '')
+            if ([string]::IsNullOrWhiteSpace($sutTargetSub) -or -not $approvedSubSet.Contains($sutTargetSub)) {
+                throw "SutConfigPath targetSubscriptionId '$sutTargetSub' is outside ApprovedSubscriptions."
+            }
+            $sutApprovedSubs = @(Get-MapValue $sutCfg 'approvedSubscriptions' @())
+            if ($sutApprovedSubs.Count -eq 0) {
+                throw 'SutConfigPath approvedSubscriptions must be non-empty.'
+            }
+            foreach ($subEntry in $sutApprovedSubs) {
+                if ([string]::IsNullOrWhiteSpace([string]$subEntry) -or -not $approvedSubSet.Contains([string]$subEntry)) {
+                    throw "SutConfigPath approvedSubscriptions contains unauthorized subscription '$subEntry'."
+                }
+            }
+            $isLabVal = Get-MapValue $sutCfg 'isLab' $null
+            if ($isLabVal -isnot [bool] -or -not $isLabVal) {
+                throw 'SutConfigPath must set isLab: true for chained lab execution.'
+            }
+            $kmd = [string](Get-MapValue $sutCfg 'keyManagementDisks' '')
+            $fsk = [string](Get-MapValue $sutCfg 'fslogixKeyManagementStorage' '')
+            if ($kmd -ieq 'CustomerManagedHSM' -or $fsk -ieq 'CustomerManagedHSM') {
+                throw 'Chained Step A refuses CustomerManagedHSM across all deployment paths (fail-closed).'
+            }
+        }
+
         if ($null -ne $StageRegistrar) {
             $stepARes = & $StageRegistrar @{
-                stage                = 'step-a-deploy'
-                batchId              = $batchId
-                groupId              = $GroupId
-                sutConfigPath        = $SutConfigPath
-                sutEstimateDigest    = $sutDigest
-                tenantId             = $TenantId
+                stage                 = 'step-a-deploy'
+                batchId               = $batchId
+                groupId               = $GroupId
+                sutConfigPath         = $SutConfigPath
+                sutEstimateDigest     = $sutDigest
+                tenantId              = $TenantId
                 approvedSubscriptions = @($ApprovedSubscriptions)
-                checkpointPath       = $checkpointPath
+                checkpointPath        = $deployCheckpointPath
             }
             $createdRgs = @(Get-MapValue $stepARes 'createdResourceGroups' @())
             foreach ($rg in $createdRgs) {
                 Register-ImmutableRgId -List $registeredRgs -RgId ([string]$rg)
             }
         }
-        elseif (-not [string]::IsNullOrWhiteSpace($FederalAvdDeployScript)) {
-            if ([string]::IsNullOrWhiteSpace($SutConfigPath)) {
-                throw 'SutConfigPath is required for chained Step A Invoke-FederalAvdDeploy.ps1 execution.'
+        else {
+            if ([string]::IsNullOrWhiteSpace($FederalAvdDeployScript) -or -not (Test-Path -LiteralPath $FederalAvdDeployScript -PathType Leaf)) {
+                throw 'FederalAvdDeployScript is required for chained Step A execution when StageRegistrar is omitted.'
+            }
+            if (-not (Test-Path -LiteralPath $deployOutputDir)) {
+                [void](New-Item -ItemType Directory -Path $deployOutputDir -Force)
             }
             $sutUsd = [Math]::Round([decimal]$batch['writtenCostEstimate']['sutEstimateUsd'], 2, [System.MidpointRounding]::AwayFromZero)
             $goRef = [string]$approval['goBatchRef']
-            $deployParams = @{
+            $deployParams = [ordered]@{
                 ConfigFile            = $SutConfigPath
                 Unattended            = $true
                 ApproveEstimate       = $sutUsd
                 ApproveEstimateDigest = $sutDigest
                 GoBatchRef            = $goRef
-                TenantId              = $TenantId
-                ApprovedSubscriptions = $ApprovedSubscriptions
+                OutputPath            = $deployOutputDir
             }
             if (-not [string]::IsNullOrWhiteSpace($FederalAvdPath)) {
                 $deployParams['FederalAvdPath'] = $FederalAvdPath
             }
-            & $FederalAvdDeployScript @deployParams
-            if ($LASTEXITCODE -ne 0) {
-                throw "Chained Step A Invoke-FederalAvdDeploy.ps1 exited with code $LASTEXITCODE."
+
+            if ($UseLiveAzureHandlers) {
+                $watchRes = Register-AvdAzureStageRgs `
+                    -Mode 'RunStepAWithWatcher' `
+                    -BatchId $batchId `
+                    -GroupId $GroupId `
+                    -StorageAccountName $liveStorageAccount `
+                    -ContainerName $liveLogsContainer `
+                    -DeployScriptPath $FederalAvdDeployScript `
+                    -DeployCommandParams $deployParams `
+                    -CheckpointPath $deployCheckpointPath `
+                    -InitialChunkSequence $nextSeq `
+                    -CloudProfile $cloudProfileName `
+                    -Context $liveAzContext
+                $watchRc = [int](Get-MapValue $watchRes 'ExitCode' 1)
+                if ($watchRc -ne 0) {
+                    throw "Chained Step A Invoke-FederalAvdDeploy.ps1 exited with code $watchRc."
+                }
+                foreach ($wRg in @(Get-MapValue $watchRes 'RegisteredResourceGroupIds' @())) {
+                    Register-ImmutableRgId -List $registeredRgs -RgId ([string]$wRg)
+                }
             }
-            if (Test-Path -LiteralPath $checkpointPath -PathType Leaf) {
-                $cp = Read-RunnerJsonSafe -Path $checkpointPath
+            else {
+                $childRc = Invoke-ChildPwshSplat -ScriptPath $FederalAvdDeployScript -Parameters $deployParams
+                if ($childRc -ne 0) {
+                    throw "Chained Step A Invoke-FederalAvdDeploy.ps1 exited with code $childRc."
+                }
+            }
+
+            if (Test-Path -LiteralPath $deployCheckpointPath -PathType Leaf) {
+                $cp = Read-RunnerJsonSafe -Path $deployCheckpointPath
                 foreach ($rg in @(Get-MapValue $cp 'createdResourceGroups' @())) {
                     Register-ImmutableRgId -List $registeredRgs -RgId ([string]$rg)
                 }
+            }
+        }
+
+        # Step B: Auto-discover local-attach handoff ONLY when -HandoffFile was omitted
+        if ([string]::IsNullOrWhiteSpace($HandoffFile)) {
+            $autoHandoffPath = Join-Path $deployOutputDir 'federalavd-handoff-local-attach.json'
+            if (Test-Path -LiteralPath $autoHandoffPath -PathType Leaf) {
+                $rawAutoHandoff = Read-RunnerJsonSafe -Path $autoHandoffPath
+                $handoffMeta = Resolve-RunnerHandoffMetadata -Handoff $rawAutoHandoff -ContractRoot $contractRoot -RequireLocalAttach
+                $handoff = $handoffMeta['raw']
+                foreach ($hRg in @(Get-MapValue $handoffMeta 'createdResourceGroups' @())) {
+                    Register-ImmutableRgId -List $registeredRgs -RgId ([string]$hRg)
+                }
+            }
+            elseif ($null -eq $StageRegistrar) {
+                throw "Chained Step B expected local-attach handoff at '$autoHandoffPath' when -HandoffFile is omitted."
             }
         }
     }
@@ -402,6 +624,7 @@ try {
     $execCtx['trialParams'] = Get-MapValue $group 'trialParams'
     $execCtx['steps'] = Get-MapValue $group 'steps'
     $execCtx['handoff'] = $handoff
+    $execCtx['handoffMetadata'] = $handoffMeta
     $execCtx['registeredResourceGroupIds'] = @($registeredRgs.ToArray())
 
     if ($null -ne $WorkloadExecutor) {
@@ -418,21 +641,29 @@ catch {
     $runErrorMsg = $_.Exception.Message
 }
 finally {
-    # Step D: Strict reverse teardown order
-    try {
-        # Step D.1: Allowlisted in-batch redaction & keep-copy SHA-256 verification BEFORE any compute stop or LA delete
-        $teardownSteps.Add('D.1-redact-and-verify')
-        $rawDir = Get-MapValue $workloadResult 'rawArtifactDir' $null
-        $resolvedRedactedDir = if (-not [string]::IsNullOrWhiteSpace($RedactedArtifactDir)) {
-            $RedactedArtifactDir
-        }
-        elseif (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
-            Join-Path $OutputPath 'redacted-artifacts'
-        }
-        else {
-            $null
-        }
+    # Step D: Strict reverse teardown order with per-step isolation (D.1-D.3 failures never skip D.4/D.5/D.6)
+    $resolvedRedactedDir = if (-not [string]::IsNullOrWhiteSpace($RedactedArtifactDir)) {
+        $RedactedArtifactDir
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
+        Join-Path $OutputPath 'redacted-artifacts'
+    }
+    else {
+        $null
+    }
 
+    $recordStepFailure = {
+        param([string]$StepLabel, [string]$Message)
+        $script:runFailed = $true
+        $safeStepMsg = Protect-RunnerRedactedText -Text ("$StepLabel error: $Message")
+        $script:runErrorMsg = "$script:runErrorMsg; $safeStepMsg".Trim('; ')
+        Write-Error $safeStepMsg -ErrorAction Continue
+    }
+
+    # Step D.1: Allowlisted in-batch redaction & keep-copy SHA-256 verification BEFORE any compute stop or LA delete
+    $teardownSteps.Add('D.1-redact-and-verify')
+    try {
+        $rawDir = Get-MapValue $workloadResult 'rawArtifactDir' $null
         if ($null -ne $rawDir -and (Test-Path -LiteralPath ([string]$rawDir) -PathType Container) -and -not [string]::IsNullOrWhiteSpace($resolvedRedactedDir)) {
             [void](Invoke-RunnerArchiveRedaction -SourceDirectory ([string]$rawDir) -OutputDirectory $resolvedRedactedDir)
             $redactedArtifactSha256 = Get-RedactedDirectoryAggregateSha256 -DirectoryPath $resolvedRedactedDir
@@ -446,68 +677,168 @@ finally {
                 $redactedArtifactSha256 = $candidateSha
             }
         }
+    }
+    catch {
+        & $recordStepFailure 'D.1' $_.Exception.Message
+    }
 
-        # Step D.2: Guest payload uninstall on target SUTs
-        $teardownSteps.Add('D.2-sut-uninstall')
+    # Step D.2: Guest payload uninstall on target SUTs
+    $teardownSteps.Add('D.2-sut-uninstall')
+    try {
+        $hpMgmt = if ($null -ne $handoffMeta -and -not [string]::IsNullOrWhiteSpace([string](Get-MapValue $handoffMeta 'hostPoolManagement' ''))) {
+            [string]$handoffMeta['hostPoolManagement']
+        }
+        else {
+            [string](Get-MapValue $handoff 'hostPoolManagement' (Get-MapValue (Get-MapValue $batch 'handoffRef') 'hostPoolManagement' 'standard'))
+        }
+        $hpResId = if ($null -ne $handoffMeta) { [string](Get-MapValue $handoffMeta 'hostPoolResourceId' '') } else { '' }
+        $hostRgId = if ($null -ne $handoffMeta) { [string](Get-MapValue $handoffMeta 'hostResourceGroupId' '') } else { '' }
+        $policyAssignIds = if ($null -ne $handoffMeta) { @(Get-MapValue $handoffMeta 'policyAssignmentIds' @()) } else { @() }
+
         if ($null -ne $SutUninstaller) {
-            $hpMgmt = [string](Get-MapValue $handoff 'hostPoolManagement' (Get-MapValue (Get-MapValue $batch 'handoffRef') 'hostPoolManagement' 'standard'))
             [void](& $SutUninstaller @{
-                batchId            = $batchId
-                groupId            = $GroupId
-                hostPoolManagement = $hpMgmt
-                handoff            = $handoff
+                batchId                    = $batchId
+                groupId                    = $GroupId
+                hostPoolManagement         = $hpMgmt
+                handoff                    = $handoff
+                hostPoolResourceId         = $hpResId
+                sessionHostResourceGroupId = $hostRgId
+                policyAssignmentIds        = $policyAssignIds
+                chainedMode                = $hasLifecycleChain
             })
         }
+        elseif ($UseLiveAzureHandlers) {
+            [void](Invoke-AvdAzureSutUninstall `
+                -BatchId $batchId `
+                -GroupId $GroupId `
+                -HostPoolManagement $hpMgmt `
+                -Handoff $handoff `
+                -HostPoolResourceId $hpResId `
+                -SessionHostResourceGroupId $hostRgId `
+                -PolicyAssignmentIds $policyAssignIds `
+                -ChainedMode:$hasLifecycleChain `
+                -Context $liveAzContext)
+        }
+    }
+    catch {
+        & $recordStepFailure 'D.2' $_.Exception.Message
+    }
 
-        # Step D.3: Chained lifecycleChain ONLY (never deallocate external SUTs or touch external LA in ExternalAttach)
-        if ($hasLifecycleChain) {
-            $teardownSteps.Add('D.3-sut-deallocate-and-kql')
+    # Step D.3: Chained lifecycleChain ONLY (never deallocate external SUTs or touch external LA in ExternalAttach)
+    if ($hasLifecycleChain) {
+        $teardownSteps.Add('D.3-sut-deallocate-and-kql')
+        try {
             if ($null -ne $SutDeallocator) {
-                [void](& $SutDeallocator @{
+                $deallocRes = & $SutDeallocator @{
                     batchId                    = $batchId
                     groupId                    = $GroupId
                     keepLogAnalyticsAlive      = $true
                     registeredResourceGroupIds = @($registeredRgs.ToArray())
-                })
-            }
-
-            if ($null -ne $KqlCollector) {
-                $kqlTables = @(
-                    'WVDConnections',
-                    'WVDConnectionNetworkData',
-                    'WVDConnectionGraphicsData',
-                    'WVDAgentHealthStatus',
-                    'WVDErrors',
-                    '_LogOperation',
-                    'Usage'
-                )
-                $kqlRaw = & $KqlCollector @{
-                    batchId                    = $batchId
-                    groupId                    = $GroupId
-                    tables                     = $kqlTables
-                    ingestionFlushTimeoutMin   = $IngestionFlushTimeoutMinutes
                 }
-                $kqlText = if ($kqlRaw -is [string]) { $kqlRaw } else { ConvertTo-RunnerCanonicalJson -InputObject $kqlRaw }
-                $kqlRedacted = Protect-RunnerRedactedText -Text $kqlText
-                $kqlBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($kqlRedacted)
-                [void](Test-RunnerRedactedBytes -Bytes $kqlBytes -ContextLabel 'step-d3-kql')
-                $kqlRedactedSha256 = Get-RunnerSha256Hex -Bytes $kqlBytes
-                if (-not [string]::IsNullOrWhiteSpace($resolvedRedactedDir)) {
-                    if (-not (Test-Path -LiteralPath $resolvedRedactedDir)) {
-                        [void](New-Item -ItemType Directory -Path $resolvedRedactedDir -Force)
-                    }
-                    $kqlOutPath = Join-Path $resolvedRedactedDir "kql-$batchId-$GroupId.redacted.json"
-                    [System.IO.File]::WriteAllBytes($kqlOutPath, $kqlBytes)
-                    $readBackSha = Get-RunnerSha256Hex -Path $kqlOutPath
-                    if ($readBackSha -ne $kqlRedactedSha256) {
-                        throw 'Step D.3 KQL redacted keep-copy read-back SHA-256 verification failed.'
-                    }
+                $deallocTs = Get-MapValue $deallocRes 'DeallocatedAtUtc' (Get-MapValue $deallocRes 'deallocatedAtUtc' $null)
+                if ($null -ne $deallocTs) {
+                    $deallocatedAtUtc = [DateTimeOffset]$deallocTs
+                }
+            }
+            elseif ($UseLiveAzureHandlers) {
+                $deallocRes = Invoke-AvdAzureSutDeallocate `
+                    -RegisteredResourceGroupIds @($registeredRgs.ToArray()) `
+                    -KeepLogAnalyticsAlive `
+                    -Context $liveAzContext
+                $deallocTs = Get-MapValue $deallocRes 'DeallocatedAtUtc' $null
+                if ($null -ne $deallocTs) {
+                    $deallocatedAtUtc = [DateTimeOffset]$deallocTs
                 }
             }
         }
+        catch {
+            & $recordStepFailure 'D.3-deallocate' $_.Exception.Message
+        }
 
-        # Step D.4: Delete avd-bm-batch-* (both ExternalAttach and chained modes)
-        $teardownSteps.Add('D.4-delete-batch-rg')
+        try {
+            $kqlTables = @(
+                'WVDConnections',
+                'WVDConnectionNetworkData',
+                'WVDConnectionGraphicsData',
+                'WVDAgentHealthStatus',
+                'WVDErrors',
+                '_LogOperation',
+                'Usage'
+            )
+            if ($null -ne $KqlCollector) {
+                $kqlRaw = & $KqlCollector @{
+                    batchId                  = $batchId
+                    groupId                  = $GroupId
+                    tables                   = $kqlTables
+                    ingestionFlushTimeoutMin = $IngestionFlushTimeoutMinutes
+                    workspaceResourceId      = $(if ($null -ne $handoffMeta) { Get-MapValue $handoffMeta 'logAnalyticsWorkspaceResourceId' $null } else { $null })
+                    deallocatedAtUtc         = $deallocatedAtUtc
+                }
+                $preComputedSha = [string](Get-MapValue $kqlRaw 'KqlRedactedSha256' (Get-MapValue $kqlRaw 'kqlRedactedSha256' ''))
+                $preComputedPath = [string](Get-MapValue $kqlRaw 'OutputPath' (Get-MapValue $kqlRaw 'outputPath' ''))
+                if ($preComputedSha -match '^[0-9a-f]{64}$' -and -not [string]::IsNullOrWhiteSpace($preComputedPath) -and (Test-Path -LiteralPath $preComputedPath -PathType Leaf)) {
+                    $kqlBytes = [System.IO.File]::ReadAllBytes($preComputedPath)
+                    [void](Test-RunnerRedactedBytes -Bytes $kqlBytes -ContextLabel 'step-d3-kql')
+                    $readBackSha = Get-RunnerSha256Hex -Bytes $kqlBytes
+                    if ($readBackSha -ne $preComputedSha) {
+                        throw 'Step D.3 KQL redacted keep-copy read-back SHA-256 verification failed.'
+                    }
+                    $kqlRedactedSha256 = $preComputedSha
+                }
+                else {
+                    $kqlText = if ($kqlRaw -is [string]) { $kqlRaw } else { ConvertTo-RunnerCanonicalJson -InputObject $kqlRaw }
+                    $kqlRedacted = Protect-RunnerRedactedText -Text $kqlText
+                    $kqlBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($kqlRedacted)
+                    [void](Test-RunnerRedactedBytes -Bytes $kqlBytes -ContextLabel 'step-d3-kql')
+                    $kqlRedactedSha256 = Get-RunnerSha256Hex -Bytes $kqlBytes
+                    if (-not [string]::IsNullOrWhiteSpace($resolvedRedactedDir)) {
+                        if (-not (Test-Path -LiteralPath $resolvedRedactedDir)) {
+                            [void](New-Item -ItemType Directory -Path $resolvedRedactedDir -Force)
+                        }
+                        $kqlOutPath = Join-Path $resolvedRedactedDir "kql-$batchId-$GroupId.redacted.json"
+                        [System.IO.File]::WriteAllBytes($kqlOutPath, $kqlBytes)
+                        $readBackSha = Get-RunnerSha256Hex -Path $kqlOutPath
+                        if ($readBackSha -ne $kqlRedactedSha256) {
+                            throw 'Step D.3 KQL redacted keep-copy read-back SHA-256 verification failed.'
+                        }
+                    }
+                }
+            }
+            elseif ($UseLiveAzureHandlers) {
+                $laWsId = if ($null -ne $handoffMeta) { [string](Get-MapValue $handoffMeta 'logAnalyticsWorkspaceResourceId' '') } else { '' }
+                if ([string]::IsNullOrWhiteSpace($laWsId)) {
+                    throw 'Step D.3 live KQL collection requires logAnalyticsWorkspaceResourceId from handoff.'
+                }
+                $kqlDir = if (-not [string]::IsNullOrWhiteSpace($resolvedRedactedDir)) { $resolvedRedactedDir } else { Join-Path $deployOutputDir 'kql-redacted' }
+                $kqlRes = Invoke-AvdAzureKqlCollect `
+                    -WorkspaceResourceId $laWsId `
+                    -DeallocatedAtUtc $deallocatedAtUtc `
+                    -IngestionFlushTimeoutMinutes $IngestionFlushTimeoutMinutes `
+                    -RedactedOutputDir $kqlDir `
+                    -BatchId $batchId `
+                    -GroupId $GroupId `
+                    -CloudProfile $cloudProfileName `
+                    -Context $liveAzContext
+                $liveKqlSha = [string](Get-MapValue $kqlRes 'KqlRedactedSha256' '')
+                $liveKqlPath = [string](Get-MapValue $kqlRes 'OutputPath' '')
+                if ($liveKqlSha -notmatch '^[0-9a-f]{64}$' -or [string]::IsNullOrWhiteSpace($liveKqlPath) -or -not (Test-Path -LiteralPath $liveKqlPath -PathType Leaf)) {
+                    throw 'Step D.3 live KQL collector did not return verified KqlRedactedSha256 and OutputPath.'
+                }
+                $readBackSha = Get-RunnerSha256Hex -Path $liveKqlPath
+                if ($readBackSha -ne $liveKqlSha) {
+                    throw 'Step D.3 live KQL keep-copy read-back SHA-256 mismatch.'
+                }
+                $kqlRedactedSha256 = $liveKqlSha
+            }
+        }
+        catch {
+            & $recordStepFailure 'D.3-kql' $_.Exception.Message
+        }
+    }
+
+    # Step D.4: Delete avd-bm-batch-* (both ExternalAttach and chained modes)
+    $teardownSteps.Add('D.4-delete-batch-rg')
+    try {
         if ($null -ne $TeardownExecutor) {
             [void](& $TeardownExecutor @{
                 scope                      = 'batch-rg'
@@ -517,10 +848,22 @@ finally {
                 registeredResourceGroupIds = @($registeredRgs.ToArray())
             })
         }
+        elseif ($UseLiveAzureHandlers) {
+            [void](Invoke-AvdAzureBatchRgTeardown `
+                -BatchId $batchId `
+                -BatchResourceGroupName "avd-bm-batch-$batchId" `
+                -SubscriptionId $targetSub `
+                -Context $liveAzContext)
+        }
+    }
+    catch {
+        & $recordStepFailure 'D.4' $_.Exception.Message
+    }
 
-        # Step D.5: Chained lifecycleChain ONLY (Invoke-FederalAvdDeploy.ps1 -Teardown with mandatory TenantId & ApprovedSubscriptions)
-        if ($hasLifecycleChain) {
-            $teardownSteps.Add('D.5-chained-sut-teardown')
+    # Step D.5: Chained lifecycleChain ONLY (Invoke-FederalAvdDeploy.ps1 -Teardown with mandatory TenantId & ApprovedSubscriptions)
+    if ($hasLifecycleChain) {
+        $teardownSteps.Add('D.5-chained-sut-teardown')
+        try {
             if ([string]::IsNullOrWhiteSpace($TenantId) -or @($ApprovedSubscriptions).Count -eq 0) {
                 throw 'Chained Step D.5 teardown requires mandatory -TenantId and -ApprovedSubscriptions.'
             }
@@ -529,41 +872,49 @@ finally {
                     scope                  = 'chained-sut'
                     batchId                = $batchId
                     groupId                = $GroupId
-                    resume                 = $checkpointPath
+                    resume                 = $deployCheckpointPath
                     tenantId               = $TenantId
                     approvedSubscriptions  = @($ApprovedSubscriptions)
                     teardown               = $true
                     execute                = $true
                     discardLastCopy        = $true
                     unattended             = $true
+                    outputPath             = $deployOutputDir
                     federalAvdDeployScript = $FederalAvdDeployScript
                 })
             }
             elseif (-not [string]::IsNullOrWhiteSpace($FederalAvdDeployScript) -and (Test-Path -LiteralPath $FederalAvdDeployScript -PathType Leaf)) {
-                $teardownParams = @{
+                if (-not (Test-Path -LiteralPath $deployOutputDir)) {
+                    [void](New-Item -ItemType Directory -Path $deployOutputDir -Force)
+                }
+                $teardownParams = [ordered]@{
                     Teardown              = $true
-                    Resume                = $checkpointPath
+                    Resume                = $deployCheckpointPath
                     TenantId              = $TenantId
-                    ApprovedSubscriptions = $ApprovedSubscriptions
+                    ApprovedSubscriptions = @($ApprovedSubscriptions)
                     Execute               = $true
                     DiscardLastCopy       = $true
                     Unattended            = $true
+                    OutputPath            = $deployOutputDir
                 }
-                if (-not [string]::IsNullOrWhiteSpace($FederalAvdPath)) {
-                    $teardownParams['FederalAvdPath'] = $FederalAvdPath
-                }
-                & $FederalAvdDeployScript @teardownParams
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Chained Step D.5 Invoke-FederalAvdDeploy.ps1 -Teardown exited with code $LASTEXITCODE."
+                $tdRc = Invoke-ChildPwshSplat -ScriptPath $FederalAvdDeployScript -Parameters $teardownParams
+                if ($tdRc -ne 0) {
+                    throw "Chained Step D.5 Invoke-FederalAvdDeploy.ps1 -Teardown exited with code $tdRc."
                 }
             }
             else {
                 throw 'Chained Step D.5 teardown requires TeardownExecutor or valid FederalAvdDeployScript.'
             }
         }
+        catch {
+            & $recordStepFailure 'D.5' $_.Exception.Message
+        }
+    }
 
-        # Step D.6: Post-teardown Resource Graph inventory diff
-        $teardownSteps.Add('D.6-resource-graph-diff')
+    # Step D.6: Post-teardown Resource Graph inventory diff
+    $teardownSteps.Add('D.6-resource-graph-diff')
+    try {
+        $diffRes = $null
         if ($null -ne $ResourceGraphDiffer) {
             $diffRes = & $ResourceGraphDiffer @{
                 batchId                    = $batchId
@@ -571,37 +922,46 @@ finally {
                 mode                       = $(if ($hasLifecycleChain) { 'chained' } else { 'external-attach' })
                 registeredResourceGroupIds = @($registeredRgs.ToArray())
             }
-            if ($diffRes -is [string]) {
-                $inventoryOutcome = $diffRes
+        }
+        elseif ($UseLiveAzureHandlers) {
+            $diffRes = Invoke-AvdAzureResourceGraphDiff `
+                -Phase 'PostRun' `
+                -SubscriptionIds @($diffSubs) `
+                -BatchId $batchId `
+                -BaselineSnapshot $preRunGraphBaseline `
+                -Context $liveAzContext
+        }
+
+        if ($diffRes -is [string]) {
+            $inventoryOutcome = $diffRes
+        }
+        elseif ($null -ne $diffRes) {
+            $hasLeftoversProp = (($diffRes -is [System.Collections.IDictionary] -and $diffRes.Contains('leftovers')) -or
+                ($null -ne $diffRes.PSObject.Properties['leftovers']))
+            $leftoverItems = @(Get-MapValue $diffRes 'leftovers' @())
+            $softDelItems = @(Get-MapValue $diffRes 'softDeletedLeftovers' @())
+            if ($leftoverItems.Count -gt 0 -or $softDelItems.Count -gt 0) {
+                $inventoryOutcome = 'leftovers'
             }
-            elseif ($null -ne $diffRes) {
-                $hasLeftoversProp = (($diffRes -is [System.Collections.IDictionary] -and $diffRes.Contains('leftovers')) -or
-                    ($null -ne $diffRes.PSObject.Properties['leftovers']))
-                $leftoverItems = @(Get-MapValue $diffRes 'leftovers' @())
-                if ($leftoverItems.Count -gt 0) {
-                    $inventoryOutcome = 'leftovers'
+            else {
+                $explicitOutcome = Get-MapValue $diffRes 'inventoryOutcome' (Get-MapValue $diffRes 'outcome' $null)
+                if (-not [string]::IsNullOrWhiteSpace([string]$explicitOutcome)) {
+                    $inventoryOutcome = [string]$explicitOutcome
+                }
+                elseif ($hasLeftoversProp) {
+                    $inventoryOutcome = 'clean'
                 }
                 else {
-                    $explicitOutcome = Get-MapValue $diffRes 'inventoryOutcome' (Get-MapValue $diffRes 'outcome' $null)
-                    if (-not [string]::IsNullOrWhiteSpace([string]$explicitOutcome)) {
-                        $inventoryOutcome = [string]$explicitOutcome
-                    }
-                    elseif ($hasLeftoversProp) {
-                        $inventoryOutcome = 'clean'
-                    }
-                    else {
-                        $inventoryOutcome = 'unknown'
-                    }
+                    $inventoryOutcome = 'unknown'
                 }
             }
-            if ($inventoryOutcome -notin @('clean', 'leftovers', 'unknown')) {
-                $inventoryOutcome = 'unknown'
-            }
+        }
+        if ($inventoryOutcome -notin @('clean', 'leftovers', 'unknown')) {
+            $inventoryOutcome = 'unknown'
         }
     }
     catch {
-        $runFailed = $true
-        $runErrorMsg = "$runErrorMsg; Teardown error: $($_.Exception.Message)".Trim('; ')
+        & $recordStepFailure 'D.6' $_.Exception.Message
     }
 }
 
@@ -637,6 +997,7 @@ $manifest['outcome'] = $outcome
 $manifest['exitCode'] = $finalExitCode
 $manifest['completedAtUtc'] = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $manifest['redactedArtifactSha256'] = $redactedArtifactSha256
+$manifest['kqlRedactedSha256'] = $kqlRedactedSha256
 $manifest['inventoryOutcome'] = $inventoryOutcome
 $manifest['logChunks'] = @($logChunksList.ToArray())
 

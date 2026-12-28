@@ -1746,16 +1746,6 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         throw 'SutEstimateUsd and EstimatedLogGb must be non-negative.'
     }
 
-    $itemsMap = if ($PriceData -is [System.Collections.IDictionary]) {
-        if ($PriceData.Contains('Items')) { $PriceData['Items'] } else { $PriceData }
-    }
-    elseif ($null -ne $PriceData.PSObject.Properties['Items']) {
-        $PriceData.Items
-    }
-    else {
-        throw 'Invalid PriceData supplied to Get-RunnerBatchCostEstimate.'
-    }
-
     $priceSource = if ($PriceData -is [System.Collections.IDictionary] -and $PriceData.Contains('PriceSource')) {
         [string]$PriceData['PriceSource']
     }
@@ -1776,18 +1766,103 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
     }
 
+    $isRegionPriceMap = $false
+    $singlePriceRegion = ''
+    $itemsMap = $null
+
+    if ($PriceData -is [System.Collections.IDictionary]) {
+        if ($PriceData.Contains('Items')) {
+            $itemsMap = $PriceData['Items']
+            if ($PriceData.Contains('Region')) {
+                $singlePriceRegion = [string]$PriceData['Region']
+            }
+        }
+        else {
+            $hasMeterLikeKeys = $false
+            $hasNestedRegionEntries = $false
+            foreach ($k in $PriceData.Keys) {
+                $ks = [string]$k
+                if ($ks.Contains(':')) {
+                    $hasMeterLikeKeys = $true
+                    break
+                }
+                $v = $PriceData[$k]
+                if ($v -is [System.Collections.IDictionary] -or ($null -ne $v -and $null -ne $v.PSObject.Properties['Items'])) {
+                    $hasNestedRegionEntries = $true
+                }
+            }
+            if (-not $hasMeterLikeKeys -and $hasNestedRegionEntries) {
+                $isRegionPriceMap = $true
+            }
+            else {
+                $itemsMap = $PriceData
+            }
+        }
+    }
+    elseif ($null -ne $PriceData.PSObject.Properties['Items']) {
+        $itemsMap = $PriceData.Items
+        if ($null -ne $PriceData.PSObject.Properties['Region']) {
+            $singlePriceRegion = [string]$PriceData.Region
+        }
+    }
+    else {
+        throw 'Invalid PriceData supplied to Get-RunnerBatchCostEstimate.'
+    }
+
+    $resolveItemsForRegion = {
+        param([string]$TargetRegion)
+        if ($isRegionPriceMap) {
+            $matchedKey = $null
+            foreach ($rk in $PriceData.Keys) {
+                if ([string]$rk -ieq $TargetRegion) {
+                    $matchedKey = $rk
+                    break
+                }
+            }
+            if ($null -eq $matchedKey) {
+                throw "PriceData does not contain pricing for group region '$TargetRegion' (fail-closed)."
+            }
+            $regEntry = $PriceData[$matchedKey]
+            if ($regEntry -is [System.Collections.IDictionary] -and $regEntry.Contains('Items')) {
+                if ($regEntry.Contains('Region') -and -not [string]::IsNullOrWhiteSpace([string]$regEntry['Region']) -and ([string]$regEntry['Region'] -ine $TargetRegion)) {
+                    throw "PriceData entry region '$($regEntry['Region'])' mismatches group region '$TargetRegion' (fail-closed)."
+                }
+                return $regEntry['Items']
+            }
+            elseif ($null -ne $regEntry -and $null -ne $regEntry.PSObject.Properties['Items']) {
+                if ($null -ne $regEntry.PSObject.Properties['Region'] -and -not [string]::IsNullOrWhiteSpace([string]$regEntry.Region) -and ([string]$regEntry.Region -ine $TargetRegion)) {
+                    throw "PriceData entry region '$($regEntry.Region)' mismatches group region '$TargetRegion' (fail-closed)."
+                }
+                return $regEntry.Items
+            }
+            elseif ($regEntry -is [System.Collections.IDictionary]) {
+                return $regEntry
+            }
+            throw "Invalid region PriceData entry for '$TargetRegion'."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($singlePriceRegion) -and ($singlePriceRegion -ine $TargetRegion)) {
+            throw "Group region '$TargetRegion' does not match PriceData region '$singlePriceRegion' (fail-closed)."
+        }
+        return $itemsMap
+    }
+
     $getMeter = {
-        param([string]$MeterKey)
-        if (-not $itemsMap.Contains($MeterKey)) {
+        param([string]$MeterKey, [string]$TargetRegion = '', $RegionItems = $null)
+        $mapToUse = if ($null -ne $RegionItems) { $RegionItems } else { $itemsMap }
+        if ($null -eq $mapToUse -or -not $mapToUse.Contains($MeterKey)) {
             throw "Unknown or unpriced meter '$MeterKey' (fail-closed)."
         }
-        $entry = $itemsMap[$MeterKey]
+        $entry = $mapToUse[$MeterKey]
         if ($entry -is [System.Collections.IDictionary]) {
+            $entryRegion = if ($entry.Contains('region')) { [string]$entry['region'] } else { 'Global' }
+            if (-not [string]::IsNullOrWhiteSpace($TargetRegion) -and -not [string]::IsNullOrWhiteSpace($entryRegion) -and ($entryRegion -ine 'Global') -and ($entryRegion -ine $TargetRegion)) {
+                throw "Meter '$MeterKey' region '$entryRegion' does not match group region '$TargetRegion' (fail-closed)."
+            }
             return [pscustomobject]@{
                 MeterKey    = $MeterKey
                 Unit        = [string]$entry['unit']
                 RetailPrice = ConvertTo-RunnerDecimalInternal $entry['retailPrice']
-                Region      = if ($entry.Contains('region')) { [string]$entry['region'] } else { 'Global' }
+                Region      = $entryRegion
                 Source      = if ($entry.Contains('source')) { [string]$entry['source'] } else { $priceSource }
             }
         }
@@ -1801,6 +1876,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
     }
 
     $execMode = [string]$BatchConfig['executionMode']
+    $hasLifecycleChain = ($BatchConfig.Contains('lifecycleChain') -and $null -ne $BatchConfig['lifecycleChain'])
     $groups = @($BatchConfig['groups'])
     if ($groups.Count -eq 0) {
         throw 'BatchConfig must contain at least one group.'
@@ -1817,9 +1893,11 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
     $totalDriverVms = [decimal]0
     $totalSidecarVms = [decimal]0
     $firstRegion = [string]$groups[0]['region']
+    $firstRegionItems = & $resolveItemsForRegion $firstRegion
 
     foreach ($g in $groups) {
         $region = [string]$g['region']
+        $regItems = & $resolveItemsForRegion $region
         $sched = Get-RunnerCascadeSchedule -EstimatedHours ([double]$g['estimatedHours'])
         $plannedHours = ConvertTo-RunnerDecimalInternal $sched.PlannedCeilingHours
         $totalPlannedHours += $plannedHours
@@ -1829,7 +1907,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         $driverCount = ConvertTo-RunnerDecimalInternal $tp['driverCount']
         $totalDriverVms += $driverCount
 
-        $drvVmMeter = & $getMeter "vm:$driverSku"
+        $drvVmMeter = & $getMeter "vm:$driverSku" $region $regItems
         $drvVmSub = [Math]::Round($driverCount * $plannedHours * $drvVmMeter.RetailPrice, 4)
         $driverFleetRaw += $drvVmSub
         $lines.Add([ordered]@{
@@ -1844,7 +1922,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $drvVmMeter.Source
         })
 
-        $p10Meter = & $getMeter 'disk:P10_LRS'
+        $p10Meter = & $getMeter 'disk:P10_LRS' $region $regItems
         $p10Hourly = $p10Meter.RetailPrice / [decimal]744
         $p10Sub = [Math]::Round($driverCount * $plannedHours * $p10Hourly, 4)
         $driverFleetRaw += $p10Sub
@@ -1869,7 +1947,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             else {
                 'Standard_B2s'
             }
-            $scVmMeter = & $getMeter "vm:$sidecarSku"
+            $scVmMeter = & $getMeter "vm:$sidecarSku" $region $regItems
             $sidecarHourly = $scVmMeter.RetailPrice
             $scVmSub = [Math]::Round($plannedHours * $scVmMeter.RetailPrice, 4)
             $sidecarRaw += $scVmSub
@@ -1885,7 +1963,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
                 source      = $scVmMeter.Source
             })
 
-            $e10Meter = & $getMeter 'disk:E10_LRS'
+            $e10Meter = & $getMeter 'disk:E10_LRS' $region $regItems
             $e10Hourly = $e10Meter.RetailPrice / [decimal]744
             $e10Sub = [Math]::Round($plannedHours * $e10Hourly, 4)
             $sidecarRaw += $e10Sub
@@ -1904,8 +1982,8 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
 
         $aciHourly = [decimal]0
         if ($execMode -ceq 'detached-aci') {
-            $aciCpuMeter = & $getMeter 'aci:vCpuHour'
-            $aciMemMeter = & $getMeter 'aci:MemoryGiBHour'
+            $aciCpuMeter = & $getMeter 'aci:vCpuHour' $region $regItems
+            $aciMemMeter = & $getMeter 'aci:MemoryGiBHour' $region $regItems
             $aciHourly = $aciCpuMeter.RetailPrice + ([decimal]2 * $aciMemMeter.RetailPrice)
             $aciCpuSub = [Math]::Round($plannedHours * $aciCpuMeter.RetailPrice, 4)
             $aciMemSub = [Math]::Round(([decimal]2 * $plannedHours) * $aciMemMeter.RetailPrice, 4)
@@ -1949,8 +2027,11 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
     }
 
     # DetachedAci-only networking, registry, and automation meters
+    $natMeter = $null
+    $peMeter = $null
+    $peCount = [decimal]2
     if ($execMode -ceq 'detached-aci') {
-        $natMeter = & $getMeter 'natGateway:Standard'
+        $natMeter = & $getMeter 'natGateway:Standard' $firstRegion $firstRegionItems
         $natSub = [Math]::Round($totalPlannedHours * $natMeter.RetailPrice, 4)
         $networkingRaw += $natSub
         $lines.Add([ordered]@{
@@ -1965,8 +2046,8 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $natMeter.Source
         })
 
-        $natDataMeter = & $getMeter 'natGateway:DataProcessed'
-        $natDataGb = [decimal](2 * $groups.Count)
+        $natDataMeter = & $getMeter 'natGateway:DataProcessed' $firstRegion $firstRegionItems
+        $natDataGb = if ($hasLifecycleChain) { [decimal](4 * $groups.Count) } else { [decimal](2 * $groups.Count) }
         $natDataSub = [Math]::Round($natDataGb * $natDataMeter.RetailPrice, 4)
         $networkingRaw += $natDataSub
         $lines.Add([ordered]@{
@@ -1981,14 +2062,15 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $natDataMeter.Source
         })
 
-        $peMeter = & $getMeter 'privateEndpoint:Standard'
-        $peSub = [Math]::Round(([decimal]2 * $totalPlannedHours) * $peMeter.RetailPrice, 4)
+        $peMeter = & $getMeter 'privateEndpoint:Standard' $firstRegion $firstRegionItems
+        $peCount = if ($hasLifecycleChain) { [decimal]4 } else { [decimal]2 }
+        $peSub = [Math]::Round(($peCount * $totalPlannedHours) * $peMeter.RetailPrice, 4)
         $networkingRaw += $peSub
         $lines.Add([ordered]@{
             meterKey    = $peMeter.MeterKey
             category    = 'networking-registry'
             region      = $peMeter.Region
-            quantity    = 2
+            quantity    = [double]$peCount
             hours       = [double]$totalPlannedHours
             unit        = $peMeter.Unit
             unitPrice   = [double]$peMeter.RetailPrice
@@ -1996,8 +2078,8 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $peMeter.Source
         })
 
-        $peDataMeter = & $getMeter 'privateEndpoint:DataProcessed'
-        $peDataGb = [decimal](1 * $groups.Count)
+        $peDataMeter = & $getMeter 'privateEndpoint:DataProcessed' $firstRegion $firstRegionItems
+        $peDataGb = if ($hasLifecycleChain) { [decimal](2 * $groups.Count) } else { [decimal](1 * $groups.Count) }
         $peDataSub = [Math]::Round($peDataGb * $peDataMeter.RetailPrice, 4)
         $networkingRaw += $peDataSub
         $lines.Add([ordered]@{
@@ -2012,7 +2094,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $peDataMeter.Source
         })
 
-        $dnsZoneMeter = & $getMeter 'privateDnsZone:Zone'
+        $dnsZoneMeter = & $getMeter 'privateDnsZone:Zone' $firstRegion $firstRegionItems
         $dnsZoneSub = [Math]::Round(([Math]::Max([decimal]1, $totalPlannedHours / [decimal]24) / [decimal]31) * $dnsZoneMeter.RetailPrice, 4)
         $networkingRaw += $dnsZoneSub
         $lines.Add([ordered]@{
@@ -2027,7 +2109,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $dnsZoneMeter.Source
         })
 
-        $dnsQueryMeter = & $getMeter 'privateDns:Queries'
+        $dnsQueryMeter = & $getMeter 'privateDns:Queries' $firstRegion $firstRegionItems
         $dnsQueryM = [decimal]0.1 * [decimal]$groups.Count
         $dnsQuerySub = [Math]::Round($dnsQueryM * $dnsQueryMeter.RetailPrice, 4)
         $networkingRaw += $dnsQuerySub
@@ -2043,7 +2125,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $dnsQueryMeter.Source
         })
 
-        $acrDailyMeter = & $getMeter 'acr:StandardDaily'
+        $acrDailyMeter = & $getMeter 'acr:StandardDaily' $firstRegion $firstRegionItems
         $acrDays = [decimal][Math]::Max(1, [Math]::Ceiling([double]$totalPlannedHours / 24.0))
         $acrDailySub = [Math]::Round($acrDays * $acrDailyMeter.RetailPrice, 4)
         $networkingRaw += $acrDailySub
@@ -2059,7 +2141,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $acrDailyMeter.Source
         })
 
-        $acrXferMeter = & $getMeter 'acr:DataTransferGb'
+        $acrXferMeter = & $getMeter 'acr:DataTransferGb' $firstRegion $firstRegionItems
         $acrGb = [decimal](1 * $groups.Count)
         $acrXferSub = [Math]::Round($acrGb * $acrXferMeter.RetailPrice, 4)
         $networkingRaw += $acrXferSub
@@ -2075,7 +2157,7 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
             source      = $acrXferMeter.Source
         })
 
-        $autoMeter = & $getMeter 'automation:JobMinuteOverage'
+        $autoMeter = & $getMeter 'automation:JobMinuteOverage' $firstRegion $firstRegionItems
         $autoMins = [decimal](10 * $groups.Count)
         $autoSub = [Math]::Round($autoMins * $autoMeter.RetailPrice, 4)
         $automationGuardRaw += $autoSub
@@ -2092,24 +2174,28 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         })
     }
 
-    $guardStorageMeter = & $getMeter 'storage:StandardLrsGbMonth'
-    $guardGb = [decimal]10
-    $guardStorageSub = [Math]::Round($guardGb * ($totalPlannedHours / [decimal]744) * $guardStorageMeter.RetailPrice, 4)
+    # Guard Storage priced for 30d soft-delete/versioning overhead + 90d lifecycle retention horizon
+    $guardStorageMeter = & $getMeter 'storage:StandardLrsGbMonth' $firstRegion $firstRegionItems
+    $guardBaseGb = if ($hasLifecycleChain) { [decimal]12 } else { [decimal]10 }
+    $guardSoftDeleteGb = [decimal]2
+    $guardGb = $guardBaseGb + $guardSoftDeleteGb
+    $guardRetentionHours = [Math]::Max($totalPlannedHours, [decimal]2160)
+    $guardStorageSub = [Math]::Round($guardGb * ($guardRetentionHours / [decimal]744) * $guardStorageMeter.RetailPrice, 4)
     $automationGuardRaw += $guardStorageSub
     $lines.Add([ordered]@{
         meterKey    = $guardStorageMeter.MeterKey
         category    = 'automation-guard'
         region      = $firstRegion
         quantity    = [double]$guardGb
-        hours       = [double]$totalPlannedHours
+        hours       = [double]$guardRetentionHours
         unit        = $guardStorageMeter.Unit
         unitPrice   = [double]$guardStorageMeter.RetailPrice
         subtotalUsd = [double][Math]::Round($guardStorageSub, 2)
         source      = $guardStorageMeter.Source
     })
 
-    $blobOpsMeter = & $getMeter 'storage:BlobWriteOps10k'
-    $blobOpsQty = [decimal](2 * $groups.Count)
+    $blobOpsMeter = & $getMeter 'storage:BlobWriteOps10k' $firstRegion $firstRegionItems
+    $blobOpsQty = if ($hasLifecycleChain) { [decimal](3 * $groups.Count) } else { [decimal](2 * $groups.Count) }
     $blobOpsSub = [Math]::Round($blobOpsQty * $blobOpsMeter.RetailPrice, 4)
     $automationGuardRaw += $blobOpsSub
     $lines.Add([ordered]@{
@@ -2124,8 +2210,8 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         source      = $blobOpsMeter.Source
     })
 
-    # Monitoring ingestion + preserve-and-alert standing disk contingency
-    $laMeter = & $getMeter 'logAnalytics:PerGB2018'
+    # Monitoring ingestion + preserve-and-alert standing disk/resource contingency (72h)
+    $laMeter = & $getMeter 'logAnalytics:PerGB2018' $firstRegion $firstRegionItems
     $laSub = [Math]::Round($EstimatedLogGb * $laMeter.RetailPrice, 4)
     $monitoringOverrunRaw += $laSub
     $lines.Add([ordered]@{
@@ -2140,12 +2226,19 @@ Estimated Log Analytics ingestion volume in GB (defaults to 1.55 GB).
         source      = $laMeter.Source
     })
 
-    $p10Base = & $getMeter 'disk:P10_LRS'
+    $p10Base = & $getMeter 'disk:P10_LRS' $firstRegion $firstRegionItems
     $contingencyRatio = [decimal]72 / [decimal]744
     $preserveContingency = ($totalDriverVms * $p10Base.RetailPrice * $contingencyRatio) + ($guardGb * $guardStorageMeter.RetailPrice * $contingencyRatio)
     if ($totalSidecarVms -gt 0) {
-        $e10Base = & $getMeter 'disk:E10_LRS'
+        $e10Base = & $getMeter 'disk:E10_LRS' $firstRegion $firstRegionItems
         $preserveContingency += ($totalSidecarVms * $e10Base.RetailPrice * $contingencyRatio)
+    }
+    if ($hasLifecycleChain) {
+        $chainedSutDisks = [decimal]3
+        $preserveContingency += ($chainedSutDisks * $p10Base.RetailPrice * $contingencyRatio)
+        if ($execMode -ceq 'detached-aci' -and $null -ne $natMeter -and $null -ne $peMeter) {
+            $preserveContingency += ([decimal]72 * ($natMeter.RetailPrice + ($peCount * $peMeter.RetailPrice)))
+        }
     }
     $monitoringOverrunRaw += $preserveContingency
 
@@ -3633,6 +3726,215 @@ Optional profile identifier to test against the pinned C25 profile.id enum.
     }
 }
 
+function Resolve-RunnerHandoffMetadata {
+
+<#
+.SYNOPSIS
+Validates and normalizes both federalavd-handoff/v1 and avd-federalavd-handoff/v1 handoff contracts.
+
+.DESCRIPTION
+Fails closed on unsupported schemas or invalid ARM IDs. For federalavd-handoff/v1,
+requires exportMode == 'local-attach', real ARM resource IDs in outputs.hostPoolResourceId,
+outputs.hostResourceGroupId, and outputs.createdResourceGroups, maps path to
+hostPoolManagement ('automated' -> 'automated', 'standard'|'poc' -> 'standard'), and
+extracts optional outputs.logAnalyticsWorkspaceResourceId. For avd-federalavd-handoff/v1,
+validates against contracts/federalavd-handoff.schema.json unless -RequireLocalAttach is set.
+
+.PARAMETER Handoff
+Parsed handoff dictionary read from federalavd-handoff-local-attach.json or a handoff file.
+
+.PARAMETER ContractRoot
+Optional repository root directory containing contracts/federalavd-handoff.schema.json.
+
+.PARAMETER RepoRoot
+Optional repository root directory alias used when ContractRoot is omitted.
+
+.PARAMETER RequireLocalAttach
+Require a local-attach federalavd-handoff/v1 payload with real ARM IDs and fail closed on metadata-only handoffs.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Handoff,
+
+        [string]$ContractRoot = '',
+
+        [string]$RepoRoot = '',
+
+        [switch]$RequireLocalAttach
+    )
+
+    $root = if (-not [string]::IsNullOrWhiteSpace($ContractRoot)) {
+        Get-RunnerRepoRootInternal -RepoRoot $ContractRoot
+    }
+    else {
+        Get-RunnerRepoRootInternal -RepoRoot $RepoRoot
+    }
+
+    $schemaName = if ($Handoff.Contains('schema')) { [string]$Handoff['schema'] } else { '' }
+    $rxOpts = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $armRgRx = [regex]::new('\A/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9._()-]{1,90}\z', $rxOpts, $script:RegexTimeout)
+    $armResRx = [regex]::new('\A/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/[^\s]+\z', $rxOpts, $script:RegexTimeout)
+    $sha40Rx = [regex]::new('\A[0-9a-f]{40}\z', $rxOpts, $script:RegexTimeout)
+
+    if ($schemaName -ceq 'federalavd-handoff/v1') {
+        $exportMode = if ($Handoff.Contains('exportMode')) { [string]$Handoff['exportMode'] } else { '' }
+        if ($exportMode -cne 'local-attach') {
+            throw "federalavd-handoff/v1 requires exportMode 'local-attach' (got '$exportMode')."
+        }
+
+        $pathVal = if ($Handoff.Contains('path')) { [string]$Handoff['path'] } else { '' }
+        $hpMgmt = switch ($pathVal) {
+            'automated' { 'automated' }
+            'standard' { 'standard' }
+            'poc' { 'standard' }
+            default { throw "Unsupported federalavd-handoff/v1 path '$pathVal'." }
+        }
+
+        $fedRef = if ($Handoff.Contains('federalAvdRef')) { [string]$Handoff['federalAvdRef'] } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($fedRef) -and -not $sha40Rx.IsMatch($fedRef)) {
+            throw "Invalid federalAvdRef '$fedRef' in federalavd-handoff/v1."
+        }
+
+        if (-not $Handoff.Contains('outputs') -or $Handoff['outputs'] -isnot [System.Collections.IDictionary]) {
+            throw 'federalavd-handoff/v1 is missing outputs object.'
+        }
+        $outputs = $Handoff['outputs']
+
+        $hpResId = if ($outputs.Contains('hostPoolResourceId')) { [string]$outputs['hostPoolResourceId'] } else { '' }
+        if (-not $armResRx.IsMatch($hpResId)) {
+            throw "federalavd-handoff/v1 outputs.hostPoolResourceId must be a real ARM resource ID (got '$hpResId')."
+        }
+
+        $hostRgId = if ($outputs.Contains('hostResourceGroupId')) { [string]$outputs['hostResourceGroupId'] } else { '' }
+        if (-not $armRgRx.IsMatch($hostRgId)) {
+            throw "federalavd-handoff/v1 outputs.hostResourceGroupId must be a real ARM resource group ID (got '$hostRgId')."
+        }
+
+        if (-not $outputs.Contains('createdResourceGroups') -or $outputs['createdResourceGroups'] -isnot [System.Collections.IList] -or @($outputs['createdResourceGroups']).Count -eq 0) {
+            throw 'federalavd-handoff/v1 outputs.createdResourceGroups must be a non-empty array of ARM resource group IDs.'
+        }
+        $createdRgs = [System.Collections.Generic.List[string]]::new()
+        foreach ($rgEntry in @($outputs['createdResourceGroups'])) {
+            $rgStr = [string]$rgEntry
+            if (-not $armRgRx.IsMatch($rgStr)) {
+                throw "federalavd-handoff/v1 outputs.createdResourceGroups contains invalid ARM resource group ID '$rgStr'."
+            }
+            if (-not $createdRgs.Contains($rgStr)) {
+                $createdRgs.Add($rgStr)
+            }
+        }
+
+        $laResId = $null
+        if ($outputs.Contains('logAnalyticsWorkspaceResourceId') -and -not [string]::IsNullOrWhiteSpace([string]$outputs['logAnalyticsWorkspaceResourceId'])) {
+            $laCandidate = [string]$outputs['logAnalyticsWorkspaceResourceId']
+            if (-not $armResRx.IsMatch($laCandidate)) {
+                throw "federalavd-handoff/v1 outputs.logAnalyticsWorkspaceResourceId must be a valid ARM resource ID (got '$laCandidate')."
+            }
+            $laResId = $laCandidate
+        }
+
+        $wsResId = if ($outputs.Contains('workspaceResourceId') -and -not [string]::IsNullOrWhiteSpace([string]$outputs['workspaceResourceId'])) {
+            $wsCand = [string]$outputs['workspaceResourceId']
+            if (-not $armResRx.IsMatch($wsCand)) { throw "Invalid outputs.workspaceResourceId '$wsCand'." }
+            $wsCand
+        }
+        else { $null }
+
+        $vnetResId = if ($outputs.Contains('vnetResourceId') -and -not [string]::IsNullOrWhiteSpace([string]$outputs['vnetResourceId'])) {
+            $vnCand = [string]$outputs['vnetResourceId']
+            if (-not $armResRx.IsMatch($vnCand)) { throw "Invalid outputs.vnetResourceId '$vnCand'." }
+            $vnCand
+        }
+        else { $null }
+
+        $subIds = if ($outputs.Contains('subscriptionIds') -and $outputs['subscriptionIds'] -is [System.Collections.IList]) {
+            @($outputs['subscriptionIds'] | ForEach-Object { [string]$_ })
+        }
+        else { @() }
+        $subnetIds = if ($outputs.Contains('subnetResourceIds') -and $outputs['subnetResourceIds'] -is [System.Collections.IList]) {
+            @($outputs['subnetResourceIds'] | ForEach-Object { [string]$_ })
+        }
+        else { @() }
+        $policyAssignIds = if ($outputs.Contains('policyAssignmentIds') -and $outputs['policyAssignmentIds'] -is [System.Collections.IList]) {
+            @($outputs['policyAssignmentIds'] | ForEach-Object { [string]$_ })
+        }
+        else { @() }
+        $policyDefIds = if ($outputs.Contains('policyDefinitionIds') -and $outputs['policyDefinitionIds'] -is [System.Collections.IList]) {
+            @($outputs['policyDefinitionIds'] | ForEach-Object { [string]$_ })
+        }
+        else { @() }
+        $roleAssignIds = if ($outputs.Contains('roleAssignmentIds') -and $outputs['roleAssignmentIds'] -is [System.Collections.IList]) {
+            @($outputs['roleAssignmentIds'] | ForEach-Object { [string]$_ })
+        }
+        else { @() }
+
+        $normalized = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        $normalized['schema'] = 'federalavd-handoff/v1'
+        $normalized['exportMode'] = 'local-attach'
+        $normalized['path'] = $pathVal
+        $normalized['hostPoolManagement'] = $hpMgmt
+        $normalized['cloud'] = if ($Handoff.Contains('cloud')) { [string]$Handoff['cloud'] } else { '' }
+        $normalized['identitySolution'] = if ($Handoff.Contains('identitySolution')) { [string]$Handoff['identitySolution'] } else { '' }
+        $normalized['isLab'] = if ($Handoff.Contains('isLab')) { [bool]$Handoff['isLab'] } else { $false }
+        $normalized['externalAttachEligible'] = if ($Handoff.Contains('externalAttachEligible')) { [bool]$Handoff['externalAttachEligible'] } else { $false }
+        $normalized['automatedHostPool'] = if ($Handoff.Contains('automatedHostPool')) { [bool]$Handoff['automatedHostPool'] } else { ($hpMgmt -ceq 'automated') }
+        $normalized['federalAvdRef'] = $fedRef
+        $normalized['hostPoolResourceId'] = $hpResId
+        $normalized['hostResourceGroupId'] = $hostRgId
+        $normalized['createdResourceGroups'] = @($createdRgs.ToArray())
+        $normalized['logAnalyticsWorkspaceResourceId'] = $laResId
+        $normalized['subscriptionIds'] = $subIds
+        $normalized['workspaceResourceId'] = $wsResId
+        $normalized['vnetResourceId'] = $vnetResId
+        $normalized['subnetResourceIds'] = $subnetIds
+        $normalized['labRunId'] = if ($outputs.Contains('labRunId')) { [string]$outputs['labRunId'] } else { '' }
+        $normalized['policyAssignmentIds'] = $policyAssignIds
+        $normalized['policyDefinitionIds'] = $policyDefIds
+        $normalized['roleAssignmentIds'] = $roleAssignIds
+        $normalized['raw'] = Copy-RunnerJsonValueInternal -Value $Handoff
+        return $normalized
+    }
+    elseif ($schemaName -ceq 'avd-federalavd-handoff/v1') {
+        if ($RequireLocalAttach) {
+            throw 'avd-federalavd-handoff/v1 is a metadata-only handoff and does not satisfy -RequireLocalAttach.'
+        }
+        $schemaPath = Join-Path $root 'contracts/federalavd-handoff.schema.json'
+        $handoffSchema = Read-RunnerJsonSafe -Path $schemaPath
+        [void](Test-RunnerJsonSchema -Data $Handoff -Schema $handoffSchema -RootSchema $handoffSchema -ThrowOnError)
+
+        $hpMgmt = [string]$Handoff['hostPoolManagement']
+        $normalized = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        $normalized['schema'] = 'avd-federalavd-handoff/v1'
+        $normalized['exportMode'] = 'metadata-only'
+        $normalized['path'] = $null
+        $normalized['hostPoolManagement'] = $hpMgmt
+        $normalized['cloud'] = [string]$Handoff['cloud']
+        $normalized['identitySolution'] = [string]$Handoff['identitySolution']
+        $normalized['isLab'] = $null
+        $normalized['externalAttachEligible'] = $null
+        $normalized['automatedHostPool'] = ($hpMgmt -ceq 'automated')
+        $normalized['federalAvdRef'] = ''
+        $normalized['hostPoolResourceId'] = $null
+        $normalized['hostResourceGroupId'] = $null
+        $normalized['createdResourceGroups'] = @()
+        $normalized['logAnalyticsWorkspaceResourceId'] = $null
+        $normalized['subscriptionIds'] = @()
+        $normalized['workspaceResourceId'] = $null
+        $normalized['vnetResourceId'] = $null
+        $normalized['subnetResourceIds'] = @()
+        $normalized['labRunId'] = ''
+        $normalized['policyAssignmentIds'] = @()
+        $normalized['policyDefinitionIds'] = @()
+        $normalized['roleAssignmentIds'] = @()
+        $normalized['raw'] = Copy-RunnerJsonValueInternal -Value $Handoff
+        return $normalized
+    }
+    else {
+        throw "Unsupported handoff schema '$schemaName' (expected 'federalavd-handoff/v1' or 'avd-federalavd-handoff/v1')."
+    }
+}
+
 #endregion
 
 Export-ModuleMember -Function @(
@@ -3653,5 +3955,6 @@ Export-ModuleMember -Function @(
     'Get-RunnerCloudProfile',
     'Test-RunnerAssignableRolePolicy',
     'New-RunnerEucBenchmarkRunBundle',
-    'Test-RunnerC25PinGate'
+    'Test-RunnerC25PinGate',
+    'Resolve-RunnerHandoffMetadata'
 )

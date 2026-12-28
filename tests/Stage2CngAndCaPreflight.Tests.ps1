@@ -676,20 +676,20 @@ Describe '1. CNG KSP Keystore & Non-PKCS12 Runtime Loading' {
                 -ImdsTokenFetcher { return 'mock-mi-token' } -HttpRequester $kv.Requester
 
             Test-Path -LiteralPath (Join-Path $secHost 'sut.cng.json') -PathType Leaf | Should -BeTrue
-            $purgeRes = & $script:HostEnrollScript -Action Purge -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-01' `
+            $purgeRes = & $script:HostEnrollScript -Purge -BatchId 'b20261227-0100' -HostId 'sut-01' `
                 -SecretsRoot $secHost -KeyStorageMode 'CngMachineKey' -CngKeyOperator $cng.Operator
             $purgeRes.Purged | Should -BeTrue
             $cng.Keys.Count | Should -Be 0
             Test-Path -LiteralPath (Join-Path $secHost 'sut.cng.json') | Should -BeFalse
 
-            # Reject invalid schema in <role>.cng.json on -Action Purge
+            # Reject invalid schema in <role>.cng.json on -Purge
             $secBadSchema = Join-Path $TestDrive 'cng-purge-bad-schema'
             New-Item -ItemType Directory -Path $secBadSchema -Force | Out-Null
             $badSchemaMeta = Join-Path $secBadSchema 'sut.cng.json'
             '{"schema":"bad-schema/v0","keyName":"avdbm-b20261227-0100-sut-sut-01","provider":"Microsoft Software Key Storage Provider","thumbprint":"0000000000000000000000000000000000000000","role":"sut","batchId":"b20261227-0100"}' |
                 Set-Content -LiteralPath $badSchemaMeta -Encoding utf8
             $errBadSchema = {
-                & $script:HostEnrollScript -Action Purge -BatchId 'b20261227-0100' -KeyVaultName 'kv-bm-test' -HostId 'sut-01' `
+                & $script:HostEnrollScript -Purge -BatchId 'b20261227-0100' -HostId 'sut-01' `
                     -SecretsRoot $secBadSchema -KeyStorageMode 'CngMachineKey' -CngKeyOperator $cng.Operator
             } | Should -Throw -PassThru
             $errBadSchema.Exception.Message | Should -Match 'schema'

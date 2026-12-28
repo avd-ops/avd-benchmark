@@ -948,18 +948,163 @@ Describe '5. FederalAVD Guest Packaging & Automated Pool VM App' {
         }
 
         $vmAppOutDir = Join-Path $TestDrive 'vmapp-commercial'
-        $pkg = & $vmAppScript -Cloud 'commercial' -OutputPath $vmAppOutDir
+        $pkg = & $vmAppScript -Cloud 'commercial' -OutputPath $vmAppOutDir `
+            -BatchId 'b20261228-0900' -KeyVaultName 'kv-bm-test' `
+            -TargetRegions @('eastus2', 'centralus') `
+            -GalleryResourceId '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-avd-images/providers/Microsoft.Compute/galleries/gal_avd_images' `
+            -ImageVersion '26100.1.250101'
         Test-Path -LiteralPath $pkg.PackageZipPath -PathType Leaf | Should -BeTrue
         Test-Path -LiteralPath $pkg.VmApplicationMetadataPath -PathType Leaf | Should -BeTrue
         Test-Path -LiteralPath $pkg.SessionHostConfigurationPath -PathType Leaf | Should -BeTrue
+        Test-Path -LiteralPath $pkg.VmApplicationsManifestPath -PathType Leaf | Should -BeTrue
+        Test-Path -LiteralPath $pkg.SessionHostVmApplicationsSnippetPath -PathType Leaf | Should -BeTrue
 
         $shCfgText = Get-Content -LiteralPath $pkg.SessionHostConfigurationPath -Raw
         $shCfgText | Should -Match '\[verify in cloud\]'
         $shCfgText | Should -Not -Match 'Invoke-AzVMRunCommand|az vm run-command'
 
+        # Verify Publish-VMApplications.ps1 manifest schema compatibility
+        $pubManifest = Get-Content -LiteralPath $pkg.VmApplicationsManifestPath -Raw | ConvertFrom-Json -AsHashtable
+        $pubManifest['applications'].Count | Should -Be 1
+        $appEntry = $pubManifest['applications'][0]
+        $appEntry['name'] | Should -Be 'AvdBenchmarkGuest'
+        $appEntry['version'] | Should -Be '1.0.0'
+        $appEntry['packageBlob'] | Should -Be 'vmapp/AvdBenchmarkGuest-1.0.0.zip'
+        $appEntry['packageFileName'] | Should -Be 'AvdBenchmarkGuest-1.0.0.zip'
+        $appEntry['supportedOSType'] | Should -Be 'Windows'
+        $appEntry['install'].Length | Should -BeLessOrEqual 4096
+        $appEntry['remove'].Length | Should -BeLessOrEqual 4096
+        $appEntry['install'] | Should -Match 'ErrorActionPreference'
+        $appEntry['install'] | Should -Match 'LASTEXITCODE'
+        $appEntry['remove'] | Should -Match 'Set-Location -LiteralPath \$env:TEMP'
+        $appEntry['remove'] | Should -Match '-Action Uninstall'
+        $appEntry['targetRegions'].Count | Should -Be 2
+        $appEntry['targetRegions'][0]['storageAccountType'] | Should -Be 'Standard_LRS'
+        $appEntry['targetRegions'][0]['regionalReplicaCount'] | Should -Be 1
+
+        # Verify strict SemVer sessionHostVmApplications.snippet.json (no /versions/latest)
+        $snippet = Get-Content -LiteralPath $pkg.SessionHostVmApplicationsSnippetPath -Raw | ConvertFrom-Json -AsHashtable
+        $snippet['sessionHostVmApplications'].Count | Should -Be 1
+        $pkgRef = [string]$snippet['sessionHostVmApplications'][0]['packageReferenceId']
+        $pkgRef | Should -Match '/versions/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+        $pkgRef | Should -Not -Match '/versions/latest'
+        $snippet['sessionHostVmApplications'][0]['order'] | Should -Be 1
+        $snippet['sessionHostVmApplications'][0]['treatFailureAsDeploymentFailure'] | Should -BeTrue
+
+        # Reject 'latest' in -ImageVersion and -CustomImageResourceId, and invalid BatchId
+        { & $vmAppScript -Cloud 'commercial' -OutputPath (Join-Path $TestDrive 'vmapp-latest-ver') -ImageVersion 'latest' } | Should -Throw '*latest*'
+        { & $vmAppScript -Cloud 'commercial' -OutputPath (Join-Path $TestDrive 'vmapp-latest-img') -CustomImageResourceId '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/galleries/gal/images/img/versions/latest' } | Should -Throw '*latest*'
+        { & $vmAppScript -Cloud 'commercial' -OutputPath (Join-Path $TestDrive 'vmapp-bad-batch') -BatchId 'bad_batch!' } | Should -Throw
+
+        $exJson = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'packaging' 'federalavd' 'vmApplication.example.json') -Raw | ConvertFrom-Json -AsHashtable
+        $exJson['applications'][0]['packageBlob'] | Should -Be 'vmapp/AvdBenchmarkGuest-1.0.0.zip'
+        $exJson['sessionHostVmApplications'][0]['packageReferenceId'] | Should -Match '/versions/1\.0\.0$'
+
         $vmAppReadme = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'packaging' 'federalavd' 'README.md') -Raw
         $vmAppReadme | Should -Match 'Enroll-AvdAutomatedHostMtls\.ps1'
         $vmAppReadme | Should -Match '\[verify in cloud\]'
+        $vmAppReadme | Should -Match 'Standard_LRS'
+        $vmAppReadme | Should -Match 'refuse deletion'
+    }
+
+    It 'Enforces Enroll vs Purge ParameterSets, HostId normalization/fallback, and reparse-safe CNG purge ordering on Uninstall' {
+        $enrollHost = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'Enroll-AvdAutomatedHostMtls.ps1'
+        $guestScript = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'Install-AvdBenchmarkGuest.ps1'
+        $bundleScript = Join-Path $script:RepoRoot 'packaging' 'federalavd' 'New-AvdBenchmarkOfflineBundle.ps1'
+
+        # AST ParameterSet validation on Enroll-AvdAutomatedHostMtls.ps1
+        $enrollCmdInfo = Get-Command -Name $enrollHost
+        $enrollSet = $enrollCmdInfo.ParameterSets | Where-Object { $_.Name -eq 'Enroll' }
+        $purgeSet = $enrollCmdInfo.ParameterSets | Where-Object { $_.Name -eq 'Purge' }
+        $enrollSet | Should -Not -BeNullOrEmpty
+        $purgeSet | Should -Not -BeNullOrEmpty
+        ($enrollSet.Parameters | Where-Object { $_.Name -eq 'KeyVaultName' }).IsMandatory | Should -BeTrue
+        ($purgeSet.Parameters | Where-Object { $_.Name -eq 'KeyVaultName' }) | Should -BeNullOrEmpty
+        ($purgeSet.Parameters | Where-Object { $_.Name -eq 'Purge' }).IsMandatory | Should -BeTrue
+
+        # Mixing -Purge with -KeyVaultName or passing -Action Purge must fail
+        { & $enrollHost -Purge -KeyVaultName 'kv-bm-test' -BatchId 'b20261228-0900' } | Should -Throw
+        { & $enrollHost -Action 'Purge' -KeyVaultName 'kv-bm-test' -BatchId 'b20261228-0900' } | Should -Throw
+
+        # HostId normalization from $env:COMPUTERNAME including empty/punctuation -> 'sut-host' fallback
+        $prevCompName = $env:COMPUTERNAME
+        try {
+            $env:COMPUTERNAME = '!!!___'
+            $secFallback = Join-Path $TestDrive 'enroll-host-fallback'
+            $caScript = Join-Path $script:RepoRoot 'scripts' 'mtls' 'New-AvdBatchCertificateAuthority.ps1'
+            $fbRes = & $enrollHost -BatchId 'b20261228-0900' -KeyVaultName 'kv-bm-test' -SecretsRoot $secFallback `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
+                -ImdsTokenFetcher { return 'mock-mi-token' } `
+                -CaEnrollmentClient {
+                    param($req)
+                    return & $caScript -Action SignCsr -BatchId $req.batchId -TargetRole $req.role -CsrPem $req.csrPem -PlannedCeilingHours $req.leafTtlHours -OfflineMock
+                }
+            $fbRes.HostId | Should -Be 'sut-host'
+
+            $env:COMPUTERNAME = 'AVD_HOST_01.internal'
+            $secNorm = Join-Path $TestDrive 'enroll-host-norm'
+            $normRes = & $enrollHost -BatchId 'b20261228-0900' -KeyVaultName 'kv-bm-test' -SecretsRoot $secNorm `
+                -KeyStorageMode PemFile -AllowInsecurePemForOfflineTest `
+                -ImdsTokenFetcher { return 'mock-mi-token' } `
+                -CaEnrollmentClient {
+                    param($req)
+                    return & $caScript -Action SignCsr -BatchId $req.batchId -TargetRole $req.role -CsrPem $req.csrPem -PlannedCeilingHours $req.leafTtlHours -OfflineMock
+                }
+            $normRes.HostId | Should -Be 'avd-host-01-internal'
+        }
+        finally {
+            $env:COMPUTERNAME = $prevCompName
+        }
+
+        # Install-AvdBenchmarkGuest.ps1 -Action Uninstall: malformed JSON fails BEFORE deleting SecretsRoot
+        $bundleDir = Join-Path $TestDrive 'guest-cng-bundle'
+        $null = & $bundleScript -OutputPath $bundleDir
+        $badJsonSec = Join-Path $TestDrive 'guest-bad-cng-sec'
+        $badJsonInst = Join-Path $TestDrive 'guest-bad-cng-inst'
+        $badJsonScratch = Join-Path $TestDrive 'guest-bad-cng-scratch'
+        $null = & $guestScript -Action Install -SourcePath $bundleDir -InstallRoot $badJsonInst -ScratchRoot $badJsonScratch -SecretsRoot $badJsonSec -UserProfilesRoot (Join-Path $TestDrive 'no-prof-1')
+        try {
+            $sentinelSecret = Join-Path $badJsonSec 'keep-until-valid.txt'
+            [System.IO.File]::WriteAllText($sentinelSecret, 'do-not-delete', [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText((Join-Path $badJsonSec 'sut.cng.json'), '{not-valid-json', [System.Text.UTF8Encoding]::new($false))
+
+            { & $guestScript -Action Uninstall -SourcePath $bundleDir -InstallRoot $badJsonInst -ScratchRoot $badJsonScratch -SecretsRoot $badJsonSec -UserProfilesRoot (Join-Path $TestDrive 'no-prof-1') } | Should -Throw
+            Test-Path -LiteralPath $sentinelSecret -PathType Leaf | Should -BeTrue -Because 'Malformed sut.cng.json must fail before SecretsRoot deletion'
+        }
+        finally {
+            Remove-Item -LiteralPath (Join-Path $badJsonSec 'sut.cng.json') -Force -ErrorAction SilentlyContinue
+            $null = & $guestScript -Action Uninstall -SourcePath $bundleDir -InstallRoot $badJsonInst -ScratchRoot $badJsonScratch -SecretsRoot $badJsonSec -UserProfilesRoot (Join-Path $TestDrive 'no-prof-1')
+        }
+
+        # Valid sut.cng.json + sut-enrollment.json invokes -CngPurgeHandler and switches CWD to $env:TEMP before removing InstallRoot
+        $goodSec = Join-Path $TestDrive 'guest-good-cng-sec'
+        $goodInst = Join-Path $TestDrive 'guest-good-cng-inst'
+        $goodScratch = Join-Path $TestDrive 'guest-good-cng-scratch'
+        $null = & $guestScript -Action Install -SourcePath $bundleDir -InstallRoot $goodInst -ScratchRoot $goodScratch -SecretsRoot $goodSec -UserProfilesRoot (Join-Path $TestDrive 'no-prof-2')
+        $validEnroll = '{"schema":"avdbm-mtls-enrollment/v1","role":"sut","batchId":"b20261228-0900","hostId":"sut-01"}'
+        $validCng = '{"schema":"avdbm-cng-key-ref/v1","provider":"Microsoft Software Key Storage Provider","keyName":"avdbm-b20261228-0900-sut-sut-01","role":"sut","batchId":"b20261228-0900"}'
+        [System.IO.File]::WriteAllText((Join-Path $goodSec 'sut-enrollment.json'), $validEnroll, [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::WriteAllText((Join-Path $goodSec 'sut.cng.json'), $validCng, [System.Text.UTF8Encoding]::new($false))
+
+        $purgeCaptured = [System.Collections.Generic.List[string]]::new()
+        $origLoc = (Get-Location).Path
+        try {
+            Set-Location -LiteralPath $goodInst
+            $unOut = & $guestScript -Action Uninstall -SourcePath $bundleDir -InstallRoot $goodInst -ScratchRoot $goodScratch -SecretsRoot $goodSec -UserProfilesRoot (Join-Path $TestDrive 'no-prof-2') `
+                -CngPurgeHandler {
+                    param($cngMeta, $secPath, $enrMeta)
+                    $purgeCaptured.Add($cngMeta.keyName)
+                    return @{ Purged = $true }
+                }
+            $unOut | Should -Contain 'UNINSTALLED'
+            $purgeCaptured | Should -Contain 'avdbm-b20261228-0900-sut-sut-01'
+            Test-Path -LiteralPath $goodSec | Should -BeFalse
+            Test-Path -LiteralPath $goodInst | Should -BeFalse
+            (Get-Location).Path.TrimEnd('\', '/') | Should -Be ($env:TEMP.TrimEnd('\', '/'))
+        }
+        finally {
+            Set-Location -LiteralPath $origLoc
+        }
     }
 }
 

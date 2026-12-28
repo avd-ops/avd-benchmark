@@ -6,6 +6,7 @@
     <AssemblyName>AvdBenchmark.FixtureApp</AssemblyName>
     <RootNamespace>AvdBenchmark.FixtureApp</RootNamespace>
     <Deterministic>true</Deterministic>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System.Windows.Forms" />

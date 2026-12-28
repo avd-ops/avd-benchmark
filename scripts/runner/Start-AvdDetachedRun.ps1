@@ -49,6 +49,39 @@ Scriptblock invoked to create and start the ACI container group.
 .PARAMETER HeartbeatPoller
 Scriptblock invoked to poll for the initial t=0 heartbeat.json within S = 15 minutes.
 
+.PARAMETER AciReconciler
+Optional scriptblock invoked during compensating cleanup to reconcile and stop the deterministic ACI container group ID.
+
+.PARAMETER DisarmOperator
+Optional scriptblock invoked to disarm Layer 3/4 schedules only when ACI is confirmed absent or stopped.
+
+.PARAMETER TenantId
+Optional Microsoft Entra tenant GUID passed via validated AVDBM_TENANT_ID when configured.
+
+.PARAMETER ApprovedSubscriptions
+Optional subscription GUID allowlist passed via validated AVDBM_APPROVED_SUBSCRIPTIONS when configured.
+
+.PARAMETER HandoffBlob
+Optional relative blob path passed via validated AVDBM_HANDOFF_BLOB when configured.
+
+.PARAMETER SutConfigBlob
+Optional relative blob path passed via validated AVDBM_SUT_CONFIG_BLOB when configured.
+
+.PARAMETER AvdOpsRepoUrl
+Optional repository URL passed via validated AVDBM_AVDOPS_REPO_URL when configured.
+
+.PARAMETER AvdOpsCommit
+Optional 40-character commit SHA passed via validated AVDBM_AVDOPS_COMMIT when configured.
+
+.PARAMETER FederalAvdRepoUrl
+Optional repository URL passed via validated AVDBM_FEDERALAVD_REPO_URL when configured.
+
+.PARAMETER FederalAvdCommit
+Optional 40-character commit SHA passed via validated AVDBM_FEDERALAVD_COMMIT when configured.
+
+.PARAMETER UseLiveAzureHandlers
+Enable live Az.* Azure handler functions from AvdBenchmarkAzureHandlers.psm1 when handler scriptblocks are omitted.
+
 .PARAMETER OutputPath
 Optional file path or directory to write the launch record JSON.
 
@@ -81,17 +114,50 @@ param(
     [Parameter(Mandatory)]
     [System.Collections.IDictionary]$LiveHealthQuotaState,
 
-    [Parameter(Mandatory)]
+    [Parameter()]
     [scriptblock]$Layer3Armer,
 
-    [Parameter(Mandatory)]
+    [Parameter()]
     [scriptblock]$Layer4Armer,
 
-    [Parameter(Mandatory)]
+    [Parameter()]
     [scriptblock]$AciLauncher,
 
-    [Parameter(Mandatory)]
+    [Parameter()]
     [scriptblock]$HeartbeatPoller,
+
+    [Parameter()]
+    [scriptblock]$AciReconciler,
+
+    [Parameter()]
+    [scriptblock]$DisarmOperator,
+
+    [Parameter()]
+    [string]$TenantId,
+
+    [Parameter()]
+    [string[]]$ApprovedSubscriptions = @(),
+
+    [Parameter()]
+    [string]$HandoffBlob,
+
+    [Parameter()]
+    [string]$SutConfigBlob,
+
+    [Parameter()]
+    [string]$AvdOpsRepoUrl,
+
+    [Parameter()]
+    [string]$AvdOpsCommit,
+
+    [Parameter()]
+    [string]$FederalAvdRepoUrl,
+
+    [Parameter()]
+    [string]$FederalAvdCommit,
+
+    [Parameter()]
+    [switch]$UseLiveAzureHandlers,
 
     [Parameter()]
     [string]$OutputPath,
@@ -105,6 +171,8 @@ $ErrorActionPreference = 'Stop'
 
 $modulePath = Join-Path $PSScriptRoot 'AvdBenchmarkRunner.psm1'
 Import-Module -Name $modulePath -Force -ErrorAction Stop
+
+$ApprovedSubscriptions = @($ApprovedSubscriptions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 function Get-MapValue {
     param(
@@ -281,9 +349,155 @@ $schedule = Get-RunnerCascadeSchedule -LaunchTimeUtc $NowUtc -EstimatedHours $es
 $tKillEpochUtc = [long]$schedule.EntrypointKillUtc.ToUnixTimeSeconds()
 $runnerRgName = "rg-avdbm-runner-$batchId-$GroupId"
 $containerGroupName = "aci-$batchId-$GroupId"
+$deterministicAciId = "/subscriptions/$($batch['targetSubscriptionId'])/resourceGroups/$runnerRgName/providers/Microsoft.ContainerInstance/containerGroups/$containerGroupName"
+
+$effTenantId = if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $TenantId } else { [string](Get-MapValue $LiveHealthQuotaState 'tenantId' '') }
+$effApprovedSubs = if (@($ApprovedSubscriptions).Count -gt 0) {
+    @($ApprovedSubscriptions)
+}
+else {
+    $rawSubs = Get-MapValue $LiveHealthQuotaState 'approvedSubscriptions' $null
+    if ($rawSubs -is [string]) { @($rawSubs -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
+    elseif ($null -ne $rawSubs) { @($rawSubs | ForEach-Object { [string]$_ }) }
+    else { @() }
+}
+
+$liveAzContext = $null
+if ($UseLiveAzureHandlers) {
+    $handlersPath = Join-Path $PSScriptRoot 'AvdBenchmarkAzureHandlers.psm1'
+    if (-not (Test-Path -LiteralPath $handlersPath -PathType Leaf)) {
+        throw "UseLiveAzureHandlers requires missing module: $handlersPath"
+    }
+    Import-Module -Name $handlersPath -Force -ErrorAction Stop
+    $ctxParams = @{
+        CloudProfile          = [string]$batch['cloudProfile']
+        ApprovedSubscriptions = @([string]$batch['guardSubscriptionId'], [string]$batch['targetSubscriptionId'])
+        RepoRoot              = $contractRoot
+    }
+    if (-not [string]::IsNullOrWhiteSpace($effTenantId)) {
+        $ctxParams['ExpectedTenantId'] = $effTenantId
+    }
+    $liveAzContext = Assert-AvdAzureLiveContext @ctxParams
+}
+else {
+    if ($null -eq $Layer3Armer -or $null -eq $Layer4Armer -or $null -eq $AciLauncher -or $null -eq $HeartbeatPoller) {
+        throw 'Layer3Armer, Layer4Armer, AciLauncher, and HeartbeatPoller are required when -UseLiveAzureHandlers is omitted.'
+    }
+}
+
+$storageAccountName = [string](Get-MapValue $LiveHealthQuotaState 'guardStorageAccountName' 'stavdbmguard')
+$automationLocation = [string](Get-MapValue $LiveHealthQuotaState 'automationLocation' ([string]$group['region']))
+$identityResourceId = [string](Get-MapValue $LiveHealthQuotaState 'runnerIdentityResourceId' '')
+$lifecycleChain = Get-MapValue $batch 'lifecycleChain'
+$effAllowedSutRgPrefix = [string](Get-MapValue $LiveHealthQuotaState 'allowedSutRgPrefix' '')
+if ([string]::IsNullOrWhiteSpace($effAllowedSutRgPrefix) -and $null -ne $lifecycleChain) {
+    $effAllowedSutRgPrefix = [string](Get-MapValue $lifecycleChain 'allowedSutRgPrefix' '')
+}
+if ([string]::IsNullOrWhiteSpace($effAllowedSutRgPrefix)) {
+    $effAllowedSutRgPrefix = [string](Get-MapValue $batch 'allowedSutRgPrefix' '')
+}
+
+$rawPreRunRgs = Get-MapValue $LiveHealthQuotaState 'preRunResourceGroupIds' $null
+$preRunRgIds = @()
+if ($null -ne $rawPreRunRgs) {
+    $preRunRgIds = @($rawPreRunRgs | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+elseif ($UseLiveAzureHandlers) {
+    $preRunDiffSubSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $preRunDiffSubs = [System.Collections.Generic.List[string]]::new()
+    foreach ($candSub in (@([string]$batch['targetSubscriptionId']) + @($effApprovedSubs))) {
+        $s = [string]$candSub
+        if (-not [string]::IsNullOrWhiteSpace($s) -and $preRunDiffSubSet.Add($s)) {
+            [void]$preRunDiffSubs.Add($s)
+        }
+    }
+    $preRunGraph = Invoke-AvdAzureResourceGraphDiff `
+        -Phase 'PreRun' `
+        -SubscriptionIds @($preRunDiffSubs.ToArray()) `
+        -BatchId $batchId `
+        -Context $liveAzContext
+    $preRunRgIds = @(Get-MapValue $preRunGraph 'ResourceGroupIds' @() | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
 
 # Pre-arm Layer 3 (aa-avdbm-runs) and Layer 4 (aa-avdbm-guard) BEFORE creating ACI or Step A
+$layer3Armed = $false
+$layer4Armed = $false
 try {
+    if ($UseLiveAzureHandlers) {
+        $snapPayload = [ordered]@{
+            schema           = 'avd-prerun-rg-snapshot/v1'
+            batchId          = $batchId
+            groupId          = $GroupId
+            capturedAtUtc    = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            resourceGroupIds = @($preRunRgIds)
+        }
+        $snapJson = (ConvertTo-RunnerCanonicalJson -InputObject $snapPayload) + "`n"
+        $snapBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($snapJson)
+        if ($snapBytes.Length -gt 65536) {
+            throw "Pre-run RG snapshot exceeds 65536 byte bound ($($snapBytes.Length) bytes)."
+        }
+        $snapBlobName = "$batchId/$GroupId/pre-run-rg-snapshot.json"
+        $snapUploader = Get-MapValue $LiveHealthQuotaState 'preRunSnapshotUploader' $null
+        if ($snapUploader -is [scriptblock]) {
+            [void](& $snapUploader ([ordered]@{
+                StorageAccountName = $storageAccountName
+                ContainerName      = 'detached-logs'
+                BlobName           = $snapBlobName
+                Content            = $snapJson
+                Bytes              = $snapBytes
+            }))
+        }
+        else {
+            $airGapProf = Get-MapValue $batch 'airGapProfile' $null
+            $snapEndpoints = Resolve-AvdCloudEndpoints -CloudProfile ([string]$batch['cloudProfile']) -AirGapProfile $airGapProf -StorageAccountName $storageAccountName -Context $liveAzContext -RepoRoot $contractRoot
+            $snapUri = "https://$storageAccountName.$($snapEndpoints.BlobEndpointSuffix)/detached-logs/$snapBlobName"
+            $snapToken = [string](Get-MapValue $liveAzContext 'AccessToken' '')
+            if ([string]::IsNullOrWhiteSpace($snapToken)) {
+                $tokenCmd = Get-Command -Name 'Get-AzAccessToken' -ErrorAction SilentlyContinue
+                if ($null -eq $tokenCmd) {
+                    throw 'Get-AzAccessToken cmdlet is unavailable for uploading pre-run-rg-snapshot.json (fail-closed).'
+                }
+                $tokenArgs = @{
+                    ResourceUrl = $snapEndpoints.StorageOAuthAudience
+                    ErrorAction = 'Stop'
+                }
+                if ($null -ne $liveAzContext -and $liveAzContext.GetType().FullName -like '*AzureContext*') {
+                    $tokenArgs['DefaultProfile'] = $liveAzContext
+                }
+                $tokenRes = & $tokenCmd @tokenArgs
+                $rawTok = Get-MapValue $tokenRes 'Token' $null
+                if ($rawTok -is [System.Security.SecureString]) {
+                    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($rawTok)
+                    try {
+                        $snapToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+                    }
+                    finally {
+                        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                    }
+                }
+                else {
+                    $snapToken = [string]$rawTok
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($snapToken)) {
+                throw 'Failed to acquire Storage OAuth token for pre-run-rg-snapshot.json upload (fail-closed).'
+            }
+            $snapHeaders = @{
+                'Authorization'  = "Bearer $snapToken"
+                'x-ms-blob-type' = 'BlockBlob'
+                'x-ms-version'   = '2023-11-03'
+                'Content-Type'   = 'application/json; charset=utf-8'
+            }
+            $snapResp = Invoke-WebRequest -Method Put -Uri $snapUri -Headers $snapHeaders -Body $snapBytes -SkipHttpErrorCheck -ErrorAction Stop
+            if ([int]$snapResp.StatusCode -lt 200 -or [int]$snapResp.StatusCode -ge 300) {
+                throw "Failed uploading pre-run-rg-snapshot.json to '$snapUri' (HTTP $($snapResp.StatusCode))."
+            }
+        }
+    }
+
+    $registeredBatchRgs = @(
+        "/subscriptions/$($batch['targetSubscriptionId'])/resourceGroups/avd-bm-batch-$batchId"
+    )
     $layer3Spec = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     $layer3Spec['batchId'] = $batchId
     $layer3Spec['groupId'] = $GroupId
@@ -291,11 +505,54 @@ try {
     $layer3Spec['guardSubscriptionId'] = [string]$batch['guardSubscriptionId']
     $layer3Spec['targetSubscriptionId'] = [string]$batch['targetSubscriptionId']
     $layer3Spec['automationAccountName'] = 'aa-avdbm-runs'
-    $layer3Spec['registeredResourceGroupIds'] = @(
-        "/subscriptions/$($batch['targetSubscriptionId'])/resourceGroups/avd-bm-batch-$batchId"
-    )
-    $l3Res = & $Layer3Armer $layer3Spec
+    $layer3Spec['registeredResourceGroupIds'] = $registeredBatchRgs
+    $layer3Spec['guardStorageAccountName'] = $storageAccountName
+    $layer3Spec['guardResourceGroupName'] = 'rg-avdbm-guard'
+    $layer3Spec['logsContainerName'] = 'detached-logs'
+    $layer3Spec['cloudProfile'] = [string]$batch['cloudProfile']
+    $layer3Spec['preRunResourceGroupIds'] = @($preRunRgIds)
+    if ($null -ne $lifecycleChain) {
+        $layer3Spec['includeChainedFederalAvdTeardown'] = $true
+        if (-not [string]::IsNullOrWhiteSpace($effAllowedSutRgPrefix)) {
+            $layer3Spec['allowedSutRgPrefix'] = $effAllowedSutRgPrefix
+        }
+    }
+
+    $layer3RunbookParams = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $layer3RunbookParams['batchId'] = $batchId
+    $layer3RunbookParams['groupId'] = $GroupId
+    $layer3RunbookParams['registeredResourceGroupIds'] = $registeredBatchRgs
+    $layer3RunbookParams['guardStorageAccountName'] = $storageAccountName
+    $layer3RunbookParams['guardSubscriptionId'] = [string]$batch['guardSubscriptionId']
+    $layer3RunbookParams['targetSubscriptionId'] = [string]$batch['targetSubscriptionId']
+    $layer3RunbookParams['guardResourceGroupName'] = 'rg-avdbm-guard'
+    $layer3RunbookParams['logsContainerName'] = 'detached-logs'
+    $layer3RunbookParams['cloudProfile'] = [string]$batch['cloudProfile']
+    $layer3RunbookParams['preRunResourceGroupIds'] = @($preRunRgIds)
+    if ($null -ne $lifecycleChain) {
+        $layer3RunbookParams['includeChainedFederalAvdTeardown'] = $true
+        if (-not [string]::IsNullOrWhiteSpace($effAllowedSutRgPrefix)) {
+            $layer3RunbookParams['allowedSutRgPrefix'] = $effAllowedSutRgPrefix
+        }
+    }
+
+    $l3Res = if ($null -ne $Layer3Armer) {
+        & $Layer3Armer $layer3Spec
+    }
+    else {
+        New-AvdAzureLayer3Schedule `
+            -BatchId $batchId `
+            -GroupId $GroupId `
+            -GuardSubscriptionId ([string]$batch['guardSubscriptionId']) `
+            -GuardResourceGroupName 'rg-avdbm-guard' `
+            -AutomationAccountName 'aa-avdbm-runs' `
+            -AutomationLocation $automationLocation `
+            -FireAtUtc ([string]$layer3Spec['fireAtUtc']) `
+            -Parameters $layer3RunbookParams `
+            -Context $liveAzContext
+    }
     Assert-ArmSuccess -Result $l3Res -LayerName 'Layer 3 (aa-avdbm-runs)'
+    $layer3Armed = $true
 
     $layer4Spec = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     $layer4Spec['batchId'] = $batchId
@@ -305,18 +562,54 @@ try {
     $layer4Spec['targetSubscriptionId'] = [string]$batch['targetSubscriptionId']
     $layer4Spec['automationAccountName'] = 'aa-avdbm-guard'
     $layer4Spec['runnerResourceGroupName'] = $runnerRgName
+    $layer4Spec['subscriptionId'] = [string]$batch['targetSubscriptionId']
+    $layer4Spec['resourceGroupName'] = $runnerRgName
     $layer4Spec['containerGroupName'] = $containerGroupName
-    $l4Res = & $Layer4Armer $layer4Spec
+
+    $layer4RunbookParams = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $layer4RunbookParams['subscriptionId'] = [string]$batch['targetSubscriptionId']
+    $layer4RunbookParams['resourceGroupName'] = $runnerRgName
+    $layer4RunbookParams['containerGroupName'] = $containerGroupName
+    $layer4RunbookParams['cloudProfile'] = [string]$batch['cloudProfile']
+
+    $l4Res = if ($null -ne $Layer4Armer) {
+        & $Layer4Armer $layer4Spec
+    }
+    else {
+        New-AvdAzureLayer4Schedule `
+            -BatchId $batchId `
+            -GroupId $GroupId `
+            -GuardSubscriptionId ([string]$batch['guardSubscriptionId']) `
+            -GuardResourceGroupName 'rg-avdbm-guard' `
+            -AutomationAccountName 'aa-avdbm-guard' `
+            -AutomationLocation $automationLocation `
+            -FireAtUtc ([string]$layer4Spec['fireAtUtc']) `
+            -Parameters $layer4RunbookParams `
+            -Context $liveAzContext
+    }
     Assert-ArmSuccess -Result $l4Res -LayerName 'Layer 4 (aa-avdbm-guard)'
+    $layer4Armed = $true
 }
 catch {
+    if ($layer3Armed -and $null -ne $DisarmOperator) {
+        try {
+            [void](& $DisarmOperator @{
+                batchId = $batchId
+                groupId = $GroupId
+                layers  = @('layer3-aa-avdbm-runs')
+                reason  = 'layer4-arm-failed-before-aci'
+            })
+        }
+        catch {
+            Write-Warning "Compensating Layer 3 disarm failed: $($_.Exception.Message)"
+        }
+    }
     Write-Error "Fail-closed abort before ACI creation: $($_.Exception.Message)" -ErrorAction Continue
     exit 1
 }
 
 $sourceRepo = [string]$group['codeHashes']['sourceRepo']
 $repoUrl = "https://github.com/$sourceRepo.git"
-$storageAccountName = [string](Get-MapValue $LiveHealthQuotaState 'guardStorageAccountName' 'stavdbmguard')
 
 $envVars = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
 $envVars['AVDBM_BATCH_ID'] = $batchId
@@ -333,6 +626,105 @@ $envVars['AVDBM_BATCH_BLOB'] = "$batchId.batch.json"
 $envVars['AVDBM_CLOUD_PROFILE'] = [string]$batch['cloudProfile']
 $envVars['AVDBM_GUARD_SUBSCRIPTION_ID'] = [string]$batch['guardSubscriptionId']
 $envVars['AVDBM_TARGET_SUBSCRIPTION_ID'] = [string]$batch['targetSubscriptionId']
+
+# Optional 8 validated non-secret AVDBM_* env vars
+$guidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+$blobRelRx = '^[A-Za-z0-9._/-]{1,256}$'
+$originRx = '^https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(\.git)?$'
+$sha40Rx = '^[0-9a-f]{40}$'
+$allowedOwners = @(Get-MapValue $batch 'allowedRepoOwners' @())
+
+if (-not [string]::IsNullOrWhiteSpace($effTenantId)) {
+    if ($effTenantId -notmatch $guidRx) {
+        throw "Invalid TenantId for AVDBM_TENANT_ID: '$effTenantId'."
+    }
+    $envVars['AVDBM_TENANT_ID'] = $effTenantId.ToLowerInvariant()
+}
+
+if (@($effApprovedSubs).Count -gt 0) {
+    $normSubs = [System.Collections.Generic.List[string]]::new()
+    foreach ($subItem in @($effApprovedSubs)) {
+        $sTrim = ([string]$subItem).Trim()
+        if ($sTrim -notmatch $guidRx) {
+            throw "Invalid subscription GUID in ApprovedSubscriptions: '$sTrim'."
+        }
+        $normSubs.Add($sTrim.ToLowerInvariant())
+    }
+    $envVars['AVDBM_APPROVED_SUBSCRIPTIONS'] = ($normSubs -join ',')
+}
+
+$effHandoffBlob = if (-not [string]::IsNullOrWhiteSpace($HandoffBlob)) { $HandoffBlob } else { [string](Get-MapValue $LiveHealthQuotaState 'handoffBlob' '') }
+if (-not [string]::IsNullOrWhiteSpace($effHandoffBlob)) {
+    if ($effHandoffBlob -notmatch $blobRelRx -or $effHandoffBlob.StartsWith('/') -or $effHandoffBlob.Contains('..')) {
+        throw "Invalid relative blob path for AVDBM_HANDOFF_BLOB: '$effHandoffBlob'."
+    }
+    $envVars['AVDBM_HANDOFF_BLOB'] = $effHandoffBlob
+}
+
+$effSutConfigBlob = if (-not [string]::IsNullOrWhiteSpace($SutConfigBlob)) { $SutConfigBlob } else { [string](Get-MapValue $LiveHealthQuotaState 'sutConfigBlob' '') }
+if (-not [string]::IsNullOrWhiteSpace($effSutConfigBlob)) {
+    if ($effSutConfigBlob -notmatch $blobRelRx -or $effSutConfigBlob.StartsWith('/') -or $effSutConfigBlob.Contains('..')) {
+        throw "Invalid relative blob path for AVDBM_SUT_CONFIG_BLOB: '$effSutConfigBlob'."
+    }
+    $envVars['AVDBM_SUT_CONFIG_BLOB'] = $effSutConfigBlob
+}
+
+$effAvdOpsRepoUrl = if (-not [string]::IsNullOrWhiteSpace($AvdOpsRepoUrl)) { $AvdOpsRepoUrl } else { [string](Get-MapValue $LiveHealthQuotaState 'avdOpsRepoUrl' '') }
+if (-not [string]::IsNullOrWhiteSpace($effAvdOpsRepoUrl)) {
+    if ($effAvdOpsRepoUrl -notmatch $originRx) {
+        throw "Invalid AVDBM_AVDOPS_REPO_URL '$effAvdOpsRepoUrl'."
+    }
+    $repoHost = $Matches[1]
+    $repoOwner = $Matches[2]
+    if ([string]$batch['cloudProfile'] -in @('commercial', 'usgov') -and $repoHost -ne 'github.com') {
+        throw "AVDBM_AVDOPS_REPO_URL host '$repoHost' must be github.com."
+    }
+    if ($allowedOwners.Count -gt 0 -and $allowedOwners -notcontains $repoOwner) {
+        throw "AVDBM_AVDOPS_REPO_URL owner '$repoOwner' is not in batch allowedRepoOwners."
+    }
+    $envVars['AVDBM_AVDOPS_REPO_URL'] = $effAvdOpsRepoUrl
+}
+
+$effAvdOpsCommit = if (-not [string]::IsNullOrWhiteSpace($AvdOpsCommit)) { $AvdOpsCommit } else { [string](Get-MapValue $LiveHealthQuotaState 'avdOpsCommit' '') }
+if ([string]::IsNullOrWhiteSpace($effAvdOpsCommit) -and $null -ne $lifecycleChain -and -not [string]::IsNullOrWhiteSpace($effAvdOpsRepoUrl)) {
+    $effAvdOpsCommit = [string](Get-MapValue $lifecycleChain 'avdOpsCommit' '')
+}
+if (-not [string]::IsNullOrWhiteSpace($effAvdOpsCommit)) {
+    if ($effAvdOpsCommit -notmatch $sha40Rx) {
+        throw "Invalid AVDBM_AVDOPS_COMMIT '$effAvdOpsCommit'."
+    }
+    if ($null -ne $lifecycleChain) {
+        $chainCommit = [string](Get-MapValue $lifecycleChain 'avdOpsCommit' '')
+        if (-not [string]::IsNullOrWhiteSpace($chainCommit) -and $effAvdOpsCommit -cne $chainCommit) {
+            throw "AVDBM_AVDOPS_COMMIT ($effAvdOpsCommit) does not match lifecycleChain.avdOpsCommit ($chainCommit)."
+        }
+    }
+    $envVars['AVDBM_AVDOPS_COMMIT'] = $effAvdOpsCommit
+}
+
+$effFedAvdRepoUrl = if (-not [string]::IsNullOrWhiteSpace($FederalAvdRepoUrl)) { $FederalAvdRepoUrl } else { [string](Get-MapValue $LiveHealthQuotaState 'federalAvdRepoUrl' '') }
+if (-not [string]::IsNullOrWhiteSpace($effFedAvdRepoUrl)) {
+    if ($effFedAvdRepoUrl -notmatch $originRx) {
+        throw "Invalid AVDBM_FEDERALAVD_REPO_URL '$effFedAvdRepoUrl'."
+    }
+    $fHost = $Matches[1]
+    $fOwner = $Matches[2]
+    if ([string]$batch['cloudProfile'] -in @('commercial', 'usgov') -and $fHost -ne 'github.com') {
+        throw "AVDBM_FEDERALAVD_REPO_URL host '$fHost' must be github.com."
+    }
+    if ($allowedOwners.Count -gt 0 -and $allowedOwners -notcontains $fOwner) {
+        throw "AVDBM_FEDERALAVD_REPO_URL owner '$fOwner' is not in batch allowedRepoOwners."
+    }
+    $envVars['AVDBM_FEDERALAVD_REPO_URL'] = $effFedAvdRepoUrl
+}
+
+$effFedAvdCommit = if (-not [string]::IsNullOrWhiteSpace($FederalAvdCommit)) { $FederalAvdCommit } else { [string](Get-MapValue $LiveHealthQuotaState 'federalAvdCommit' '') }
+if (-not [string]::IsNullOrWhiteSpace($effFedAvdCommit)) {
+    if ($effFedAvdCommit -notmatch $sha40Rx) {
+        throw "Invalid AVDBM_FEDERALAVD_COMMIT '$effFedAvdCommit'."
+    }
+    $envVars['AVDBM_FEDERALAVD_COMMIT'] = $effFedAvdCommit
+}
 
 # Assert zero secrets / tokens / SAS in ACI environment variables
 foreach ($k in $envVars.Keys) {
@@ -360,46 +752,131 @@ $aciSpec['subnetIds'] = @($VnetSubnetId)
 $aciSpec['dnsConfig'] = @{ nameServers = @($DnsNameServers) }
 $aciSpec['environmentVariables'] = $envVars
 
-$launchRes = & $AciLauncher $aciSpec
-
-# Wait up to S = 15 min (0.25 h) for t=0 heartbeat.json
+$launchRes = $null
+$hbState = ''
 $startupCapMinutes = [int][Math]::Round($schedule.StartupCapHours * 60)
-$pollSpec = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-$pollSpec['batchId'] = $batchId
-$pollSpec['groupId'] = $GroupId
-$pollSpec['runnerCommit'] = [string]$batch['runnerCommit']
-$pollSpec['logsContainer'] = 'detached-logs'
-$pollSpec['timeoutMinutes'] = $startupCapMinutes
-$pollSpec['launchTimeUtc'] = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+try {
+    if ($null -ne $AciLauncher) {
+        $launchRes = & $AciLauncher $aciSpec
+    }
+    else {
+        if ([string]::IsNullOrWhiteSpace($identityResourceId)) {
+            throw 'Live Start-AvdAzureAciContainer requires runnerIdentityResourceId in LiveHealthQuotaState.'
+        }
+        $launchRes = Start-AvdAzureAciContainer -AciSpec $aciSpec -IdentityResourceId $identityResourceId -SubscriptionId ([string]$batch['targetSubscriptionId']) -Context $liveAzContext
+    }
 
-$hb = & $HeartbeatPoller $pollSpec
-if ($null -eq $hb) {
-    Write-Error "Startup cap S=${startupCapMinutes}m expired without t=0 heartbeat.json." -ErrorAction Continue
-    exit 1
+    # Wait up to S = 15 min (0.25 h) for t=0 heartbeat.json
+    $pollSpec = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $pollSpec['batchId'] = $batchId
+    $pollSpec['groupId'] = $GroupId
+    $pollSpec['runnerCommit'] = [string]$batch['runnerCommit']
+    $pollSpec['logsContainer'] = 'detached-logs'
+    $pollSpec['timeoutMinutes'] = $startupCapMinutes
+    $pollSpec['launchTimeUtc'] = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+
+    $hb = if ($null -ne $HeartbeatPoller) {
+        & $HeartbeatPoller $pollSpec
+    }
+    else {
+        Wait-AvdAzureHeartbeat `
+            -StorageAccountName $storageAccountName `
+            -LogsContainerName 'detached-logs' `
+            -BatchId $batchId `
+            -GroupId $GroupId `
+            -RunnerCommit ([string]$batch['runnerCommit']) `
+            -TimeoutMinutes $startupCapMinutes `
+            -CloudProfile ([string]$batch['cloudProfile']) `
+            -Context $liveAzContext
+    }
+    if ($null -eq $hb) {
+        throw "Startup cap S=${startupCapMinutes}m expired without t=0 heartbeat.json."
+    }
+    if ([string](Get-MapValue $hb 'schema' '') -ne 'avd-detached-heartbeat/v1') {
+        throw 'Invalid heartbeat.json schema.'
+    }
+    if ([string](Get-MapValue $hb 'batchId' '') -ne $batchId -or
+        [string](Get-MapValue $hb 'groupId' '') -ne $GroupId -or
+        [string](Get-MapValue $hb 'runnerCommit' '') -ne [string]$batch['runnerCommit']) {
+        throw 'heartbeat.json batchId, groupId, or runnerCommit mismatch.'
+    }
+    $hbState = [string](Get-MapValue $hb 'state' '')
+    if ($hbState -notin @('started', 'running', 'completed', 'terminating')) {
+        throw "Invalid heartbeat state '$hbState'."
+    }
+    $hbTsStr = [string](Get-MapValue $hb 'timestampUtc' '')
+    $hbTs = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParse($hbTsStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$hbTs)) {
+        throw "Invalid heartbeat timestampUtc '$hbTsStr'."
+    }
+    if (($hbTs - $NowUtc).TotalMinutes -gt $startupCapMinutes) {
+        throw "Initial heartbeat arrived past S=${startupCapMinutes}m startup cap."
+    }
 }
-if ([string](Get-MapValue $hb 'schema' '') -ne 'avd-detached-heartbeat/v1') {
-    Write-Error 'Invalid heartbeat.json schema.' -ErrorAction Continue
-    exit 1
-}
-if ([string](Get-MapValue $hb 'batchId' '') -ne $batchId -or
-    [string](Get-MapValue $hb 'groupId' '') -ne $GroupId -or
-    [string](Get-MapValue $hb 'runnerCommit' '') -ne [string]$batch['runnerCommit']) {
-    Write-Error 'heartbeat.json batchId, groupId, or runnerCommit mismatch.' -ErrorAction Continue
-    exit 1
-}
-$hbState = [string](Get-MapValue $hb 'state' '')
-if ($hbState -notin @('started', 'running', 'completed', 'terminating')) {
-    Write-Error "Invalid heartbeat state '$hbState'." -ErrorAction Continue
-    exit 1
-}
-$hbTsStr = [string](Get-MapValue $hb 'timestampUtc' '')
-$hbTs = [DateTimeOffset]::MinValue
-if (-not [DateTimeOffset]::TryParse($hbTsStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$hbTs)) {
-    Write-Error "Invalid heartbeat timestampUtc '$hbTsStr'." -ErrorAction Continue
-    exit 1
-}
-if (($hbTs - $NowUtc).TotalMinutes -gt $startupCapMinutes) {
-    Write-Error "Initial heartbeat arrived past S=${startupCapMinutes}m startup cap." -ErrorAction Continue
+catch {
+    $launchErr = $_.Exception.Message
+    $aciConfirmedAbsentOrStopped = $false
+
+    if ($null -ne $AciReconciler) {
+        try {
+            $recRes = & $AciReconciler @{
+                action             = 'reconcile-and-stop'
+                containerGroupId   = $deterministicAciId
+                resourceGroupName  = $runnerRgName
+                containerGroupName = $containerGroupName
+                subscriptionId     = [string]$batch['targetSubscriptionId']
+            }
+            if ($recRes -is [bool]) {
+                $aciConfirmedAbsentOrStopped = $recRes
+            }
+            elseif ($null -ne $recRes) {
+                $aciConfirmedAbsentOrStopped = [bool](Get-MapValue $recRes 'absentOrStopped' (Get-MapValue $recRes 'confirmedAbsentOrStopped' (Get-MapValue $recRes 'stopped' $false)))
+            }
+        }
+        catch {
+            $aciConfirmedAbsentOrStopped = $false
+        }
+    }
+    elseif ($UseLiveAzureHandlers) {
+        try {
+            $existingCg = Get-AzContainerGroup -ResourceGroupName $runnerRgName -Name $containerGroupName -DefaultProfile $liveAzContext -ErrorAction SilentlyContinue
+            if ($null -eq $existingCg) {
+                $aciConfirmedAbsentOrStopped = $true
+            }
+            else {
+                [void](Stop-AzContainerGroup -ResourceGroupName $runnerRgName -Name $containerGroupName -DefaultProfile $liveAzContext -ErrorAction Stop)
+                $recheckCg = Get-AzContainerGroup -ResourceGroupName $runnerRgName -Name $containerGroupName -DefaultProfile $liveAzContext -ErrorAction SilentlyContinue
+                $cgState = if ($null -ne $recheckCg -and $null -ne $recheckCg.InstanceView) { [string]$recheckCg.InstanceView.State } else { '' }
+                if ($null -eq $recheckCg -or $cgState -in @('Stopped', 'Terminated', 'Succeeded', 'Failed')) {
+                    $aciConfirmedAbsentOrStopped = $true
+                }
+            }
+        }
+        catch {
+            $aciConfirmedAbsentOrStopped = $false
+        }
+    }
+
+    if ($aciConfirmedAbsentOrStopped) {
+        if ($null -ne $DisarmOperator) {
+            try {
+                [void](& $DisarmOperator @{
+                    batchId = $batchId
+                    groupId = $GroupId
+                    layers  = @('layer3-aa-avdbm-runs', 'layer4-aa-avdbm-guard')
+                    reason  = 'compensating-cleanup-aci-confirmed-absent-or-stopped'
+                })
+            }
+            catch {
+                Write-Warning "Compensating disarm after ACI stop failed: $($_.Exception.Message)"
+            }
+        }
+        Write-Error "$launchErr Compensating cleanup confirmed ACI '$deterministicAciId' absent/stopped." -ErrorAction Continue
+    }
+    else {
+        # Keep Layer 3 armed as fail-safe backstop until ACI is confirmed absent or stopped
+        Write-Error "$launchErr Keeping Layer 3 armed until ACI '$deterministicAciId' is confirmed absent or stopped." -ErrorAction Continue
+    }
     exit 1
 }
 
