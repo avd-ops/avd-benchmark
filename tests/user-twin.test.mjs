@@ -15,7 +15,7 @@ const EMAIL_RE = /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/;
 const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/;
 const BANNED_RE = /\b(ai-brain|me2)\b/i;
 
-const MIT_HANDLERS = new Set(['Word', 'Excel', 'PowerPoint', 'BrowserEdge', 'PowerShell', 'Clicks', 'Print']);
+const MIT_HANDLERS = new Set(['Word', 'Excel', 'PowerPoint', 'LightWord', 'LightExcel', 'LightPowerPoint', 'BrowserEdge', 'PowerShell', 'Clicks', 'Print']);
 const MOCK_URL_RE = /^https:\/\/[a-z0-9-]+\.internal\.example\.com(?:\/[A-Za-z0-9._/-]*)?$/;
 
 test('user-twin JSON schemas declare draft 2020-12 ids and strict closed rules', () => {
@@ -33,10 +33,9 @@ test('user-twin JSON schemas declare draft 2020-12 ids and strict closed rules',
   assert.equal(tlSchema.additionalProperties, false);
   assert.equal(tlSchema.properties.buildProfile.const, 'mit-only');
   assert.equal(tlSchema.properties.requiresEphemeralTwin.const, true);
-  assert.deepEqual(
-    tlSchema.properties.handlers.items.properties.handler.enum,
-    [...MIT_HANDLERS]
-  );
+  const schemaHandlers = tlSchema.properties.handlers.items.properties.handler.enum;
+  assert.equal(new Set(schemaHandlers).size, MIT_HANDLERS.size);
+  assert.deepEqual([...schemaHandlers].sort(), [...MIT_HANDLERS].sort());
 });
 
 test('application.offline.json disables all server/telemetry hooks and sets Listener.Port to -1', () => {

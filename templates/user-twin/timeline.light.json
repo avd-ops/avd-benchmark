@@ -23,7 +23,7 @@
       "mockUrls": ["https://mock.internal.example.com/"]
     },
     {
-      "handler": "Word",
+      "handler": "LightWord",
       "weightPct": 20,
       "requiresBrowserPreflight": false,
       "commands": ["random"]
@@ -38,7 +38,7 @@
       "handler": "PowerShell",
       "weightPct": 5,
       "requiresBrowserPreflight": false,
-      "commands": ["random"]
+      "commands": ["Get-Date"]
     }
   ]
 }

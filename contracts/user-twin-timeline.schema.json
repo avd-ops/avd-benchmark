@@ -51,7 +51,7 @@
         "required": ["handler", "weightPct", "requiresBrowserPreflight", "commands"],
         "properties": {
           "handler": {
-            "enum": ["Word", "Excel", "PowerPoint", "BrowserEdge", "PowerShell", "Clicks", "Print"]
+            "enum": ["Word", "Excel", "PowerPoint", "LightWord", "LightExcel", "LightPowerPoint", "BrowserEdge", "PowerShell", "Clicks", "Print"]
           },
           "weightPct": { "type": "integer", "minimum": 1, "maximum": 100 },
           "requiresBrowserPreflight": { "type": "boolean" },

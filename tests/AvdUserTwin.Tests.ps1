@@ -59,6 +59,18 @@ Describe 'Test-AvdUserTwinTimeline' {
         ($res.Errors -join ' ') | Should -Match 'Disallowed non-OSS handler'
         ($res.Errors -join ' ') | Should -Match 'sum strictly to 100'
     }
+
+    It 'accepts LightWord, LightExcel, and LightPowerPoint handlers in MIT-only timelines' {
+        $tl = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'templates' 'user-twin' 'timeline.light.json') -Raw | ConvertFrom-Json
+        $tl.handlers = @(
+            [pscustomobject]@{ handler = 'LightWord'; weightPct = 40; requiresBrowserPreflight = $false; commands = @('random') },
+            [pscustomobject]@{ handler = 'LightExcel'; weightPct = 30; requiresBrowserPreflight = $false; commands = @('random') },
+            [pscustomobject]@{ handler = 'LightPowerPoint'; weightPct = 30; requiresBrowserPreflight = $false; commands = @('random') }
+        )
+
+        $res = Test-AvdUserTwinTimeline -Timeline $tl
+        $res.IsValid | Should -BeTrue -Because ($res.Errors -join '; ')
+    }
 }
 
 Describe 'Test-AvdUserTwinManifestMitOnly' {
@@ -363,6 +375,30 @@ Describe 'Invoke-AvdUserTwinWorkload.ps1' {
                 [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 28.0 }
             )
         }
+
+        function New-MockPerfMonSampler {
+            param(
+                [Parameter(Mandatory)][int]$SampleCount,
+                [double]$CookedValue = 25.0
+            )
+            $count = $SampleCount
+            $val = $CookedValue
+            return {
+                if ($count -le 0) { return @() }
+                $rows = [System.Collections.Generic.List[object]]::new()
+                for ($i = 0; $i -lt $count; $i++) {
+                    $rows.Add([pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = $val })
+                    $rows.Add([pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = $val })
+                }
+                return $rows.ToArray()
+            }.GetNewClosure()
+        }
+
+        $script:MockOkStep = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $argList; $null = $timeoutSec; $null = $workDir; $null = $stopFile
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; StdinClosed = $true; DurationMs = 150.0; Stdout = '{"success":true}'; Stderr = ''; JobObjectUsed = $true }
+        }
     }
 
     It 'runs deterministic OneShot steps without browsers, records right-censored timeouts, and round-trips through C25 v2' {
@@ -413,8 +449,8 @@ Describe 'Invoke-AvdUserTwinWorkload.ps1' {
         $measured.metrics.stepTimeoutRatePct | Should -Be 20.0
         $measured.metrics.inputDelayMs.n | Should -Be 2
         $measured.extensions.generator.kind | Should -Be 'user-twin'
-        $measured.telemetryIntegrity.allLogsUsed | Should -BeTrue
-        $measured.gate | Should -Be 'warn'
+        $measured.telemetryIntegrity.allLogsUsed | Should -BeFalse
+        $measured.gate | Should -Be 'insufficient'
 
         $rawOut = Get-Content -LiteralPath $outJson -Raw
         $rawOut | Should -Not -Match 'S-1-5-21'
@@ -478,8 +514,185 @@ Describe 'Invoke-AvdUserTwinWorkload.ps1' {
         $obs.CfgExists | Should -BeTrue
         $measured.metrics.actionLatencyMs.n | Should -Be 1
         $measured.metrics.actionLatencyMs.censoredCount | Should -Be 0
-        $measured.gate | Should -Be 'pass'
+        $measured.gate | Should -Be 'insufficient'
         Test-Path -LiteralPath (Join-Path $scratch 'session-tl-01') | Should -BeFalse
+    }
+
+    It 'forwards -AllowEmptySampleForTest only when -AllowEmptyInputDelay is set and round-trips through C25 v2' {
+        $emptySampler = New-MockPerfMonSampler -SampleCount 0
+        {
+            & $script:WorkloadScript `
+                -ProfileId 'multisession-density' `
+                -Persona 'light' `
+                -ExecutionMode 'OneShot' `
+                -SessionSid 'session-empty-fail' `
+                -ScratchRoot (Join-Path $TestDrive 'twin-scratch-empty-fail') `
+                -StepCount 2 `
+                -OutputPath (Join-Path $TestDrive 'twin-out-empty-fail\measured.json') `
+                -StepExecutor $script:MockOkStep `
+                -PerfMonSampler $emptySampler `
+                -CleanupScratch
+        } | Should -Throw '*empty series*'
+
+        $outJson = Join-Path $TestDrive 'twin-out-empty-ok\measured.json'
+        $measured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'light' `
+            -ExecutionMode 'OneShot' `
+            -SessionSid 'session-empty-ok' `
+            -ScratchRoot (Join-Path $TestDrive 'twin-scratch-empty-ok') `
+            -StepCount 2 `
+            -WindowHours 0.25 `
+            -AllowEmptyInputDelay `
+            -OutputPath $outJson `
+            -StepExecutor $script:MockOkStep `
+            -PerfMonSampler $emptySampler `
+            -CleanupScratch
+
+        $measured.metrics.Contains('inputDelayMs') | Should -BeFalse
+        $measured.telemetryIntegrity.allLogsUsed | Should -BeFalse
+        $measured.gate | Should -Be 'insufficient'
+
+        $c25 = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'multisession-density' `
+            -Mode 'SandboxBatch' `
+            -SandboxBatchApproval 'go batch twin-empty $1.00' `
+            -MeasuredDataPath $outJson
+        $val = Test-AvdBenchmarkResult -InputObject $c25
+        $val.IsValid | Should -BeTrue -Because ($val.Errors -join '; ')
+        $c25.verdict.experienceGate | Should -Be 'insufficient'
+    }
+
+    It 'aligns experienceGate with C25 compute_experience_gate for <Profile> (n=<SampleN>, p95=<P95>, window=<WindowHrs>)' -TestCases @(
+        @{ Profile = 'multisession-density'; SampleN = 20; P95 = 45.0;  WindowHrs = 0.25; ExpectedGate = 'pass' },
+        @{ Profile = 'multisession-density'; SampleN = 20; P95 = 120.0; WindowHrs = 0.25; ExpectedGate = 'fail' },
+        @{ Profile = 'multisession-density'; SampleN = 19; P95 = 45.0;  WindowHrs = 0.25; ExpectedGate = 'insufficient' },
+        @{ Profile = 'multisession-density'; SampleN = 20; P95 = 45.0;  WindowHrs = 0.1;  ExpectedGate = 'insufficient' },
+        @{ Profile = 'host-logon-storm';     SampleN = 20; P95 = 45.0;  WindowHrs = 0.25; ExpectedGate = 'insufficient' }
+    ) {
+        param($Profile, $SampleN, $P95, $WindowHrs, $ExpectedGate)
+        $sampler = New-MockPerfMonSampler -SampleCount $SampleN -CookedValue $P95
+        $outJson = Join-Path $TestDrive "gate-$Profile-$SampleN-$P95-$WindowHrs\measured.json"
+        $measured = & $script:WorkloadScript `
+            -ProfileId $Profile `
+            -Persona 'light' `
+            -ExecutionMode 'OneShot' `
+            -SessionSid "gate-$SampleN" `
+            -ScratchRoot (Join-Path $TestDrive "scr-gate-$Profile-$SampleN-$P95-$WindowHrs") `
+            -StepCount 2 `
+            -WindowHours $WindowHrs `
+            -OutputPath $outJson `
+            -StepExecutor $script:MockOkStep `
+            -PerfMonSampler $sampler `
+            -CleanupScratch
+
+        $measured.gate | Should -Be $ExpectedGate
+        $measured.telemetryIntegrity.allLogsUsed | Should -BeFalse
+    }
+
+    It 'handles Timeline ExitCode=-1 with stop.txt <StopState> cleanly' -TestCases @(
+        @{ StopState = 'NonEmpty'; ExpectedSuccess = 100.0; ExpectTimeoutMetric = $true },
+        @{ StopState = 'Empty';    ExpectedSuccess = 0.0;   ExpectTimeoutMetric = $false },
+        @{ StopState = 'Absent';   ExpectedSuccess = 0.0;   ExpectTimeoutMetric = $false }
+    ) {
+        param($StopState, $ExpectedSuccess, $ExpectTimeoutMetric)
+        $state = $StopState
+        $mockTlExit = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $argList; $null = $timeoutSec; $null = $workDir
+            if ($state -eq 'NonEmpty') {
+                Set-Content -LiteralPath $stopFile -Value 'stop' -Encoding ascii
+            } elseif ($state -eq 'Absent' -and (Test-Path -LiteralPath $stopFile)) {
+                Remove-Item -LiteralPath $stopFile -Force
+            }
+            return [pscustomobject]@{ ExitCode = -1; TimedOut = $false; StdinClosed = $true; DurationMs = 1500.0; Stdout = ''; Stderr = ''; JobObjectUsed = $true }
+        }.GetNewClosure()
+
+        $outJson = Join-Path $TestDrive "tl-stop-$StopState\measured.json"
+        $measured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'light' `
+            -ExecutionMode 'Timeline' `
+            -SessionSid "tl-stop-$StopState" `
+            -ScratchRoot (Join-Path $TestDrive "scr-tl-stop-$StopState") `
+            -RunDurationSec 15 `
+            -AllowEmptyInputDelay `
+            -OutputPath $outJson `
+            -StepExecutor $mockTlExit `
+            -PerfMonSampler (New-MockPerfMonSampler -SampleCount 0) `
+            -CleanupScratch
+
+        $measured.metrics.stepSuccessRatePct | Should -Be $ExpectedSuccess
+        $measured.metrics.actionLatencyMs.censoredCount | Should -Be 0
+        $measured.metrics.Contains('stepTimeoutRatePct') | Should -Be $ExpectTimeoutMetric
+        if ($ExpectTimeoutMetric) {
+            $measured.metrics.stepTimeoutRatePct | Should -Be 0.0
+        }
+    }
+
+    It 'omits stepTimeoutRatePct on non-timeout step failure and emits complementary timeout rate on timeouts' {
+        $failIdx = @{ N = 0 }
+        $mockFailStep = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $argList; $null = $timeoutSec; $null = $workDir; $null = $stopFile
+            $failIdx.N++
+            $code = if ($failIdx.N -eq 1) { 1 } else { 0 }
+            return [pscustomobject]@{ ExitCode = $code; TimedOut = $false; StdinClosed = $true; DurationMs = 100.0; Stdout = ''; Stderr = ''; JobObjectUsed = $true }
+        }.GetNewClosure()
+
+        $failOut = Join-Path $TestDrive 'oneshot-nontimeout-fail\measured.json'
+        $failMeasured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'light' `
+            -ExecutionMode 'OneShot' `
+            -SessionSid 'oneshot-nt-fail' `
+            -ScratchRoot (Join-Path $TestDrive 'scr-nt-fail') `
+            -StepCount 4 `
+            -AllowEmptyInputDelay `
+            -OutputPath $failOut `
+            -StepExecutor $mockFailStep `
+            -PerfMonSampler (New-MockPerfMonSampler -SampleCount 0) `
+            -CleanupScratch
+
+        $failMeasured.metrics.stepSuccessRatePct | Should -Be 75.0
+        $failMeasured.metrics.actionLatencyMs.censoredCount | Should -Be 0
+        $failMeasured.metrics.Contains('stepTimeoutRatePct') | Should -BeFalse
+
+        $c25 = Invoke-AvdBenchmarkProfile `
+            -ProfileId 'multisession-density' `
+            -Mode 'SandboxBatch' `
+            -SandboxBatchApproval 'go batch twin-nt-fail $1.00' `
+            -MeasuredDataPath $failOut
+        (Test-AvdBenchmarkResult -InputObject $c25).IsValid | Should -BeTrue
+
+        $toIdx = @{ N = 0 }
+        $mockTimeoutStep = {
+            param($exe, $argList, $timeoutSec, $workDir, $stopFile)
+            $null = $exe; $null = $argList; $null = $timeoutSec; $null = $workDir; $null = $stopFile
+            $toIdx.N++
+            if ($toIdx.N -eq 2) {
+                return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; StdinClosed = $true; DurationMs = 10000.0; Stdout = ''; Stderr = ''; JobObjectUsed = $true }
+            }
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; StdinClosed = $true; DurationMs = 100.0; Stdout = '{"success":true}'; Stderr = ''; JobObjectUsed = $true }
+        }.GetNewClosure()
+
+        $toMeasured = & $script:WorkloadScript `
+            -ProfileId 'multisession-density' `
+            -Persona 'light' `
+            -ExecutionMode 'OneShot' `
+            -SessionSid 'oneshot-to-comp' `
+            -ScratchRoot (Join-Path $TestDrive 'scr-to-comp') `
+            -StepCount 3 `
+            -StepTimeoutSec 10 `
+            -AllowEmptyInputDelay `
+            -OutputPath (Join-Path $TestDrive 'oneshot-to-comp\measured.json') `
+            -StepExecutor $mockTimeoutStep `
+            -PerfMonSampler (New-MockPerfMonSampler -SampleCount 0) `
+            -CleanupScratch
+
+        $toMeasured.metrics.stepSuccessRatePct | Should -Be 66.7
+        $toMeasured.metrics.stepTimeoutRatePct | Should -Be 33.3
+        [Math]::Round($toMeasured.metrics.stepSuccessRatePct + $toMeasured.metrics.stepTimeoutRatePct, 1) | Should -Be 100.0
     }
 }
 

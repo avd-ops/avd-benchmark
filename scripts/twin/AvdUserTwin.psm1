@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $script:TwinOfflineFalseSections = @('Sockets', 'Id', 'ClientUpdates', 'ClientResults', 'Survey')
 $script:TwinAllowedConfigKeys = @('Sockets', 'Id', 'ClientUpdates', 'ClientResults', 'Survey', 'HealthIsEnabled', 'HandlersIsEnabled', 'Listener', 'Timeline')
 $script:TwinAllowedPersonas = @('light', 'medium', 'heavy', 'power')
-$script:TwinMitOnlyHandlers = @('Word', 'Excel', 'PowerPoint', 'BrowserEdge', 'PowerShell', 'Clicks', 'Print')
+$script:TwinMitOnlyHandlers = @('Word', 'Excel', 'PowerPoint', 'LightWord', 'LightExcel', 'LightPowerPoint', 'BrowserEdge', 'PowerShell', 'Clicks', 'Print')
 $script:TwinBrowserHandlers = @('BrowserEdge', 'BrowserChrome')
 $script:TwinForbiddenHandlers = @('Outlook', 'Outlookv2', 'AutoItX')
 $script:TwinNonOssBinaryPattern = '^(Interop\.)?(Redemption(64)?\.dll|AutoItX.*\.(dll|exe))$'
