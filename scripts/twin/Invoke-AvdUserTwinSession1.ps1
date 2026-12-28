@@ -1149,7 +1149,7 @@ function Invoke-Session1ProvisionLocalUser {
 
     $existing = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
     if ($null -eq $existing) {
-        $userObj = New-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral AVD benchmark Phase 2b interactive session account'
+        $userObj = New-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral AVD benchmark Phase 2b account'
     } else {
         Set-LocalUser -Name $Username -Password $Password -AccountNeverExpires -PasswordNeverExpires $true -UserMayChangePassword $false
         $userObj = $existing
@@ -1157,6 +1157,13 @@ function Invoke-Session1ProvisionLocalUser {
     $usersMembers = @(Get-LocalGroupMember -Group 'Users' -ErrorAction SilentlyContinue)
     if (@($usersMembers | Where-Object { $_.SID -and $_.SID.Value -eq $userObj.SID.Value }).Count -eq 0) {
         Add-LocalGroupMember -Group 'Users' -Member $Username
+    }
+    $perfMonGroup = Get-LocalGroup -SID 'S-1-5-32-558' -ErrorAction SilentlyContinue
+    if ($null -ne $perfMonGroup) {
+        $perfMembers = @(Get-LocalGroupMember -Group $perfMonGroup.Name -ErrorAction SilentlyContinue)
+        if (@($perfMembers | Where-Object { $_.SID -and $_.SID.Value -eq $userObj.SID.Value }).Count -eq 0) {
+            Add-LocalGroupMember -Group $perfMonGroup.Name -Member $Username
+        }
     }
     $adminMembers = @(Get-LocalGroupMember -Group 'Administrators' -ErrorAction SilentlyContinue)
     if (@($adminMembers | Where-Object { $_.SID -and $_.SID.Value -eq $userObj.SID.Value }).Count -gt 0) {

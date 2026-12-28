@@ -663,4 +663,42 @@ $json = $rep | ConvertTo-Json -Depth 6
         $rawThumb = '{"thumb":"' + ('A1B2C3D4' * 5) + '"}'
         { Assert-LauncherNoLeaks -Text $rawThumb } | Should -Throw '*raw-thumbprint*'
     }
+
+    It 'Enforces real-Windows LocalUser description length, PerfMon Users SID, x64 SendInput struct size, and WebDriver PATH' {
+        $sess1Text = Get-Content -LiteralPath $script:Session1Script -Raw
+        $descMatch = [regex]::Match($sess1Text, "New-LocalUser[^\r\n]*-Description\s+'([^']*)'")
+        $descMatch.Success | Should -BeTrue
+        $descVal = $descMatch.Groups[1].Value
+        $descVal.Length | Should -BeLessOrEqual 48
+        if (Get-Command New-LocalUser -ErrorAction SilentlyContinue) {
+            $lenAttr = (Get-Command New-LocalUser).Parameters['Description'].Attributes |
+                Where-Object { $_ -is [System.Management.Automation.ValidateLengthAttribute] } |
+                Select-Object -First 1
+            if ($null -ne $lenAttr) {
+                $descVal.Length | Should -BeLessOrEqual $lenAttr.MaxLength
+            }
+        }
+
+        $sess1Text | Should -Match "Get-LocalGroup -SID 'S-1-5-32-558'"
+        $sess1Text | Should -Match "Add-LocalGroupMember -Group \`$perfMonGroup\.Name -Member \`$Username"
+        $sess1Text | Should -Match "Refusing administrative privileges on ephemeral session user"
+
+        $workloadText = Get-Content -LiteralPath $script:WorkloadScript -Raw
+        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\nAdd-Type")
+        $csMatch.Success | Should -BeTrue
+        $probeCs = $csMatch.Groups[1].Value
+        $probeCs | Should -Match 'public MOUSEINPUT mi;'
+        $probeCs | Should -Match 'if \(injected != 2\)'
+        $probeCs | Should -Match 'AttachThreadInput'
+
+        $uniqueNs = 'AvdBenchmarkTest_' + ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        $testCs = $probeCs.Replace('namespace AvdBenchmark {', "namespace $uniqueNs {")
+        $testCs += "`nnamespace $uniqueNs { public static class InputSizeHelper { public static int SizeOfInput() { return Marshal.SizeOf(typeof(TwinWin32Probe).GetNestedType(""INPUT"", System.Reflection.BindingFlags.NonPublic)); } } }"
+        Add-Type -TypeDefinition $testCs -Language CSharp -ErrorAction Stop
+        $expectedSize = if ([IntPtr]::Size -eq 8) { 40 } else { 28 }
+        ([type]"$uniqueNs.InputSizeHelper")::SizeOfInput() | Should -Be $expectedSize
+
+        $pathEnvMatches = [regex]::Matches($workloadText, '-EnvironmentVariables\s+@\{\s*PATH\s*=\s*"\$twinDir;\$\(\$env:PATH\)"\s*\}')
+        $pathEnvMatches.Count | Should -Be 2
+    }
 }
