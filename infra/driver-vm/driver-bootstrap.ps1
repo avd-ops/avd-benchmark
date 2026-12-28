@@ -377,6 +377,38 @@ namespace AvdDriverWin32
         public UIntPtr PeakJobMemoryUsed;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
     public static class NativeMethods
     {
         public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
@@ -392,6 +424,10 @@ namespace AvdDriverWin32
         public const int UOI_NAME = 2;
         public const int JobObjectExtendedLimitInformation = 9;
         public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        public const uint CREATE_SUSPENDED = 0x00000004;
+        public const uint WAIT_OBJECT_0 = 0x00000000;
+        public const uint WAIT_TIMEOUT = 0x00000102;
+        public const uint INFINITE = 0xFFFFFFFF;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr CreateFileW(
@@ -468,6 +504,38 @@ namespace AvdDriverWin32
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CreateProcessW(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            IntPtr lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint ResumeThread(IntPtr hThread);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
     }
 }
 '@
@@ -676,7 +744,8 @@ function Set-DriverProtectedDirectoryAcl {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$DirectoryPath,
-        [Parameter()][string]$ExtraFullControlSid = ''
+        [Parameter()][string]$ExtraFullControlSid = '',
+        [Parameter()][string]$ExtraTraverseSid = ''
     )
 
     if (-not ($IsWindows -or $PSVersionTable.PSEdition -eq 'Desktop')) {
@@ -713,6 +782,15 @@ function Set-DriverProtectedDirectoryAcl {
         }
         $driverSidObj = [System.Security.Principal.SecurityIdentifier]::new($ExtraFullControlSid)
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($driverSidObj, 'FullControl', $inherit, $prop, 'Allow'))
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExtraTraverseSid)) {
+        if ($ExtraTraverseSid -notmatch '^S-1-5-(?:\d+-){2,}\d+$') {
+            throw "Invalid Windows SID format for traverse-only ACE: '$ExtraTraverseSid'."
+        }
+        $traverseSidObj = [System.Security.Principal.SecurityIdentifier]::new($ExtraTraverseSid)
+        $traverseRights = [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($traverseSidObj, $traverseRights, [System.Security.AccessControl.InheritanceFlags]::None, [System.Security.AccessControl.PropagationFlags]::None, 'Allow'))
     }
 
     [System.IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $acl)
@@ -891,7 +969,6 @@ function Invoke-DriverPrepareScratch {
         New-Item -ItemType Directory -Path $safeScratch -Force | Out-Null
     }
     $safeScratch = Assert-DriverSafePathNoReparse -Path $safeScratch -Purpose 'ScratchRoot'
-    Set-DriverProtectedDirectoryAcl -DirectoryPath $safeScratch
 
     $sessionDir = ''
     if (-not [string]::IsNullOrWhiteSpace($Sid)) {
@@ -900,11 +977,14 @@ function Invoke-DriverPrepareScratch {
         }
         $candidate = Join-Path $safeScratch $Sid
         $sessionDir = Assert-DriverSafePathNoReparse -Path $candidate -Purpose 'DriverSidScratchDir'
+        Set-DriverProtectedDirectoryAcl -DirectoryPath $safeScratch -ExtraTraverseSid $Sid
         if (-not (Test-Path -LiteralPath $sessionDir -PathType Container)) {
             New-Item -ItemType Directory -Path $sessionDir -Force | Out-Null
         }
         $sessionDir = Assert-DriverSafePathNoReparse -Path $sessionDir -Purpose 'DriverSidScratchDir'
         Set-DriverProtectedDirectoryAcl -DirectoryPath $sessionDir -ExtraFullControlSid $Sid
+    } else {
+        Set-DriverProtectedDirectoryAcl -DirectoryPath $safeScratch
     }
 
     return [pscustomobject]@{
@@ -985,6 +1065,47 @@ function Test-DriverInteractiveSession {
     }
 }
 
+function Format-DriverWindowsCommandLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter()][string[]]$Arguments = @()
+    )
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($token in @(@($ExecutablePath) + @($Arguments))) {
+        $s = [string]$token
+        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') {
+            $parts.Add($s)
+            continue
+        }
+        $sb = [System.Text.StringBuilder]::new()
+        [void]$sb.Append('"')
+        $bsCount = 0
+        foreach ($ch in $s.ToCharArray()) {
+            if ($ch -eq '\') {
+                $bsCount++
+            } elseif ($ch -eq '"') {
+                [void]$sb.Append('\', ($bsCount * 2) + 1)
+                [void]$sb.Append('"')
+                $bsCount = 0
+            } else {
+                if ($bsCount -gt 0) {
+                    [void]$sb.Append('\', $bsCount)
+                    $bsCount = 0
+                }
+                [void]$sb.Append($ch)
+            }
+        }
+        if ($bsCount -gt 0) {
+            [void]$sb.Append('\', $bsCount * 2)
+        }
+        [void]$sb.Append('"')
+        $parts.Add($sb.ToString())
+    }
+    return ($parts -join ' ')
+}
+
 function Invoke-DriverWithKillOnCloseJob {
     [CmdletBinding()]
     param(
@@ -1026,7 +1147,8 @@ function Invoke-DriverWithKillOnCloseJob {
     }
 
     $ptr = [IntPtr]::Zero
-    $proc = $null
+    $pi = New-Object AvdDriverWin32.PROCESS_INFORMATION
+    $invalidHandle = [IntPtr]::new(-1)
     try {
         $ext = New-Object AvdDriverWin32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
         $ext.BasicLimitInformation.LimitFlags = [AvdDriverWin32.NativeMethods]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -1045,39 +1167,78 @@ function Invoke-DriverWithKillOnCloseJob {
             throw "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (Win32 error $err)."
         }
 
-        $psi = [System.Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $safeExe
-        foreach ($arg in $Arguments) {
-            [void]$psi.ArgumentList.Add($arg)
-        }
-        $psi.UseShellExecute = $false
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if ($null -eq $proc) {
-            throw "Failed to start driver process '$safeExe'."
+        $cmdLine = Format-DriverWindowsCommandLine -ExecutablePath $safeExe -Arguments $Arguments
+        $cmdLineSb = [System.Text.StringBuilder]::new($cmdLine)
+        $si = New-Object AvdDriverWin32.STARTUPINFO
+        $si.cb = [System.Runtime.InteropServices.Marshal]::SizeOf([type][AvdDriverWin32.STARTUPINFO])
+
+        $created = [AvdDriverWin32.NativeMethods]::CreateProcessW(
+            $safeExe,
+            $cmdLineSb,
+            [IntPtr]::Zero,
+            [IntPtr]::Zero,
+            $false,
+            [AvdDriverWin32.NativeMethods]::CREATE_SUSPENDED,
+            [IntPtr]::Zero,
+            [IntPtr]::Zero,
+            [ref]$si,
+            [ref]$pi
+        )
+        if (-not $created) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "CreateProcessW(CREATE_SUSPENDED) failed for '$safeExe' (Win32 error $err)."
         }
 
-        $assignOk = [AvdDriverWin32.NativeMethods]::AssignProcessToJobObject($hJob, $proc.Handle)
+        $assignOk = [AvdDriverWin32.NativeMethods]::AssignProcessToJobObject($hJob, $pi.hProcess)
         if (-not $assignOk) {
             $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            $proc.Kill($true)
+            [void][AvdDriverWin32.NativeMethods]::TerminateProcess($pi.hProcess, 1)
             throw "AssignProcessToJobObject failed (Win32 error $err)."
         }
 
-        $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
-        if (-not $exited) {
+        $resumePrev = [AvdDriverWin32.NativeMethods]::ResumeThread($pi.hThread)
+        if ($resumePrev -eq [uint32]::MaxValue) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            [void][AvdDriverWin32.NativeMethods]::TerminateJobObject($hJob, 1)
+            throw "ResumeThread failed (Win32 error $err)."
+        }
+
+        $waitMs = [uint32]([Math]::Min([long]$TimeoutSeconds * 1000L, [long]([uint32]::MaxValue - 1)))
+        $waitRes = [AvdDriverWin32.NativeMethods]::WaitForSingleObject($pi.hProcess, $waitMs)
+        if ($waitRes -eq [AvdDriverWin32.NativeMethods]::WAIT_TIMEOUT) {
+            [void][AvdDriverWin32.NativeMethods]::TerminateJobObject($hJob, 1)
             throw "Driver process exceeded MaxWaitSeconds ($TimeoutSeconds s) and will be terminated on job close."
+        }
+        if ($waitRes -ne [AvdDriverWin32.NativeMethods]::WAIT_OBJECT_0) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            [void][AvdDriverWin32.NativeMethods]::TerminateJobObject($hJob, 1)
+            throw "WaitForSingleObject failed with result $waitRes (Win32 error $err)."
+        }
+
+        [uint32]$exitCode = 0
+        $gotExit = [AvdDriverWin32.NativeMethods]::GetExitCodeProcess($pi.hProcess, [ref]$exitCode)
+        if (-not $gotExit) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "GetExitCodeProcess failed (Win32 error $err)."
         }
 
         return [pscustomobject]@{
-            ExitCode       = $proc.ExitCode
+            ExitCode       = [int]$exitCode
             KillOnJobClose = $true
             JobLimitFlags  = '0x00002000'
-            Details        = [pscustomobject]@{ ProcessId = $proc.Id }
+            Details        = [pscustomobject]@{ ProcessId = [int]$pi.dwProcessId }
         }
     } finally {
-        if ($null -ne $proc) { $proc.Dispose() }
+        if ($pi.hThread -ne [IntPtr]::Zero -and $pi.hThread -ne $invalidHandle) {
+            [void][AvdDriverWin32.NativeMethods]::CloseHandle($pi.hThread)
+        }
+        if ($pi.hProcess -ne [IntPtr]::Zero -and $pi.hProcess -ne $invalidHandle) {
+            [void][AvdDriverWin32.NativeMethods]::CloseHandle($pi.hProcess)
+        }
         if ($ptr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
-        [void][AvdDriverWin32.NativeMethods]::CloseHandle($hJob)
+        if ($hJob -ne [IntPtr]::Zero -and $hJob -ne $invalidHandle) {
+            [void][AvdDriverWin32.NativeMethods]::CloseHandle($hJob)
+        }
     }
 }
 
@@ -1752,97 +1913,127 @@ switch ($Action) {
     }
 
     'Start' {
-        $egressCheck = Invoke-DriverCheckEgressIsolation `
-            -Canaries $CanaryEndpoints `
-            -InternalHealth $InternalHealthEndpoint `
-            -DefaultOutboundAccess $SubnetDefaultOutboundAccess `
-            -NsgFlag $NsgEnabled `
-            -Probe $EgressProbe
+        try {
+            $egressCheck = Invoke-DriverCheckEgressIsolation `
+                -Canaries $CanaryEndpoints `
+                -InternalHealth $InternalHealthEndpoint `
+                -DefaultOutboundAccess $SubnetDefaultOutboundAccess `
+                -NsgFlag $NsgEnabled `
+                -Probe $EgressProbe
 
-        $bundleCheck = Test-DriverBundleManifest -InstallRootPath $InstallRoot -RunnerPath $ScenarioRunnerPath
-        $needsDxgi = $RequireDxgi.IsPresent -or ($ScenarioId -eq 'gpu-remoting-ux') -or ($PrimaryEndpoint -like 'clientDecodedFps*')
-        if ($needsDxgi) {
-            if (-not $script:DriverSkuCatalog.ContainsKey($DriverVmSku) -or -not [bool]$script:DriverSkuCatalog[$DriverVmSku].gpuDecode) {
-                throw "Pre-spend GPU decode check failed: DriverVmSku '$DriverVmSku' does not have gpuDecode=true required for DXGI capture (ScenarioId='$ScenarioId', PrimaryEndpoint='$PrimaryEndpoint')."
-            }
-        }
-
-        $sessionCheck = Test-DriverInteractiveSession -ExpectedSessionsPerVm $SessionsPerDriverVm -Validator $SessionValidator
-        if ([string]::IsNullOrWhiteSpace($DriverSid) -or $DriverSid -notmatch '^S-1-5-(?:\d+-){2,}\d+$') {
-            throw "A valid Windows DriverSid (S-1-5-...) is required for per-SID scratch isolation."
-        }
-        $perSidDir = Assert-DriverSafePathNoReparse -Path (Join-Path $ScratchRoot $DriverSid) -Purpose 'DriverSidScratchDir'
-        if (-not (Test-Path -LiteralPath $perSidDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $perSidDir -Force | Out-Null
-            $perSidDir = Assert-DriverSafePathNoReparse -Path $perSidDir -Purpose 'DriverSidScratchDir'
-        }
-        $scratchInfo = [pscustomobject]@{
-            ScratchRoot       = $ScratchRoot
-            SecretsRoot       = $SecretsRoot
-            PerSidScratchPath = $perSidDir
-        }
-        $progressFile = Get-DriverSessionProgressPath -ScratchPath $ScratchRoot -Sid $DriverSid
-
-        $jobExecTarget = if (-not [string]::IsNullOrWhiteSpace($bundleCheck.ScenarioRunnerPath)) {
-            $bundleCheck.ScenarioRunnerPath
-        } elseif (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath)) {
-            $ClientExecutablePath
-        } else {
-            ''
-        }
-
-        $jobResult = $null
-        if (-not [string]::IsNullOrWhiteSpace($jobExecTarget) -or $null -ne $JobProcessRunner) {
-            $argsList = [System.Collections.Generic.List[string]]::new()
-            if (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath) -and $jobExecTarget -ne $ClientExecutablePath) {
-                $null = Assert-DriverSafePathNoReparse -Path $ClientExecutablePath -Purpose 'ClientExecutablePath'
-                $argsList.Add('--client-path')
-                $argsList.Add($ClientExecutablePath)
-            }
-            $argsList.Add('--scratch-dir')
-            $argsList.Add($scratchInfo.PerSidScratchPath)
+            $bundleCheck = Test-DriverBundleManifest -InstallRootPath $InstallRoot -RunnerPath $ScenarioRunnerPath
+            $needsDxgi = $RequireDxgi.IsPresent -or ($ScenarioId -eq 'gpu-remoting-ux') -or ($PrimaryEndpoint -like 'clientDecodedFps*')
             if ($needsDxgi) {
-                $argsList.Add('--require-dxgi')
+                if (-not $script:DriverSkuCatalog.ContainsKey($DriverVmSku) -or -not [bool]$script:DriverSkuCatalog[$DriverVmSku].gpuDecode) {
+                    throw "Pre-spend GPU decode check failed: DriverVmSku '$DriverVmSku' does not have gpuDecode=true required for DXGI capture (ScenarioId='$ScenarioId', PrimaryEndpoint='$PrimaryEndpoint')."
+                }
             }
-            $jobResult = Invoke-DriverWithKillOnCloseJob -ExecutablePath $jobExecTarget -Arguments @($argsList) -TimeoutSeconds $MaxWaitSeconds -Runner $JobProcessRunner
-        } elseif ($null -ne $TaskOperator) {
-            $jobResult = & $TaskOperator 'Start' @{
-                taskName          = $TaskName
-                sessionId         = $sessionCheck.SessionId
-                inputDesktopName  = $sessionCheck.InputDesktopName
-                killOnJobClose    = $true
-                requireDxgi       = $needsDxgi
-                perSidScratchPath = $scratchInfo.PerSidScratchPath
+
+            $sessionCheck = Test-DriverInteractiveSession -ExpectedSessionsPerVm $SessionsPerDriverVm -Validator $SessionValidator
+            if ([string]::IsNullOrWhiteSpace($DriverSid) -or $DriverSid -notmatch '^S-1-5-(?:\d+-){2,}\d+$') {
+                throw "A valid Windows DriverSid (S-1-5-...) is required for per-SID scratch isolation."
             }
-        } else {
-            $jobResult = Start-ScheduledTask -TaskName $TaskName
-        }
+            $perSidDir = Assert-DriverSafePathNoReparse -Path (Join-Path $ScratchRoot $DriverSid) -Purpose 'DriverSidScratchDir'
+            if (-not (Test-Path -LiteralPath $perSidDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $perSidDir -Force | Out-Null
+                $perSidDir = Assert-DriverSafePathNoReparse -Path $perSidDir -Purpose 'DriverSidScratchDir'
+            }
+            $scratchInfo = [pscustomobject]@{
+                ScratchRoot       = $ScratchRoot
+                SecretsRoot       = $SecretsRoot
+                PerSidScratchPath = $perSidDir
+            }
+            $progressFile = Get-DriverSessionProgressPath -ScratchPath $ScratchRoot -Sid $DriverSid
 
-        $record = ([ordered]@{
-            schema              = 'avdbm-driver-progress/v1'
-            batchId             = $BatchId
-            phase               = 'started'
-            sessionId           = $sessionCheck.SessionId
-            inputDesktopName    = $sessionCheck.InputDesktopName
-            sessionsPerDriverVm = $SessionsPerDriverVm
-            killOnJobClose      = $true
-            exitCode            = if ($null -ne $jobResult -and $jobResult.PSObject.Properties['ExitCode']) { [int]$jobResult.ExitCode } else { 0 }
-        } | ConvertTo-Json -Compress)
+            $jobExecTarget = if (-not [string]::IsNullOrWhiteSpace($bundleCheck.ScenarioRunnerPath)) {
+                $bundleCheck.ScenarioRunnerPath
+            } elseif (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath)) {
+                $ClientExecutablePath
+            } else {
+                ''
+            }
 
-        $enc = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::AppendAllText($progressFile, $record + "`n", $enc)
+            $jobResult = $null
+            if (-not [string]::IsNullOrWhiteSpace($jobExecTarget) -or $null -ne $JobProcessRunner) {
+                $argsList = [System.Collections.Generic.List[string]]::new()
+                if (-not [string]::IsNullOrWhiteSpace($ClientExecutablePath) -and $jobExecTarget -ne $ClientExecutablePath) {
+                    $null = Assert-DriverSafePathNoReparse -Path $ClientExecutablePath -Purpose 'ClientExecutablePath'
+                    $argsList.Add('--client-path')
+                    $argsList.Add($ClientExecutablePath)
+                }
+                $argsList.Add('--scratch-dir')
+                $argsList.Add($scratchInfo.PerSidScratchPath)
+                if ($needsDxgi) {
+                    $argsList.Add('--require-dxgi')
+                }
+                $jobResult = Invoke-DriverWithKillOnCloseJob -ExecutablePath $jobExecTarget -Arguments @($argsList) -TimeoutSeconds $MaxWaitSeconds -Runner $JobProcessRunner
+            } elseif ($null -ne $TaskOperator) {
+                $jobResult = & $TaskOperator 'Start' @{
+                    taskName          = $TaskName
+                    sessionId         = $sessionCheck.SessionId
+                    inputDesktopName  = $sessionCheck.InputDesktopName
+                    killOnJobClose    = $true
+                    requireDxgi       = $needsDxgi
+                    perSidScratchPath = $scratchInfo.PerSidScratchPath
+                }
+            } else {
+                $jobResult = Start-ScheduledTask -TaskName $TaskName
+            }
 
-        return [pscustomobject]@{
-            Action                  = 'Start'
-            SessionVerified         = $true
-            EgressIsolationVerified = $egressCheck.IsolationVerified
-            InstallRootVerified     = $true
-            RequireDxgi             = $needsDxgi
-            SessionId               = $sessionCheck.SessionId
-            InputDesktopName        = $sessionCheck.InputDesktopName
-            KillOnJobClose          = $true
-            ProgressPath            = $progressFile
-            JobResult               = $jobResult
+            $record = ([ordered]@{
+                schema              = 'avdbm-driver-progress/v1'
+                batchId             = $BatchId
+                phase               = 'started'
+                sessionId           = $sessionCheck.SessionId
+                inputDesktopName    = $sessionCheck.InputDesktopName
+                sessionsPerDriverVm = $SessionsPerDriverVm
+                killOnJobClose      = $true
+                exitCode            = if ($null -ne $jobResult -and $jobResult.PSObject.Properties['ExitCode']) { [int]$jobResult.ExitCode } else { 0 }
+            } | ConvertTo-Json -Compress)
+
+            $enc = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::AppendAllText($progressFile, $record + "`n", $enc)
+
+            return [pscustomobject]@{
+                Action                  = 'Start'
+                SessionVerified         = $true
+                EgressIsolationVerified = $egressCheck.IsolationVerified
+                InstallRootVerified     = $true
+                RequireDxgi             = $needsDxgi
+                SessionId               = $sessionCheck.SessionId
+                InputDesktopName        = $sessionCheck.InputDesktopName
+                KillOnJobClose          = $true
+                ProgressPath            = $progressFile
+                JobResult               = $jobResult
+            }
+        } catch {
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($DriverSid) -and $DriverSid -match '^S-1-5-(?:\d+-){2,}\d+$' -and -not [string]::IsNullOrWhiteSpace($ScratchRoot)) {
+                    $errDir = Join-Path $ScratchRoot $DriverSid
+                    $errDirItem = Get-Item -LiteralPath $errDir -Force -ErrorAction SilentlyContinue
+                    if ($null -ne $errDirItem -and $errDirItem.PSIsContainer -and (($errDirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                        $errProgress = Join-Path $errDir 'driver-progress.jsonl'
+                        $errFileItem = Get-Item -LiteralPath $errProgress -Force -ErrorAction SilentlyContinue
+                        if ($null -eq $errFileItem -or (($errFileItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                            $errMsg = [string]$_.Exception.Message
+                            if ($errMsg.Length -gt 512) {
+                                $errMsg = $errMsg.Substring(0, 512)
+                            }
+                            $errRecord = ([ordered]@{
+                                schema  = 'avdbm-driver-progress/v1'
+                                batchId = $BatchId
+                                phase   = 'failed'
+                                error   = $errMsg
+                            } | ConvertTo-Json -Compress)
+                            $encErr = [System.Text.UTF8Encoding]::new($false)
+                            [System.IO.File]::AppendAllText($errProgress, $errRecord + "`n", $encErr)
+                        }
+                    }
+                }
+            } catch {
+                # Best-effort diagnostic logging must never mask the original Start failure.
+            }
+            throw
         }
     }
 
