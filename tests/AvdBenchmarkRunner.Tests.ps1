@@ -1411,6 +1411,25 @@ Describe '12. Allowlisted In-Batch Redactor & Archive Scanner' {
         [System.IO.File]::WriteAllBytes((Join-Path $corruptSrc 'broken.zip'), [byte[]]@(0x50, 0x4B, 0x00, 0x00))
         { Invoke-RunnerArchiveRedaction -SourceDirectory $corruptSrc -OutputDirectory $corruptOut } | Should -Throw
     }
+
+    It 'Preserves unquoted JSON boolean and null literals while redacting quoted and unquoted secrets' {
+        $rawJson = '{"noWinlogonPassword":true,"hasSecret":false,"clientSecret":null,"password":"real-secret-value","quotedTruePassword":"true","ok":true}'
+        $redactedJson = Protect-RunnerRedactedText -Text $rawJson
+        $parsed = $redactedJson | ConvertFrom-Json
+        $parsed.noWinlogonPassword | Should -BeTrue
+        $parsed.hasSecret | Should -BeFalse
+        ($null -eq $parsed.clientSecret) | Should -BeTrue
+        $parsed.ok | Should -BeTrue
+        $parsed.password | Should -Be '<secret>'
+        $parsed.quotedTruePassword | Should -Be '<secret>'
+        $redactedJson | Should -Not -Match 'real-secret-value'
+
+        { Test-RunnerRedactedBytes -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($redactedJson)) -ContextLabel 'json-bool-null-check' } | Should -Not -Throw
+
+        $unquotedSecrets = 'password=trueSecret123 password=SuperSecret! AccountKey=dGVzdC1rZXktMDAwMQ=='
+        $redactedUnquoted = Protect-RunnerRedactedText -Text $unquotedSecrets
+        $redactedUnquoted | Should -Be 'password=<secret> password=<secret> AccountKey=<secret>'
+    }
 }
 
 Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene' {
