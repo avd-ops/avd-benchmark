@@ -634,31 +634,86 @@ function Invoke-AvdV2StatisticalComparison {
 function Protect-AvdV2RunRedaction {
     <#
     .SYNOPSIS
-        Fail-closed in-batch redaction scanner verifying zero PII, GUIDs, SIDs, UNC paths, or tokens leave the RG.
+        Fail-closed in-batch redaction scanner verifying zero PII, GUIDs, SIDs, UNC paths, tokens, or control/bidi chars leave the RG.
+    .DESCRIPTION
+        Scans serialized run bundles or telemetry payloads for GUIDs, Windows SIDs, UPNs/emails,
+        private and public IPv4 literals, IPv6 addresses, SMB/UNC shares, commercial and sovereign
+        Azure endpoints (.opinsights.*, .monitor.*, .blob.*, .file.*, .windows.net), PEM keys,
+        SAS tokens, JWT/Bearer tokens, provider tokens, Unicode bidi/Tag characters (U+E0000..U+E007F),
+        caller-supplied known hostnames, and raw media fields.
+        Note: executionTransport 'log-analytics-only' performs telemetry redaction post-ingestion
+        rather than in-batch at the runner boundary.
     .PARAMETER RunObject
         Run bundle object or JSON string to scan for sensitive patterns.
+    .PARAMETER KnownHostnames
+        Optional list of known hostnames or private FQDNs that must not survive redaction.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$RunObject)
+    param(
+        [Parameter(Mandatory)]$RunObject,
+        [Parameter()][string[]]$KnownHostnames = @()
+    )
 
     $json = if ($RunObject -is [string]) { $RunObject } else { $RunObject | ConvertTo-Json -Depth 12 }
     $violations = [System.Collections.Generic.List[string]]::new()
+    $addViolation = {
+        param([string]$Tag)
+        if (-not $violations.Contains($Tag)) {
+            $violations.Add($Tag)
+        }
+    }
 
     $patterns = [ordered]@{
-        'guid'         = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
-        'windows-sid'  = '\bS-1-5-(?:\d+-){2,}\d+\b'
-        'email-upn'    = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
-        'ipv4'         = '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
-        'unc-or-share'       = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
-        'sovereign-endpoint' = '\.(core\.usgovcloudapi\.net|core\.microsoft\.scloud|core\.eaglex\.ic\.gov|vault\.usgovcloudapi\.net|vault\.microsoft\.scloud|vault\.eaglex\.ic\.gov)\b'
-        'azure-id'           = '/subscriptions/[0-9a-fA-F-]{36}'
-        'bearer-token' = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
-        'raw-media'    = '"(screenshot|screenshotBase64|windowTitle)"\s*:'
+        'guid'                = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+        'windows-sid'         = '\bS-1-5-(?:\d+-){2,}\d+\b'
+        'email-upn'           = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+        'ipv6'                = '(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?|::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,7}|1))(?![A-Za-z0-9:])'
+        'unc-or-share'        = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|smb://[A-Za-z0-9._-]+/[^\s"]+|\.file\.core\.windows\.net)'
+        'azure-endpoint'      = '\.(opinsights\.azure\.(?:com|us|microsoft\.scloud|eaglex\.ic\.gov)|monitor\.azure\.(?:com|us|microsoft\.scloud|eaglex\.ic\.gov)|blob\.core\.windows\.net|file\.core\.windows\.net|windows\.net|onmicrosoft\.(?:com|us))\b'
+        'sovereign-endpoint'  = '\.(core\.usgovcloudapi\.net|core\.microsoft\.scloud|core\.eaglex\.ic\.gov|vault\.(?:azure\.net|usgovcloudapi\.net|microsoft\.scloud|eaglex\.ic\.gov)|opinsights\.azure\.(?:us|microsoft\.scloud|eaglex\.ic\.gov)|monitor\.azure\.(?:us|microsoft\.scloud|eaglex\.ic\.gov))\b'
+        'azure-id'            = '/subscriptions/[0-9a-fA-F-]{36}'
+        'bearer-token'        = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
+        'pem-private-key'     = '-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----'
+        'sas-token'           = '(?:(?:[?&]|%26)(?:sig|se|sv|st|sp|spr|srt|ss)(?:=|%3[dD])[^\s"''&]+|SharedAccessSignature(?:\s*=\s*|%3[dD])[^\s"'';\}]+)'
+        'provider-token'      = '\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b'
+        'unicode-bidi-or-tag' = '([\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]|\\u200[b-fB-F]|\\u202[a-eA-E]|\\u206[6-9]|\\u[fF][eE][fF][fF]|\\u[dD][bB]40\\u[dD][cC][0-7][0-9a-fA-F])'
+        'raw-media'           = '"(screenshot|screenshotBase64|windowTitle)"\s*:'
     }
 
     foreach ($name in $patterns.Keys) {
         if ($json -match $patterns[$name]) {
-            $violations.Add($name)
+            & $addViolation $name
+        }
+    }
+
+    $ipv4Matches = [regex]::Matches($json, '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b')
+    foreach ($m in $ipv4Matches) {
+        & $addViolation 'ipv4'
+        $octets = $m.Value.Split('.')
+        $a = [int]$octets[0]
+        $b = [int]$octets[1]
+        $isPrivate = ($a -eq 10) -or
+            ($a -eq 127) -or
+            ($a -eq 0) -or
+            ($a -eq 169 -and $b -eq 254) -or
+            ($a -eq 172 -and $b -ge 16 -and $b -le 31) -or
+            ($a -eq 192 -and $b -eq 168) -or
+            ($a -eq 100 -and $b -ge 64 -and $b -le 127)
+        if ($isPrivate) {
+            & $addViolation 'ipv4-private'
+        } else {
+            & $addViolation 'ipv4-public'
+        }
+    }
+
+    foreach ($hn in @($KnownHostnames)) {
+        if ([string]::IsNullOrWhiteSpace($hn)) { continue }
+        $trimmed = $hn.Trim()
+        if ($trimmed.Length -lt 3) { continue }
+        $escaped = [regex]::Escape($trimmed)
+        if ([regex]::IsMatch($json, "(?<![A-Za-z0-9._-])$escaped(?![A-Za-z0-9._-])", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            & $addViolation 'known-hostname'
+            break
         }
     }
 
@@ -1466,6 +1521,396 @@ function Test-AvdV2CapabilityComparability {
     return $result
 }
 
+function ConvertFrom-ByoAvdTarget {
+    <#
+    .SYNOPSIS
+        Converts explicit parameters, byo-deployer-handoff/v1 JSON, or a C11 host pool slice into a BYO TargetAdapter.
+    .DESCRIPTION
+        Cross-checks declared hostPlacement against C11 sessionHosts.arcConnected and
+        sessionHosts.azureLocalHosts when present to reject placement spoofing, rejects mixed
+        pools and L3 disconnected Azure Local environments, emits targetSource = 'byo-external-attach',
+        marks costNormalizationStatus = 'unavailable-byo' and inferenceClass = 'observational-only'
+        for non-Azure targets, strips any raw GUIDs/ARM IDs/hostnames, and fails closed on
+        live arc-run-command execution until Wave 2C.
+    .PARAMETER InputObject
+        Optional JSON string, hashtable, or PSObject representing a byo-deployer-handoff/v1 payload or C11 hostPool slice.
+    .PARAMETER HostPlacement
+        Target host placement (azure, azure-local, or avd-hybrid; mixed and L3 disconnected are rejected).
+    .PARAMETER Cloud
+        Target Azure cloud profile (commercial, usgov, ussec, or usnat).
+    .PARAMETER Connectivity
+        Connectivity tier (connected or intermittent; disconnected / L3 is rejected).
+    .PARAMETER ExecutionTransport
+        Benchmark execution or telemetry transport (log-analytics-only, manual-ingest, rdp-session-harness, arc-run-command, or azure-run-command).
+    .PARAMETER Hypervisor
+        Virtualization layer identifier per ADR 0069.
+    .PARAMETER Vcpu
+        Nominal vCPU count per session host for performance-only capacity descriptors.
+    .PARAMETER MemoryGiB
+        Nominal memory in GiB per session host for performance-only capacity descriptors.
+    .PARAMETER VmSku
+        Optional Azure VM SKU (for hostPlacement = 'azure') or capacity descriptor override.
+    .PARAMETER OsDiskType
+        OS disk type identifier from the benchmark-run-v2 enum.
+    .PARAMETER ProfileStorageSku
+        FSLogix profile storage SKU identifier from the benchmark-run-v2 enum.
+    .PARAMETER ResidualBillingWindowHours
+        Optional residual billing window hours disclosed for BYO/Azure Local resources.
+    .PARAMETER ProductionPool
+        Whether the target host pool serves production users (must be $false for arc-run-command).
+    .PARAMETER AllowInvasiveProbes
+        Whether invasive probes are requested (must be $false for arc-run-command).
+    .PARAMETER GoBatchApproved
+        Whether an explicit 'go batch <id> $<total>' approval was recorded (must be $true for arc-run-command).
+    .PARAMETER WrittenCostEstimateUsd
+        Written cost estimate ceiling in USD (required when executionTransport is arc-run-command).
+    .PARAMETER ApprovalBatchHash
+        64-char lowercase hex SHA-256 hash of the approved batch record (required for arc-run-command).
+    .PARAMETER TeardownDeadlineUtc
+        ISO-8601 UTC teardown deadline timestamp (required for arc-run-command).
+    .PARAMETER ExecuteLive
+        When set with arc-run-command, fails closed because live Arc Run Command execution ships in Wave 2C.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]$InputObject = $null,
+        [Parameter()][string]$HostPlacement = '',
+        [Parameter()][string]$Cloud = 'commercial',
+        [Parameter()][string]$Connectivity = 'connected',
+        [Parameter()][string]$ExecutionTransport = '',
+        [Parameter()][string]$Hypervisor = '',
+        [Parameter()][int]$Vcpu = 8,
+        [Parameter()][int]$MemoryGiB = 32,
+        [Parameter()][string]$VmSku = '',
+        [Parameter()][string]$OsDiskType = '',
+        [Parameter()][string]$ProfileStorageSku = '',
+        [Parameter()][double]$ResidualBillingWindowHours = 0,
+        [Parameter()][Nullable[bool]]$ProductionPool = $null,
+        [Parameter()][Nullable[bool]]$AllowInvasiveProbes = $null,
+        [Parameter()][Nullable[bool]]$GoBatchApproved = $null,
+        [Parameter()][Nullable[double]]$WrittenCostEstimateUsd = $null,
+        [Parameter()][string]$ApprovalBatchHash = '',
+        [Parameter()][string]$TeardownDeadlineUtc = '',
+        [Parameter()][switch]$ExecuteLive
+    )
+
+    $doc = $null
+    if ($null -ne $InputObject) {
+        $doc = if ($InputObject -is [string]) {
+            $InputObject | ConvertFrom-Json -Depth 12 -AsHashtable -DateKind String
+        } elseif ($InputObject -is [System.Collections.IDictionary]) {
+            $InputObject
+        } else {
+            $InputObject | ConvertTo-Json -Depth 12 | ConvertFrom-Json -AsHashtable -DateKind String
+        }
+    }
+
+    $resolvedCloud = if (-not [string]::IsNullOrWhiteSpace($Cloud) -and $Cloud -ne 'commercial') {
+        $Cloud
+    } elseif ($null -ne $doc -and $doc.ContainsKey('cloud') -and -not [string]::IsNullOrWhiteSpace([string]$doc['cloud'])) {
+        [string]$doc['cloud']
+    } else {
+        $Cloud
+    }
+    $cloudProfile = Get-AvdV2CloudProfile -Cloud $resolvedCloud
+
+    $resolvedConnectivity = if ($null -ne $doc -and $doc.ContainsKey('connectivity') -and -not [string]::IsNullOrWhiteSpace([string]$doc['connectivity'])) {
+        [string]$doc['connectivity']
+    } else {
+        $Connectivity
+    }
+    if ($resolvedConnectivity -in @('disconnected', 'L3', 'l3')) {
+        throw "Unsupported connectivity '$resolvedConnectivity': L3 disconnected Azure Local is excluded in Wave 2."
+    }
+    if ($resolvedConnectivity -notin @('connected', 'intermittent')) {
+        throw "Unsupported connectivity '$resolvedConnectivity'."
+    }
+
+    $resolvedPlacement = if (-not [string]::IsNullOrWhiteSpace($HostPlacement)) {
+        $HostPlacement
+    } elseif ($null -ne $doc -and $doc.ContainsKey('hostPlacement') -and -not [string]::IsNullOrWhiteSpace([string]$doc['hostPlacement'])) {
+        [string]$doc['hostPlacement']
+    } else {
+        ''
+    }
+
+    if ($resolvedPlacement -eq 'mixed') {
+        throw "Host placement 'mixed' is rejected by avd-benchmark target adapters; split or normalize the pool first."
+    }
+    if ($resolvedPlacement -notin @('azure', 'azure-local', 'avd-hybrid')) {
+        throw "Unsupported hostPlacement '$resolvedPlacement'. Expected azure, azure-local, or avd-hybrid."
+    }
+
+    # Cross-check C11 sessionHosts slice if supplied to prevent placement spoofing
+    if ($null -ne $doc -and $doc.ContainsKey('sessionHosts') -and $doc['sessionHosts'] -is [System.Collections.IDictionary]) {
+        $sh = $doc['sessionHosts']
+        $hasArc = $sh.ContainsKey('arcConnected')
+        $hasAzLocal = $sh.ContainsKey('azureLocalHosts')
+        $arcCount = if ($hasArc) { [int]$sh['arcConnected'] } else { 0 }
+        $azLocalCount = if ($hasAzLocal) { [int]$sh['azureLocalHosts'] } else { 0 }
+
+        if ($resolvedPlacement -eq 'azure' -and ($arcCount -gt 0 -or $azLocalCount -gt 0)) {
+            throw "Placement spoofing rejected: hostPlacement 'azure' conflicts with C11 sessionHosts (arcConnected=$arcCount, azureLocalHosts=$azLocalCount)."
+        }
+        if ($resolvedPlacement -eq 'azure-local' -and $hasAzLocal -and $azLocalCount -le 0) {
+            throw "Placement mismatch rejected: hostPlacement 'azure-local' requires C11 sessionHosts.azureLocalHosts > 0."
+        }
+        if ($resolvedPlacement -eq 'avd-hybrid') {
+            if ($hasArc -and $arcCount -le 0) {
+                throw "Placement mismatch rejected: hostPlacement 'avd-hybrid' requires C11 sessionHosts.arcConnected > 0."
+            }
+            if ($hasAzLocal -and $azLocalCount -gt 0) {
+                throw "Placement mismatch rejected: hostPlacement 'avd-hybrid' conflicts with azureLocalHosts=$azLocalCount (use azure-local or split mixed hosts)."
+            }
+        }
+    }
+
+    $resolvedTransport = if (-not [string]::IsNullOrWhiteSpace($ExecutionTransport)) {
+        $ExecutionTransport
+    } elseif ($null -ne $doc -and $doc.ContainsKey('executionTransport') -and -not [string]::IsNullOrWhiteSpace([string]$doc['executionTransport'])) {
+        [string]$doc['executionTransport']
+    } elseif ($resolvedPlacement -eq 'azure') {
+        'azure-run-command'
+    } else {
+        'log-analytics-only'
+    }
+
+    $validTransports = @('azure-run-command', 'arc-run-command', 'rdp-session-harness', 'log-analytics-only', 'manual-ingest')
+    if ($validTransports -notcontains $resolvedTransport) {
+        throw "Unsupported executionTransport '$resolvedTransport'."
+    }
+
+    if ($ExecuteLive -and $resolvedTransport -eq 'arc-run-command') {
+        throw 'Live arc-run-command execution is not implemented until Wave 2C.'
+    }
+
+    if ($resolvedTransport -eq 'arc-run-command') {
+        $prodVal = if ($null -ne $ProductionPool) { [bool]$ProductionPool } elseif ($null -ne $doc -and $doc.ContainsKey('productionPool')) { [bool]$doc['productionPool'] } else { $true }
+        $invVal = if ($null -ne $AllowInvasiveProbes) { [bool]$AllowInvasiveProbes } elseif ($null -ne $doc -and $doc.ContainsKey('allowInvasiveProbes')) { [bool]$doc['allowInvasiveProbes'] } else { $true }
+        $goVal = if ($null -ne $GoBatchApproved) { [bool]$GoBatchApproved } elseif ($null -ne $doc -and $doc.ContainsKey('goBatchApproved')) { [bool]$doc['goBatchApproved'] } else { $false }
+        $estUsd = if ($null -ne $WrittenCostEstimateUsd) { [double]$WrittenCostEstimateUsd } elseif ($null -ne $doc -and $doc.ContainsKey('writtenCostEstimateUsd')) { [double]$doc['writtenCostEstimateUsd'] } else { -1.0 }
+        $batchHashVal = if (-not [string]::IsNullOrWhiteSpace($ApprovalBatchHash)) { $ApprovalBatchHash } elseif ($null -ne $doc -and $doc.ContainsKey('approvalBatchHash')) { [string]$doc['approvalBatchHash'] } else { '' }
+        $deadlineVal = if (-not [string]::IsNullOrWhiteSpace($TeardownDeadlineUtc)) {
+            $TeardownDeadlineUtc
+        } elseif ($null -ne $doc -and $doc.ContainsKey('teardownDeadlineUtc') -and $null -ne $doc['teardownDeadlineUtc']) {
+            if ($doc['teardownDeadlineUtc'] -is [DateTime]) {
+                ([DateTime]$doc['teardownDeadlineUtc']).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            } elseif ($doc['teardownDeadlineUtc'] -is [DateTimeOffset]) {
+                ([DateTimeOffset]$doc['teardownDeadlineUtc']).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            } else {
+                [string]$doc['teardownDeadlineUtc']
+            }
+        } else {
+            ''
+        }
+
+        if ($prodVal) {
+            throw 'arc-run-command requires productionPool = false (L2 non-production pools only).'
+        }
+        if ($invVal) {
+            throw 'arc-run-command requires allowInvasiveProbes = false.'
+        }
+        if (-not $goVal) {
+            throw 'arc-run-command requires goBatchApproved = true.'
+        }
+        if ($estUsd -lt 0) {
+            throw 'arc-run-command requires non-negative writtenCostEstimateUsd.'
+        }
+        if ($batchHashVal -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'arc-run-command requires 64-char lowercase hex approvalBatchHash.'
+        }
+        $dto = [DateTimeOffset]::MinValue
+        if ([string]::IsNullOrWhiteSpace($deadlineVal) -or -not [DateTimeOffset]::TryParse($deadlineVal, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) {
+            throw 'arc-run-command requires valid ISO-8601 UTC teardownDeadlineUtc.'
+        }
+    }
+
+    $resolvedHypervisor = if (-not [string]::IsNullOrWhiteSpace($Hypervisor)) {
+        $Hypervisor
+    } elseif ($null -ne $doc -and $doc.ContainsKey('hypervisor') -and -not [string]::IsNullOrWhiteSpace([string]$doc['hypervisor'])) {
+        [string]$doc['hypervisor']
+    } elseif ($resolvedPlacement -eq 'azure') {
+        'azure-iaas'
+    } elseif ($resolvedPlacement -eq 'azure-local') {
+        'azure-local-hci'
+    } else {
+        'other'
+    }
+
+    $resolvedVmSku = if (-not [string]::IsNullOrWhiteSpace($VmSku)) {
+        $VmSku
+    } elseif ($resolvedPlacement -eq 'azure') {
+        'Standard_D8ads_v5'
+    } elseif ($resolvedPlacement -eq 'azure-local') {
+        "AzureLocal_${Vcpu}vCPU_${MemoryGiB}GiB"
+    } else {
+        "Hybrid_${Vcpu}vCPU_${MemoryGiB}GiB"
+    }
+
+    $resolvedOsDisk = if (-not [string]::IsNullOrWhiteSpace($OsDiskType)) {
+        $OsDiskType
+    } elseif ($resolvedPlacement -eq 'azure') {
+        'Premium_LRS'
+    } elseif ($resolvedPlacement -eq 'azure-local') {
+        'LocalStorageSpacesDirect'
+    } else {
+        'Unknown'
+    }
+
+    $resolvedProfileStorage = if (-not [string]::IsNullOrWhiteSpace($ProfileStorageSku)) {
+        $ProfileStorageSku
+    } elseif ($null -ne $doc -and $doc.ContainsKey('profileStorageType')) {
+        switch ([string]$doc['profileStorageType']) {
+            'azure-files' { 'Premium_ZRS' }
+            'azureFiles'  { 'Premium_ZRS' }
+            'anf'         { 'ANF_Standard' }
+            'local-smb'   { 'LocalSMB' }
+            default       { 'none' }
+        }
+    } else {
+        'none'
+    }
+
+    $targetAdapter = [ordered]@{
+        schema                     = 'avd-target-adapter/v1'
+        platform                   = if ($resolvedPlacement -eq 'azure') { 'avd' } else { 'local' }
+        mode                       = 'ExternalAttach'
+        cloud                      = [string]$cloudProfile.id
+        airGapped                  = [bool]$cloudProfile.airGapped
+        targetSource               = 'byo-external-attach'
+        hostPlacement              = $resolvedPlacement
+        executionTransport         = $resolvedTransport
+        residualBillingWindowHours = [double]$ResidualBillingWindowHours
+        hostPoolManagement         = 'external'
+        automatedPoolPolicySafe    = $false
+        multiSubscription          = [ordered]@{
+            controlPlaneSeparate = $false
+            monitoringSeparate   = $false
+        }
+        batchPrefix                = 'avd-bm-batch-'
+        degradedNonSystemSupported = $false
+        operations                 = [ordered]@{
+            prepareOrAttach     = $false
+            stageAndVerifyGuest = ($resolvedTransport -eq 'arc-run-command')
+            collectControlPlane = $true
+            cleanupAndVerify    = $true
+        }
+        teardown                   = [ordered]@{
+            entraAdministrativeUnitScoped = $true
+            testAccountPrefix             = 'avd-bm-test-'
+            crashTtlSweeper               = $true
+            keepCopyBeforeDelete          = $true
+        }
+    }
+
+    if ($resolvedTransport -eq 'arc-run-command') {
+        $targetAdapter['productionPool'] = [bool]$prodVal
+        $targetAdapter['allowInvasiveProbes'] = [bool]$invVal
+        $targetAdapter['goBatchApproved'] = [bool]$goVal
+        $targetAdapter['writtenCostEstimateUsd'] = [double]$estUsd
+        $targetAdapter['approvalBatchHash'] = $batchHashVal
+        $targetAdapter['teardownDeadlineUtc'] = $deadlineVal
+    }
+
+    $outObj = [pscustomobject]@{
+        TargetAdapter           = $targetAdapter
+        HostPlacement           = $resolvedPlacement
+        Hypervisor              = $resolvedHypervisor
+        ExecutionTransport      = $resolvedTransport
+        CostNormalizationStatus = if ($resolvedPlacement -eq 'azure') { 'normalized' } else { 'unavailable-byo' }
+        InferenceClass          = if ($resolvedPlacement -eq 'azure') { 'confirmatory' } else { 'observational-only' }
+        VmSku                   = $resolvedVmSku
+        Vcpu                    = $Vcpu
+        MemoryGiB               = $MemoryGiB
+        OsDiskType              = $resolvedOsDisk
+        ProfileStorageSku       = $resolvedProfileStorage
+        PostIngestionRedaction  = ($resolvedTransport -eq 'log-analytics-only')
+    }
+
+    $scan = Protect-AvdV2RunRedaction -RunObject $outObj
+    if (-not $scan.Passed) {
+        throw "ConvertFrom-ByoAvdTarget output failed redaction check: $($scan.Violations -join ', ')"
+    }
+    return $outObj
+}
+
+function Export-AvdV2Corpus {
+    <#
+    .SYNOPSIS
+        Applies Decision 6 corpus admission quarantine to filter benchmark records for corpus.json.
+    .DESCRIPTION
+        Hard-filters out observational-only records, source: estate, source: fixture,
+        mode: OfflineFixture, unavailable-byo records, and non-azure hostPlacement records,
+        and prevents cross-placement pooling.
+    .PARAMETER Records
+        Input array of benchmark result or run bundle objects/hashtables.
+    .PARAMETER ExpectedPlacement
+        Expected placement pool for corpus admission (defaults to 'azure').
+    .PARAMETER ThrowOnQuarantined
+        Throw an error instead of silently dropping quarantined or cross-placement records.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Records,
+
+        [Parameter()]
+        [ValidateSet('azure')]
+        [string]$ExpectedPlacement = 'azure',
+
+        [Parameter()]
+        [switch]$ThrowOnQuarantined
+    )
+
+    $admitted = [System.Collections.Generic.List[object]]::new()
+    foreach ($rec in @($Records)) {
+        if ($null -eq $rec) { continue }
+        $src = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'source')
+        $mode = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'mode')
+        $inf = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'inferenceClass')
+        $cost = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'costNormalizationStatus')
+        $hp = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'hostPlacement')
+        if ([string]::IsNullOrWhiteSpace($hp)) {
+            $envObj = Get-AvdV2BundleFieldInternal -Object $rec -Name 'environment'
+            if ($null -ne $envObj) {
+                $hp = [string](Get-AvdV2BundleFieldInternal -Object $envObj -Name 'hostPlacement')
+            }
+        }
+
+        $reason = $null
+        if ($inf -eq 'observational-only') {
+            $reason = 'inferenceClass=observational-only is quarantined from corpus.json'
+        } elseif ($src -in @('estate', 'fixture')) {
+            $reason = "source=$src is quarantined from corpus.json"
+        } elseif ($mode -eq 'OfflineFixture') {
+            $reason = 'mode=OfflineFixture is quarantined from corpus.json'
+        } elseif ($cost -eq 'unavailable-byo') {
+            $reason = 'costNormalizationStatus=unavailable-byo is quarantined from corpus.json'
+        } elseif (-not [string]::IsNullOrWhiteSpace($hp) -and $hp -ne $ExpectedPlacement) {
+            $reason = "cross-placement pooling prohibited: hostPlacement='$hp' != '$ExpectedPlacement'"
+        }
+
+        if ($null -ne $reason) {
+            if ($ThrowOnQuarantined) {
+                throw "Corpus admission quarantine rejected record: $reason"
+            }
+            continue
+        }
+
+        $scan = Protect-AvdV2RunRedaction -RunObject $rec
+        if (-not $scan.Passed) {
+            if ($ThrowOnQuarantined) {
+                throw "Corpus admission redaction rejected record: $($scan.Violations -join ', ')"
+            }
+            continue
+        }
+        $admitted.Add($rec)
+    }
+
+    return @($admitted.ToArray())
+}
+
 Export-ModuleMember -Function @(
     'Test-AvdV2ScratchSubpath',
     'Test-AvdV2ManifestPath',
@@ -1482,5 +1927,7 @@ Export-ModuleMember -Function @(
     'Get-AvdV2CloudProfile',
     'ConvertFrom-FederalAvdHandoff',
     'New-AvdV2OfflineRunBundle',
-    'Test-AvdV2CapabilityComparability'
+    'Test-AvdV2CapabilityComparability',
+    'ConvertFrom-ByoAvdTarget',
+    'Export-AvdV2Corpus'
 )

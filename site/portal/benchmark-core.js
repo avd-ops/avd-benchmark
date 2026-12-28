@@ -110,11 +110,39 @@
     return `avd-assess@${commit}:evidence/${record.profile.id}/${record.id}.json`;
   }
 
+  function getHostPlacement(record) {
+    if (!record || typeof record !== 'object') return 'azure';
+    if (record.hostPlacement) return String(record.hostPlacement);
+    if (record.environment && record.environment.hostPlacement) return String(record.environment.hostPlacement);
+    return 'azure';
+  }
+
+  function isQuarantinedRecord(record, expectedPlacement) {
+    if (!record || !record.profile || !record.environment) return true;
+    if (record.source === 'fixture' || record.source === 'estate') return true;
+    if (record.mode === 'OfflineFixture') return true;
+    if (record.inferenceClass === 'observational-only') return true;
+    if (record.costNormalizationStatus === 'unavailable-byo') return true;
+    const targetPlacement = expectedPlacement || 'azure';
+    const placement = getHostPlacement(record);
+    if (placement !== targetPlacement) return true;
+    return false;
+  }
+
+  function filterCorpusForCatalog(records, opts) {
+    const list = Array.isArray(records) ? records : [];
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const expectedPlacement = o.expectedPlacement || 'azure';
+    return list.filter(function (r) {
+      return !isQuarantinedRecord(r, expectedPlacement);
+    });
+  }
+
   function filterCorpus(records, filters) {
     const list = Array.isArray(records) ? records : [];
     const f = filters && typeof filters === 'object' ? filters : {};
     return list.filter(function (r) {
-      if (!r || !r.profile || !r.environment || r.source === 'fixture') return false;
+      if (isQuarantinedRecord(r, f.expectedPlacement || 'azure')) return false;
       if (f.profileId && r.profile.id !== f.profileId) return false;
       if (f.vmSku && r.environment.vmSku !== f.vmSku) return false;
       if (f.osDiskType && r.environment.osDiskType !== f.osDiskType) return false;
@@ -465,7 +493,7 @@
 
   function buildSubmissionIssueUrl(input) {
     const check = validateC25(input);
-    if (!check.valid || !check.doc || check.doc.source === 'fixture') return '';
+    if (!check.valid || !check.doc || check.doc.source === 'fixture' || check.doc.source === 'estate' || check.doc.inferenceClass === 'observational-only') return '';
     const doc = check.doc;
     const profileId = doc.profile && doc.profile.id ? doc.profile.id : 'benchmark';
     const src = doc.source;
@@ -488,6 +516,7 @@
     ALLOWED_CLOUDS,
     buildCitation,
     filterCorpus,
+    filterCorpusForCatalog,
     extractDistributionBars,
     compareRecords,
     checkSandboxApproval,

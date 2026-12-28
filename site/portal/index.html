@@ -93,7 +93,7 @@
     </div>
     <div id="compare-grid" class="compare-grid" aria-live="polite"></div>
     <details class="more"><summary>How citations and experience gates work</summary>
-      <p>Every benchmark record is comparable only when <code>profile.id</code> and major <code>profile.version</code> match. Citations follow <code>avd-assess@&lt;commit&gt;:evidence/&lt;profile&gt;/&lt;id&gt;.json</code>.</p>
+      <p>Every benchmark record is comparable only when <code>profile.id</code> and major <code>profile.version</code> match. Citations follow <code>avd-assess@&lt;commit&gt;:evidence/&lt;profile&gt;/&lt;id&gt;.json</code>. Observational BYO, estate, offline fixture, and non-Azure placement runs (<code>azure-local</code>, <code>avd-hybrid</code>) are quarantined out of <code>corpus.json</code> and never pooled across host placements.</p>
     </details>
   </section>
 
@@ -234,7 +234,7 @@ pwsh -NoLogo -File ./Invoke-AvdBenchmark.ps1 -ProfileId multisession-density -Wo
     <div class="actions">
       <button type="button" id="c25-validate-btn">Validate Benchmark Evidence<span class="dev-id"> (C25)</span> &amp; scan for leaks</button>
       <button type="button" class="secondary" id="c25-load-sample">Load sample Benchmark Evidence<span class="dev-id"> (C25)</span> record</button>
-      <a class="btnlink secondary hidden" id="c25-submit-link" href="#" target="_blank" rel="noopener">Open prefilled avd-assess issue form</a>
+      <a class="btnlink secondary hidden" id="c25-submit-link" href="#" target="_blank" rel="noopener noreferrer">Open prefilled avd-assess issue form</a>
     </div>
     <div id="c25-result" class="gap" aria-live="polite"></div>
     <details class="more"><summary>What the browser validator checks</summary>

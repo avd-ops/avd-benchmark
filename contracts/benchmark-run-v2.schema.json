@@ -44,6 +44,148 @@
           "lifecycleAttestation"
         ]
       }
+    },
+    {
+      "if": {
+        "not": {
+          "required": ["hostPlacement"]
+        }
+      },
+      "then": {
+        "properties": {
+          "hardwareDescriptor": {
+            "properties": {
+              "vmSku": {
+                "pattern": "^Standard_[A-Za-z0-9_]{1,39}(?!\\n)$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "hostPlacement": {
+            "const": "azure"
+          }
+        },
+        "required": ["hostPlacement"]
+      },
+      "then": {
+        "properties": {
+          "hardwareDescriptor": {
+            "properties": {
+              "vmSku": {
+                "pattern": "^Standard_[A-Za-z0-9_]{1,39}(?!\\n)$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "hostPlacement": {
+            "const": "azure-local"
+          }
+        },
+        "required": ["hostPlacement"]
+      },
+      "then": {
+        "required": [
+          "costNormalizationStatus",
+          "inferenceClass"
+        ],
+        "properties": {
+          "costNormalizationStatus": {
+            "const": "unavailable-byo"
+          },
+          "inferenceClass": {
+            "const": "observational-only"
+          },
+          "hardwareDescriptor": {
+            "properties": {
+              "vmSku": {
+                "pattern": "^AzureLocal_[1-9][0-9]{0,2}vCPU_[1-9][0-9]{0,3}GiB(?!\\n)$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "hostPlacement": {
+            "const": "avd-hybrid"
+          }
+        },
+        "required": ["hostPlacement"]
+      },
+      "then": {
+        "required": [
+          "costNormalizationStatus",
+          "inferenceClass"
+        ],
+        "properties": {
+          "costNormalizationStatus": {
+            "const": "unavailable-byo"
+          },
+          "inferenceClass": {
+            "const": "observational-only"
+          },
+          "hardwareDescriptor": {
+            "properties": {
+              "vmSku": {
+                "pattern": "^(?:Hybrid|Custom)_[1-9][0-9]{0,2}vCPU_[1-9][0-9]{0,3}GiB(?!\\n)$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source": {
+            "const": "estate"
+          }
+        },
+        "required": ["source"]
+      },
+      "then": {
+        "required": [
+          "inferenceClass",
+          "executionTransport"
+        ],
+        "properties": {
+          "inferenceClass": {
+            "const": "observational-only"
+          },
+          "executionTransport": {
+            "enum": ["log-analytics-only", "manual-ingest"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source": {
+            "const": "fixture"
+          }
+        },
+        "required": ["source"]
+      },
+      "then": {
+        "properties": {
+          "mode": {
+            "const": "OfflineFixture"
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -75,6 +217,37 @@
     },
     "cloud": { "enum": ["commercial", "usgov", "ussec", "usnat"] },
     "airGapped": { "type": "boolean" },
+    "hostPlacement": {
+      "description": "Normalized host placement target (mixed and L3 disconnected Azure Local are excluded).",
+      "enum": ["azure", "azure-local", "avd-hybrid"]
+    },
+    "hypervisor": {
+      "description": "Underlying compute virtualization layer per ADR 0069.",
+      "enum": ["azure-iaas", "azure-local-hci", "hyper-v", "vmware-vsphere", "nutanix-ahv", "kvm", "physical", "other"]
+    },
+    "costNormalizationStatus": {
+      "description": "Billing normalization status; non-Azure BYO targets emit unavailable-byo.",
+      "enum": ["normalized", "unavailable-byo", "not-applicable"]
+    },
+    "inferenceClass": {
+      "description": "Statistical inference tier; estate and BYO non-Azure targets are restricted to observational-only.",
+      "enum": ["confirmatory", "observational-only"]
+    },
+    "executionTransport": {
+      "description": "Execution/telemetry transport. Note: log-analytics-only redacts post-ingestion rather than in-batch.",
+      "enum": ["azure-run-command", "arc-run-command", "rdp-session-harness", "log-analytics-only", "manual-ingest"]
+    },
+    "manualIngest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxClockSkewMs", "operatorSigned", "evidenceSha256"],
+      "properties": {
+        "maxClockSkewMs": { "type": "number", "minimum": 0 },
+        "operatorSigned": { "type": "boolean" },
+        "evidenceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "harnessVersion": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$" }
+      }
+    },
     "hostPoolManagement": { "enum": ["standard", "automated", "external"] },
     "topologyMode": { "enum": ["single-subscription", "multi-subscription"] },
     "identitySolution": {
@@ -216,10 +389,30 @@
       "additionalProperties": false,
       "required": ["vmSku", "vcpu", "memoryGiB", "osDiskType", "gpuSku", "gpuVendor", "gpuDriverMode", "graphicsEncodingPolicy"],
       "properties": {
-        "vmSku": { "type": "string", "pattern": "^[A-Za-z0-9_-]{3,48}$" },
+        "vmSku": {
+          "type": "string",
+          "maxLength": 48,
+          "pattern": "^[A-Za-z0-9_-]{3,48}(?!\\n)$",
+          "description": "Performance-only capacity descriptor (<= 48 chars), not a billing proxy; bound to hostPlacement via allOf."
+        },
         "vcpu": { "type": "integer", "minimum": 1 },
         "memoryGiB": { "type": "number", "minimum": 1 },
-        "osDiskType": { "enum": ["Premium_LRS", "Premium_ZRS", "PremiumV2_LRS", "StandardSSD_LRS", "Standard_LRS", "Ephemeral"] },
+        "osDiskType": {
+          "enum": [
+            "Premium_LRS",
+            "Premium_ZRS",
+            "PremiumV2_LRS",
+            "StandardSSD_LRS",
+            "Standard_LRS",
+            "Ephemeral",
+            "LocalStorageSpacesDirect",
+            "LocalNVMe",
+            "LocalSSD",
+            "LocalSAN",
+            "ExternalSMB",
+            "Unknown"
+          ]
+        },
         "gpuSku": {
           "enum": [
             "none",
@@ -266,6 +459,10 @@
             "ANF_Standard",
             "ANF_Premium",
             "ANF_Ultra",
+            "LocalSMB",
+            "ExternalSMB",
+            "ClusterSharedVolume",
+            "LocalProfile",
             "none"
           ]
         },
