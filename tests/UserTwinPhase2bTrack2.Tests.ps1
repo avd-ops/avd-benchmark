@@ -273,6 +273,24 @@ Describe '1. Save-AvdEdgeWebDriver.ps1' {
         )
         $zipBytes = [System.IO.File]::ReadAllBytes($zipSrc)
 
+        # Default MetadataEndpoint must point to https://msedgedriver.microsoft.com
+        $seenDefaultUris = [System.Collections.Generic.List[string]]::new()
+        $defaultDl = {
+            param($kind, $uri, $dest)
+            $seenDefaultUris.Add($uri)
+            if ($kind -eq 'Metadata') { return "134.0.3124.51`r`n" }
+            [System.IO.File]::Copy($zipSrc, $dest, $true)
+        }.GetNewClosure()
+        $defaultOutDir = Join-Path $TestDrive 'wd-default-endpoint'
+        $defRes = & $script:SaveWebDriverScript `
+            -EdgeExecutablePath $edgeExe `
+            -OutputDirectory $defaultOutDir `
+            -Downloader $defaultDl `
+            -SignatureVerifier { param($p) return $true }
+        $seenDefaultUris[0] | Should -Be 'https://msedgedriver.microsoft.com/LATEST_RELEASE_134_WINDOWS'
+        $seenDefaultUris[1] | Should -Be 'https://msedgedriver.microsoft.com/134.0.3124.51/edgedriver_win64.zip'
+        $defRes.SourceUrl | Should -Be 'https://msedgedriver.microsoft.com/134.0.3124.51/edgedriver_win64.zip'
+
         # Custom endpoint rejected without -AllowCustomEndpointForTest
         {
             & $script:SaveWebDriverScript -EdgeMajorVersion 134 -OutputDirectory $outDir -MetadataEndpoint 'https://mock.internal.example.com/wd'

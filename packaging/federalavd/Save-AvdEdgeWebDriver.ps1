@@ -17,7 +17,7 @@
 .PARAMETER OutputDirectory
     Destination directory where verified msedgedriver.exe and msedgedriver.meta.json are written.
 .PARAMETER MetadataEndpoint
-    Base HTTPS endpoint hosting LATEST_RELEASE_* and driver zip archives. Locked to Microsoft Edge WebDriver blob storage unless -AllowCustomEndpointForTest is set.
+    Base HTTPS endpoint hosting LATEST_RELEASE_* and driver zip archives. Locked to https://msedgedriver.microsoft.com unless -AllowCustomEndpointForTest is set.
 .PARAMETER AllowCustomEndpointForTest
     Permits overriding -MetadataEndpoint away from the default Microsoft endpoint for offline tests only.
 .PARAMETER EdgeExecutablePath
@@ -44,7 +44,7 @@ param(
     [string]$OutputDirectory,
 
     [Parameter()]
-    [string]$MetadataEndpoint = 'https://msedgewebdriverstorage.blob.core.windows.net/edgewebdriver',
+    [string]$MetadataEndpoint = 'https://msedgedriver.microsoft.com',
 
     [Parameter()]
     [switch]$AllowCustomEndpointForTest,
@@ -72,7 +72,7 @@ Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
 
-$script:DefaultEdgeWebDriverEndpoint = 'https://msedgewebdriverstorage.blob.core.windows.net/edgewebdriver'
+$script:DefaultEdgeWebDriverEndpoint = 'https://msedgedriver.microsoft.com'
 $script:MaxDecompressedBytes = 104857600
 $script:MaxZipDownloadBytes = 157286400
 
