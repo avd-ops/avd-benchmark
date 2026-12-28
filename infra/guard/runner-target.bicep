@@ -68,6 +68,7 @@ var rbacAbacCondition = '((!(ActionMatches{\'Microsoft.Authorization/roleAssignm
 
 var baseDeadlineActions = [
   'Microsoft.Resources/subscriptions/resourceGroups/read'
+  'Microsoft.Resources/subscriptions/resourceGroups/resources/read'
   'Microsoft.Resources/subscriptions/resourceGroups/delete'
   'Microsoft.Compute/virtualMachines/read'
   'Microsoft.Compute/virtualMachines/deallocate/action'

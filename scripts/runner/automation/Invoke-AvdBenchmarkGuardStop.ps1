@@ -118,6 +118,26 @@ function Test-IsRetryableStopFailure {
     return $false
 }
 
+function Resolve-GuardStopAzEnvironmentName {
+    param([Parameter(Mandatory)][string]$ProfileName)
+    switch ($ProfileName.ToLowerInvariant()) {
+        'commercial' { return 'AzureCloud' }
+        'usgov'      { return 'AzureUSGovernment' }
+        'ussec'      { return 'USSEC' }
+        'usnat'      { return 'USNat' }
+        default      { throw "Unsupported CloudProfile '$ProfileName'." }
+    }
+}
+
+function Connect-GuardStopManagedIdentityIfNeeded {
+    $ctx = Get-AzContext -ErrorAction SilentlyContinue
+    $hasAccount = ($null -ne $ctx -and $null -ne $ctx.PSObject.Properties['Account'] -and $null -ne $ctx.Account)
+    if (-not $hasAccount) {
+        $azEnv = Resolve-GuardStopAzEnvironmentName -ProfileName $CloudProfile
+        Connect-AzAccount -Identity -Environment $azEnv -ErrorAction Stop | Out-Null
+    }
+}
+
 $stopRelativePath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.ContainerInstance/containerGroups/$ContainerGroupName/stop?api-version=2023-05-01"
 $lastError = $null
 $retryDelays = [System.Collections.Generic.List[int]]::new()
@@ -169,6 +189,7 @@ for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
                 }
             }
         } else {
+            Connect-GuardStopManagedIdentityIfNeeded
             Set-AzContext -SubscriptionId $SubscriptionId -ErrorAction Stop | Out-Null
             $restResp = Invoke-AzRestMethod -Method POST -Path $stopRelativePath -ErrorAction Stop
             $statusCode = [int]$restResp.StatusCode
