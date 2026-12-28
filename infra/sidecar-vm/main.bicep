@@ -51,6 +51,29 @@ param sidecarPort int = 8443
 @description('TCP port for the secondary mTLS clock-calibration endpoint.')
 param clockPort int = 8444
 
+@description('Enable the opt-in VNet-local server-TLS browser mock listener on the sidecar VM.')
+param enableBrowserMock bool = false
+
+@minValue(1)
+@maxValue(65535)
+@description('TCP port for the server-TLS browser mock listener (must differ from sidecarPort and clockPort).')
+param browserPort int = 443
+
+@description('Deploy an ephemeral Private DNS Zone (internal.example.com) linked to the lab VNet with an A record for the sidecar.')
+param enablePrivateDnsZone bool = false
+
+@allowed([
+  'internal.example.com'
+])
+@description('Pinned Private DNS Zone name for VNet-local browser mock resolution.')
+param privateDnsZoneName string = 'internal.example.com'
+
+@description('VNet resource ID linked to the Private DNS Zone when enablePrivateDnsZone is true.')
+param privateDnsVnetId string = ''
+
+@description('DNS A-record name created inside the Private DNS Zone when enablePrivateDnsZone is true.')
+param privateDnsRecordName string = 'mock'
+
 @description('Optional Availability Zone number (1, 2, or 3) matching driver VMs and SUTs.')
 param availabilityZone string = ''
 
@@ -176,6 +199,24 @@ var inboundAllowRules = !empty(allowedClientPrefixes)
     ]
   : []
 
+var browserMockAllowRules = enableBrowserMock && !empty(sutPrivateIpPrefixes)
+  ? [
+      {
+        name: 'AllowBrowserMockFromSut'
+        properties: {
+          priority: 110
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourcePortRange: '*'
+          destinationPortRange: string(browserPort)
+          sourceAddressPrefixes: sutPrivateIpPrefixes
+          destinationAddressPrefix: 'VirtualNetwork'
+        }
+      }
+    ]
+  : []
+
 var baseNsgRules = [
   {
     name: 'DenyAllInbound'
@@ -241,7 +282,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = if (deploySi
   location: location
   tags: tags
   properties: {
-    securityRules: concat(inboundAllowRules, baseNsgRules)
+    securityRules: concat(inboundAllowRules, browserMockAllowRules, baseNsgRules)
   }
 }
 
@@ -311,11 +352,46 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = if (deploySidecar) 
   }
 }
 
+resource privateDnsZone 'Microsoft.Network/privateDnsZones@2020-06-01' = if (deploySidecar && enablePrivateDnsZone) {
+  name: privateDnsZoneName
+  location: 'global'
+  tags: tags
+}
+
+resource privateDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = if (deploySidecar && enablePrivateDnsZone && !empty(privateDnsVnetId)) {
+  parent: privateDnsZone
+  name: '${vmName}-vnet-link'
+  location: 'global'
+  tags: tags
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: privateDnsVnetId
+    }
+  }
+}
+
+resource privateDnsARecord 'Microsoft.Network/privateDnsZones/A@2020-06-01' = if (deploySidecar && enablePrivateDnsZone) {
+  parent: privateDnsZone
+  name: privateDnsRecordName
+  properties: {
+    ttl: 60
+    aRecords: [
+      {
+        ipv4Address: nic.?properties.ipConfigurations[0].properties.privateIPAddress ?? ''
+      }
+    ]
+  }
+}
+
 output deployed bool = deploySidecar
 output sidecarPrincipalId string = deploySidecar ? (vm.?identity.?principalId ?? '') : ''
 output sidecarVmId string = deploySidecar ? vm.id : ''
 output sidecarNsgId string = deploySidecar ? nsg.id : ''
 output sidecarRouteTableId string = deploySidecar ? routeTable.id : ''
+output sidecarPrivateIp string = deploySidecar ? (nic.?properties.ipConfigurations[0].properties.privateIPAddress ?? '') : ''
+output browserMockUrl string = (deploySidecar && enableBrowserMock) ? 'https://${privateDnsRecordName}.${privateDnsZoneName}/' : ''
+output privateDnsZoneId string = (deploySidecar && enablePrivateDnsZone) ? privateDnsZone.id : ''
 output sidecarPort int = sidecarPort
 output clockPort int = clockPort
 output storageUri string = storageUri

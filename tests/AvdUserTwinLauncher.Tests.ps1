@@ -192,11 +192,11 @@ Describe 'Merge-AvdUserTwinSessionResults' {
         $merged.metrics.timeToConnectMs.n | Should -Be 4
         $merged.metrics.connectionFailureRatePct | Should -Be 0.0
         $merged.metrics.sessionsPerVcpuTested | Should -Be 0.5
-        $merged.gate | Should -Be 'pass'
+        $merged.gate | Should -Be 'insufficient'
         $merged.Contains('sessionId') | Should -BeFalse
     }
 
-    It 'omits p95 and p99 under ADR 0059 when pooled timeout rate exceeds 5 percent' {
+    It 'omits p95 and p99 under ADR 0059 when pooled timeout rate exceeds 5 percent and aligns gate to predicates.json' {
         $s1 = New-FakeSessionMeasured -SessionId 'sess-1' -N 10 -Censored 1 -SuccessRate 90.0
         $s2 = New-FakeSessionMeasured -SessionId 'sess-2' -N 10 -Censored 1 -SuccessRate 90.0
 
@@ -205,7 +205,23 @@ Describe 'Merge-AvdUserTwinSessionResults' {
         $merged.metrics.actionLatencyMs.censoredCount | Should -Be 2
         $merged.metrics.actionLatencyMs.Contains('p95') | Should -BeFalse
         $merged.metrics.actionLatencyMs.Contains('p99') | Should -BeFalse
-        $merged.gate | Should -Be 'warn'
+        $merged.gate | Should -Be 'insufficient'
+
+        $s3 = New-FakeSessionMeasured -SessionId 'sess-3' -N 10 -Censored 0 -SuccessRate 100.0 -InputP95 50.0
+        $s4 = New-FakeSessionMeasured -SessionId 'sess-4' -N 10 -Censored 0 -SuccessRate 100.0 -InputP95 60.0
+        $passMerged = Merge-AvdUserTwinSessionResults -SessionResults @($s1, $s2, $s3, $s4) -WindowHours 0.25
+        $passMerged.metrics.inputDelayMs.n | Should -Be 20
+        $passMerged.gate | Should -Be 'pass'
+
+        $sf1 = New-FakeSessionMeasured -SessionId 'sess-f1' -N 10 -InputP95 110.0
+        $sf2 = New-FakeSessionMeasured -SessionId 'sess-f2' -N 10 -InputP95 120.0
+        $sf3 = New-FakeSessionMeasured -SessionId 'sess-f3' -N 10 -InputP95 130.0
+        $sf4 = New-FakeSessionMeasured -SessionId 'sess-f4' -N 10 -InputP95 140.0
+        $failMerged = Merge-AvdUserTwinSessionResults -SessionResults @($sf1, $sf2, $sf3, $sf4) -WindowHours 0.25
+        $failMerged.gate | Should -Be 'fail'
+
+        $shortMerged = Merge-AvdUserTwinSessionResults -SessionResults @($s1, $s2, $s3, $s4) -WindowHours 0.1
+        $shortMerged.gate | Should -Be 'insufficient'
     }
 
     It 'rejects duplicate sessionId, persona mismatch, commit mismatch, and leaks' {

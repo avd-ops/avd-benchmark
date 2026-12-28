@@ -13,7 +13,9 @@ $script:LauncherLeakPatterns = [ordered]@{
     'windows-sid'        = '\bS-1-5-(?:\d+-){2,}\d+\b'
     'email-upn'          = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
     'ipv4'               = '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+    'ipv6'               = '(?i)(?:(?<![A-Za-z0-9:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![A-Za-z0-9:])|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}|::1\b)'
     'unc-or-share'       = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
+    'local-drive-path'   = '(?i)(?:\b[A-Za-z]:\\(?:Users|ProgramData|Program Files|Windows|AvdBmTmp|Temp)\\|[A-Za-z]:\\\\(?:Users|ProgramData|Program Files|Windows|AvdBmTmp|Temp)\\\\)'
     'sovereign-endpoint' = '\.(core\.usgovcloudapi\.net|core\.microsoft\.scloud|core\.eaglex\.ic\.gov|vault\.usgovcloudapi\.net|vault\.microsoft\.scloud|vault\.eaglex\.ic\.gov)\b'
     'azure-id'           = '/subscriptions/[0-9a-fA-F-]{36}'
     'bearer-token'       = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
@@ -53,6 +55,13 @@ function Assert-LauncherNoLeaks {
         if ($Text -match $script:LauncherLeakPatterns[$name]) {
             $hits.Add($name)
         }
+    }
+    $masked = $Text
+    $masked = [regex]::Replace($masked, '"(?:manifestCommit|assessCommit|benchmarkCommit|msRdpExPinnedCommit)"\s*:\s*"[0-9a-f]{40}"', '"__commit__":"masked"')
+    $masked = [regex]::Replace($masked, '"(?:[A-Za-z0-9_]*[Ss]ha256)"\s*:\s*"[0-9a-f]{64}"', '"__sha256__":"masked"')
+    $masked = [regex]::Replace($masked, '"runRecordRef"\s*:\s*"[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+"', '"__runref__":"masked"')
+    if ($masked -match '(?<![0-9a-fA-F])(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?![0-9a-fA-F])') {
+        $hits.Add('raw-thumbprint')
     }
     if ($hits.Count -gt 0) {
         throw "Fail-closed leak check rejected $Label (matched: $($hits -join ', '))."
@@ -693,13 +702,18 @@ function Merge-AvdUserTwinSessionResults {
         $mergedMetrics['sessionsPerVcpuTested'] = [Math]::Round([double]$parsed.Count / ([double]$SampleHostsCount * [double]$HostVcpuCount), 2)
     }
 
-    $inputDelayWarn = ($mergedMetrics.Contains('inputDelayMs') -and $mergedMetrics['inputDelayMs'].Contains('p95') -and [double]$mergedMetrics['inputDelayMs']['p95'] -gt 100.0)
-    $gate = if ($successRatePct -lt 80.0 -or $connFailureRatePct -ge 20.0) {
-        'fail'
-    } elseif ($successRatePct -lt 95.0 -or $timeoutRatePct -ge 1.0 -or $connFailureRatePct -gt 0.0 -or $inputDelayWarn) {
-        'warn'
+    if ($ProfileId -eq 'host-logon-storm') {
+        $gate = 'insufficient'
     } else {
-        'pass'
+        $hasInputDelay = $mergedMetrics.Contains('inputDelayMs')
+        $inpDistCheck = if ($hasInputDelay) { $mergedMetrics['inputDelayMs'] } else { $null }
+        if ((-not $hasInputDelay) -or ([int]$inpDistCheck['n'] -lt 20) -or ($WindowHours -lt 0.25) -or (-not $inpDistCheck.Contains('p95')) -or ($null -eq $inpDistCheck['p95'])) {
+            $gate = 'insufficient'
+        } elseif ([double]$inpDistCheck['p95'] -gt 100.0) {
+            $gate = 'fail'
+        } else {
+            $gate = 'pass'
+        }
     }
 
     $defaultClaims = if ($ProfileId -eq 'host-logon-storm') {
@@ -731,11 +745,72 @@ function Merge-AvdUserTwinSessionResults {
             allLogsUsed            = $allLogsUsed
         }
         metrics             = $mergedMetrics
-        claims              = $defaultClaims
+        claims              = @($defaultClaims)
     }
 
     $jsonText = $aggregate | ConvertTo-Json -Depth 10
     Assert-LauncherNoLeaks -Text $jsonText -Label 'merged user-twin measured output'
+
+    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $schemaPath = Join-Path $repoRoot 'contracts' 'benchmark-result.schema.json'
+    if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
+        throw "Pinned closed schema not found: $schemaPath"
+    }
+    $schemaObj = Get-Content -LiteralPath $schemaPath -Raw | ConvertFrom-Json
+    $allowedMetricProps = @($schemaObj.properties.metrics.properties.PSObject.Properties.Name)
+    foreach ($mk in $mergedMetrics.Keys) {
+        if ($allowedMetricProps -notcontains [string]$mk) {
+            throw "Merged metric '$mk' is not permitted by closed schema contracts/benchmark-result.schema.json."
+        }
+    }
+
+    $c25Projection = [ordered]@{
+        schema             = 'avd-benchmark-result/v2'
+        id                 = 'bm-20261228-user-twin-merge-check'
+        date               = '2026-12-28'
+        source             = 'sandbox'
+        tier               = 'synthetic'
+        extensions         = $aggregate['extensions']
+        experiment         = [ordered]@{
+            maturity             = 'pilot'
+            batchId              = 'avd-bm-batch-merge'
+            runRecordRef         = "avd-benchmark@$manifestCommit#merge-check"
+            rawArtifactSha256    = ('0' * 64)
+            lifecycleAttestation = [ordered]@{
+                tornDownClean      = $false
+                residualMetersZero = $false
+                goBatchApproved    = $false
+                tPlus3Reconciled   = $false
+            }
+        }
+        telemetryIntegrity = $aggregate['telemetryIntegrity']
+        profile            = [ordered]@{
+            id               = $ProfileId
+            version          = '1.0.0'
+            workloadClass    = $persona
+            assessCommit     = $manifestCommit
+            benchmarkCommit  = $manifestCommit
+            manifestCommit   = $manifestCommit
+            predicatesSha256 = ('0' * 64)
+        }
+        environment        = [ordered]@{
+            vmSku              = 'Standard_D2as_v6'
+            vcpu               = 2
+            memoryGiB          = 8
+            osDiskType         = 'Premium_LRS'
+            joinType           = 'entra-joined'
+            sampleHostsBand    = '1-2'
+            sampleSessionsBand = '1-2'
+            windowHours        = [double]$WindowHours
+        }
+        metrics            = $mergedMetrics
+        verdict            = [ordered]@{
+            experienceGate = $gate
+            claims         = @($defaultClaims)
+        }
+    }
+    $projJson = $c25Projection | ConvertTo-Json -Depth 12
+    $null = $projJson | Test-Json -SchemaFile $schemaPath -ErrorAction Stop
 
     return $aggregate
 }

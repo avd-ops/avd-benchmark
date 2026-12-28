@@ -33,6 +33,18 @@ Path to the stdlib Python mTLS mock responder script. Defaults to infra/sidecar-
 
 .PARAMETER OutputPath
 Optional file path where the Base64 customData string is written as UTF-8 without BOM.
+
+.PARAMETER EnableBrowserMock
+Enables the opt-in server-TLS browser mock listener (avdbm-browser-mock.service) and stages its distinct leaf certificate/key under /etc/avdbm/browser-secrets/.
+
+.PARAMETER BrowserPort
+TCP port for avdbm-browser-mock.service when EnableBrowserMock is set (1..65535, defaults to 443; must not collide with 8443 or 8444).
+
+.PARAMETER BrowserCertificatePath
+Path to the distinct browser mock leaf certificate PEM packaged to /etc/avdbm/browser-secrets/browser.crt (0600) when EnableBrowserMock is set.
+
+.PARAMETER BrowserKeyPath
+Path to the distinct browser mock leaf private key PEM packaged to /etc/avdbm/browser-secrets/browser.key (0600) when EnableBrowserMock is set.
 #>
 [CmdletBinding()]
 param(
@@ -52,7 +64,19 @@ param(
     [string]$MockResponderPath = (Join-Path $PSScriptRoot 'mock_responder.py'),
 
     [Parameter()]
-    [string]$OutputPath = ''
+    [string]$OutputPath = '',
+
+    [Parameter()]
+    [switch]$EnableBrowserMock,
+
+    [Parameter()]
+    [int]$BrowserPort = 443,
+
+    [Parameter()]
+    [string]$BrowserCertificatePath = '',
+
+    [Parameter()]
+    [string]$BrowserKeyPath = ''
 )
 
 Set-StrictMode -Version Latest
@@ -257,22 +281,69 @@ function Test-SidecarPrivateKeyPem {
     return $normalized
 }
 
-function Get-VerifyOfflineBootScriptFromCloudInit {
+function Assert-DistinctBrowserLeafIdentity {
+    param(
+        [Parameter(Mandatory)][string]$SidecarCertPath,
+        [Parameter(Mandatory)][string]$SidecarKeyPath,
+        [Parameter(Mandatory)][string]$SidecarCertPem,
+        [Parameter(Mandatory)][string]$SidecarKeyPem,
+        [Parameter(Mandatory)][string]$BrowserCertPath,
+        [Parameter(Mandatory)][string]$BrowserKeyPath,
+        [Parameter(Mandatory)][string]$BrowserCertPem,
+        [Parameter(Mandatory)][string]$BrowserKeyPem
+    )
+
+    if ($BrowserCertPath -eq $SidecarCertPath) {
+        throw 'BrowserCertificatePath must be a distinct file from SidecarCertificatePath.'
+    }
+    if ($BrowserKeyPath -eq $SidecarKeyPath) {
+        throw 'BrowserKeyPath must be a distinct file from SidecarKeyPath.'
+    }
+    if ($BrowserKeyPem -eq $SidecarKeyPem) {
+        throw 'BrowserKeyPath must not reuse SidecarKeyPath private key material.'
+    }
+
+    $sidecarX509 = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($SidecarCertPem)
+    $browserX509 = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($BrowserCertPem)
+    try {
+        $sidecarThumb = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($sidecarX509.RawData))
+        $browserThumb = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($browserX509.RawData))
+        if ($sidecarThumb -eq $browserThumb) {
+            throw 'BrowserCertificatePath SHA-256 thumbprint must be distinct from SidecarCertificatePath.'
+        }
+
+        $sidecarSpki = [System.Convert]::ToBase64String($sidecarX509.PublicKey.ExportSubjectPublicKeyInfo())
+        $browserSpki = [System.Convert]::ToBase64String($browserX509.PublicKey.ExportSubjectPublicKeyInfo())
+        if ($sidecarSpki -eq $browserSpki) {
+            throw 'BrowserCertificatePath public key (SPKI) must be distinct from SidecarCertificatePath.'
+        }
+    }
+    finally {
+        $sidecarX509.Dispose()
+        $browserX509.Dispose()
+    }
+}
+
+function Get-WriteFileContentFromCloudInit {
     param(
         [Parameter(Mandatory)]
         [AllowEmptyString()]
-        [string[]]$TemplateLines
+        [string[]]$TemplateLines,
+
+        [Parameter(Mandatory)]
+        [string]$TargetPath
     )
 
     $entryIdx = -1
+    $pathPattern = '^[ ]*-[ ]+path:[ ]+' + [regex]::Escape($TargetPath) + '[ ]*$'
     for ($i = 0; $i -lt $TemplateLines.Count; $i++) {
-        if ($TemplateLines[$i] -match '^[ ]*-[ ]+path:[ ]+/opt/avdbm/verify_offline_boot\.sh[ ]*$') {
+        if ($TemplateLines[$i] -match $pathPattern) {
             $entryIdx = $i
             break
         }
     }
     if ($entryIdx -lt 0) {
-        throw 'cloud-init template is missing write_files entry for /opt/avdbm/verify_offline_boot.sh.'
+        throw "cloud-init template is missing write_files entry for $TargetPath."
     }
 
     $entryIndent = ($TemplateLines[$entryIdx] -replace '^([ ]*).*', '$1').Length
@@ -291,11 +362,11 @@ function Get-VerifyOfflineBootScriptFromCloudInit {
             break
         }
         if ($line -match '^([ ]*)content:') {
-            throw 'verify_offline_boot.sh write_files entry must use YAML clip block scalar (content: |).'
+            throw "$TargetPath write_files entry must use YAML clip block scalar (content: |)."
         }
     }
     if ($contentIdx -lt 0) {
-        throw 'verify_offline_boot.sh write_files entry is missing content: | block.'
+        throw "$TargetPath write_files entry is missing content: | block."
     }
 
     $blockLines = [System.Collections.Generic.List[string]]::new()
@@ -314,13 +385,13 @@ function Get-VerifyOfflineBootScriptFromCloudInit {
             $blockIndent = $indent
         }
         elseif ($indent -lt $blockIndent) {
-            throw "Invalid YAML block scalar indentation in verify_offline_boot.sh at line $($i + 1)."
+            throw "Invalid YAML block scalar indentation in $TargetPath at line $($i + 1)."
         }
         $blockLines.Add($line)
     }
 
     if ($blockIndent -lt 0 -or $blockLines.Count -eq 0) {
-        throw 'verify_offline_boot.sh content: | block is empty.'
+        throw "$TargetPath content: | block is empty."
     }
 
     $unindented = [System.Collections.Generic.List[string]]::new()
@@ -343,7 +414,7 @@ function Get-VerifyOfflineBootScriptFromCloudInit {
         $unindented.RemoveAt($unindented.Count - 1)
     }
     if ($unindented.Count -eq 0) {
-        throw 'verify_offline_boot.sh content: | block has no non-empty lines.'
+        throw "$TargetPath content: | block has no non-empty lines."
     }
 
     return (($unindented -join "`n") + "`n")
@@ -381,6 +452,22 @@ $resolvedCaCertPath = Assert-SafeSidecarPath -TargetPath $CaCertificatePath -Lab
 $resolvedSidecarCertPath = Assert-SafeSidecarPath -TargetPath $SidecarCertificatePath -Label 'SidecarCertificatePath' -RequireExistingFile
 $resolvedSidecarKeyPath = Assert-SafeSidecarPath -TargetPath $SidecarKeyPath -Label 'SidecarKeyPath' -RequireExistingFile
 
+$resolvedBrowserCertPath = ''
+$resolvedBrowserKeyPath = ''
+if ($EnableBrowserMock) {
+    if ($BrowserPort -lt 1 -or $BrowserPort -gt 65535) {
+        throw "BrowserPort must be between 1 and 65535 (got $BrowserPort)."
+    }
+    if ($BrowserPort -in @(8443, 8444)) {
+        throw "BrowserPort ($BrowserPort) must not collide with mTLS ports 8443 or 8444."
+    }
+    if ([string]::IsNullOrWhiteSpace($BrowserCertificatePath) -or [string]::IsNullOrWhiteSpace($BrowserKeyPath)) {
+        throw 'BrowserCertificatePath and BrowserKeyPath are mandatory when EnableBrowserMock is set.'
+    }
+    $resolvedBrowserCertPath = Assert-SafeSidecarPath -TargetPath $BrowserCertificatePath -Label 'BrowserCertificatePath' -RequireExistingFile
+    $resolvedBrowserKeyPath = Assert-SafeSidecarPath -TargetPath $BrowserKeyPath -Label 'BrowserKeyPath' -RequireExistingFile
+}
+
 $resolvedOutputPath = ''
 if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     $resolvedOutputPath = Assert-SafeSidecarPath -TargetPath $OutputPath -Label 'OutputPath'
@@ -392,6 +479,22 @@ $mockResponderLf = ConvertTo-LfSingleTrailingNewline -Text ([System.IO.File]::Re
 $caCertPem = Test-SidecarCertificatePem -PemText ([System.IO.File]::ReadAllText($resolvedCaCertPath, $utf8NoBom)) -Label 'CaCertificatePath'
 $sidecarCertPem = Test-SidecarCertificatePem -PemText ([System.IO.File]::ReadAllText($resolvedSidecarCertPath, $utf8NoBom)) -Label 'SidecarCertificatePath'
 $sidecarKeyPem = Test-SidecarPrivateKeyPem -PemText ([System.IO.File]::ReadAllText($resolvedSidecarKeyPath, $utf8NoBom)) -Label 'SidecarKeyPath'
+
+$browserCertPem = ''
+$browserKeyPem = ''
+if ($EnableBrowserMock) {
+    $browserCertPem = Test-SidecarCertificatePem -PemText ([System.IO.File]::ReadAllText($resolvedBrowserCertPath, $utf8NoBom)) -Label 'BrowserCertificatePath'
+    $browserKeyPem = Test-SidecarPrivateKeyPem -PemText ([System.IO.File]::ReadAllText($resolvedBrowserKeyPath, $utf8NoBom)) -Label 'BrowserKeyPath'
+    Assert-DistinctBrowserLeafIdentity `
+        -SidecarCertPath $resolvedSidecarCertPath `
+        -SidecarKeyPath $resolvedSidecarKeyPath `
+        -SidecarCertPem $sidecarCertPem `
+        -SidecarKeyPem $sidecarKeyPem `
+        -BrowserCertPath $resolvedBrowserCertPath `
+        -BrowserKeyPath $resolvedBrowserKeyPath `
+        -BrowserCertPem $browserCertPem `
+        -BrowserKeyPem $browserKeyPem
+}
 
 $templateLines = $templateLf.Substring(0, $templateLf.Length - 1).Split([char]"`n")
 if ($templateLines.Count -eq 0 -or $templateLines[0] -ne '#cloud-config') {
@@ -417,7 +520,9 @@ $reservedWritePaths = @(
     '/opt/avdbm/manifest.sha256',
     '/etc/avdbm/secrets/ca.crt',
     '/etc/avdbm/secrets/sidecar.crt',
-    '/etc/avdbm/secrets/sidecar.key'
+    '/etc/avdbm/secrets/sidecar.key',
+    '/etc/avdbm/browser-secrets/browser.crt',
+    '/etc/avdbm/browser-secrets/browser.key'
 )
 foreach ($rp in $reservedWritePaths) {
     if ($templateLf -match ("(?m)^[ ]*-[ ]+path:[ ]+" + [regex]::Escape($rp) + "[ ]*$")) {
@@ -425,11 +530,29 @@ foreach ($rp in $reservedWritePaths) {
     }
 }
 
-$verifyBootLf = Get-VerifyOfflineBootScriptFromCloudInit -TemplateLines $templateLines
+$verifyBootLf = Get-WriteFileContentFromCloudInit -TemplateLines $templateLines -TargetPath '/opt/avdbm/verify_offline_boot.sh'
+$mtlsServiceLf = Get-WriteFileContentFromCloudInit -TemplateLines $templateLines -TargetPath '/etc/systemd/system/avdbm-mock-responder.service'
+$browserServiceLf = Get-WriteFileContentFromCloudInit -TemplateLines $templateLines -TargetPath '/etc/systemd/system/avdbm-browser-mock.service'
+
+if ($EnableBrowserMock -and $BrowserPort -ne 443) {
+    $updatedExec = $false
+    for ($i = 0; $i -lt $runcmdLineIdx; $i++) {
+        if ($templateLines[$i] -match '--browser-port 443\b') {
+            $templateLines[$i] = $templateLines[$i] -replace '--browser-port 443\b', "--browser-port $BrowserPort"
+            $updatedExec = $true
+        }
+    }
+    if (-not $updatedExec) {
+        throw 'Failed to update --browser-port in avdbm-browser-mock.service.'
+    }
+    $browserServiceLf = $browserServiceLf -replace '--browser-port 443\b', "--browser-port $BrowserPort"
+}
 
 $payloadEntries = @(
     @{ Name = 'mock_responder.py'; Content = $mockResponderLf },
-    @{ Name = 'verify_offline_boot.sh'; Content = $verifyBootLf }
+    @{ Name = 'verify_offline_boot.sh'; Content = $verifyBootLf },
+    @{ Name = '/etc/systemd/system/avdbm-mock-responder.service'; Content = $mtlsServiceLf },
+    @{ Name = '/etc/systemd/system/avdbm-browser-mock.service'; Content = $browserServiceLf }
 ) | Sort-Object -Property Name
 
 $manifestLines = [System.Collections.Generic.List[string]]::new()
@@ -440,16 +563,23 @@ foreach ($entry in $payloadEntries) {
 $manifestLf = ConvertTo-LfSingleTrailingNewline -Text ($manifestLines -join "`n") -Label 'manifest.sha256'
 $manifestSha256 = Get-Utf8Sha256Hex -Text $manifestLf
 
-$injectedBlocks = @(
-    (Format-WriteFileYamlEntry -TargetPath '/opt/avdbm/mock_responder.py' -Owner 'root:root' -Permissions '0644' -NormalizedContent $mockResponderLf),
-    (Format-WriteFileYamlEntry -TargetPath '/opt/avdbm/manifest.sha256' -Owner 'root:root' -Permissions '0644' -NormalizedContent $manifestLf),
-    (Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/ca.crt' -Owner 'root:root' -Permissions '0600' -NormalizedContent $caCertPem),
-    (Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/sidecar.crt' -Owner 'root:root' -Permissions '0600' -NormalizedContent $sidecarCertPem),
-    (Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/sidecar.key' -Owner 'root:root' -Permissions '0600' -NormalizedContent $sidecarKeyPem)
-)
+$injectedList = [System.Collections.Generic.List[string]]::new()
+$injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/opt/avdbm/mock_responder.py' -Owner 'root:root' -Permissions '0644' -NormalizedContent $mockResponderLf))
+$injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/opt/avdbm/manifest.sha256' -Owner 'root:root' -Permissions '0644' -NormalizedContent $manifestLf))
+$injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/ca.crt' -Owner 'root:root' -Permissions '0600' -NormalizedContent $caCertPem))
+$injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/sidecar.crt' -Owner 'root:root' -Permissions '0600' -NormalizedContent $sidecarCertPem))
+$injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/secrets/sidecar.key' -Owner 'root:root' -Permissions '0600' -NormalizedContent $sidecarKeyPem))
+if ($EnableBrowserMock) {
+    $injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/browser-secrets/browser.crt' -Owner 'root:root' -Permissions '0600' -NormalizedContent $browserCertPem))
+    $injectedList.Add((Format-WriteFileYamlEntry -TargetPath '/etc/avdbm/browser-secrets/browser.key' -Owner 'root:root' -Permissions '0600' -NormalizedContent $browserKeyPem))
+}
+$injectedBlocks = $injectedList.ToArray()
 
 $beforeRuncmd = ($templateLines[0..($runcmdLineIdx - 1)] -join "`n").TrimEnd("`n")
 $runcmdAndAfter = ($templateLines[$runcmdLineIdx..($templateLines.Count - 1)] -join "`n").TrimEnd("`n")
+if ($EnableBrowserMock) {
+    $runcmdAndAfter = $runcmdAndAfter + "`n  - [systemctl, enable, --now, avdbm-browser-mock.service]"
+}
 $renderedYaml = $beforeRuncmd + "`n`n" + ($injectedBlocks -join "`n`n") + "`n`n" + $runcmdAndAfter + "`n"
 
 if ($renderedYaml -match '(?i)\b(apt-get|apt\s+install|yum\s+install|dnf\s+install|pip\s+install)\b') {
@@ -481,5 +611,7 @@ if (-not [string]::IsNullOrEmpty($resolvedOutputPath)) {
     ManifestSha256          = $manifestSha256
     RenderedCloudInitSha256 = $renderedSha256
     PayloadFiles            = @($payloadEntries | ForEach-Object { $_.Name })
+    BrowserMockEnabled      = [bool]$EnableBrowserMock
+    BrowserPort             = if ($EnableBrowserMock) { $BrowserPort } else { 0 }
     OutputPath              = $resolvedOutputPath
 }

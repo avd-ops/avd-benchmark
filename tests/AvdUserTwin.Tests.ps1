@@ -35,9 +35,9 @@ Describe 'Test-AvdUserTwinConfig' {
 }
 
 Describe 'Test-AvdUserTwinTimeline' {
-    It 'validates all four persona timelines under templates/user-twin/timeline.*.json' {
+    It 'validates all five persona timelines under templates/user-twin/timeline.*.json' {
         $files = Get-ChildItem -LiteralPath (Join-Path $script:RepoRoot 'templates' 'user-twin') -Filter 'timeline.*.json' -File
-        $files.Count | Should -Be 4
+        $files.Count | Should -Be 5
         foreach ($f in $files) {
             $tl = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
             $res = Test-AvdUserTwinTimeline -Timeline $tl

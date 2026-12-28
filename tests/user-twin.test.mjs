@@ -53,13 +53,14 @@ test('application.offline.json disables all server/telemetry hooks and sets List
   assert.doesNotMatch(cfg.Timeline.Location, /^(\\\\|\/|[A-Za-z]:)|\.\./);
 });
 
-test('all four persona timeline templates stay MIT-only, sum to 100%, and remain leak-clean', () => {
+test('all five persona timeline templates stay MIT-only, sum to 100%, and remain leak-clean', () => {
   const dir = join(root, 'templates/user-twin');
   const files = readdirSync(dir).filter((n) => n.startsWith('timeline.') && n.endsWith('.json')).sort();
   assert.deepEqual(files, [
     'timeline.heavy.json',
     'timeline.light.json',
     'timeline.medium.json',
+    'timeline.phase2b.json',
     'timeline.power.json'
   ]);
 
@@ -107,6 +108,7 @@ test('user-twin Phase 2a/2b PowerShell scripts stay strictly ASCII and leak-clea
   for (const rel of [
     'packaging/federalavd/Build-AvdUserTwinGhosts.ps1',
     'scripts/twin/Invoke-AvdUserTwinWorkload.ps1',
+    'scripts/twin/Invoke-AvdUserTwinSession1.ps1',
     'scripts/twin/AvdUserTwin.psm1',
     'scripts/twin/AvdUserTwinLauncher.psm1',
     'scripts/twin/Invoke-AvdUserTwinLauncher.ps1'

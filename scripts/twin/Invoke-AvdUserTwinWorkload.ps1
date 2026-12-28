@@ -68,10 +68,26 @@
     Destination file path for the redacted avd-benchmark-measured/v1 JSON artifact.
 .PARAMETER CleanupScratch
     Removes the per-session scratch directory (and opt-in FSLogix work directory) in a finally block.
+.PARAMETER WarmupSeconds
+    Optional excluded warmup duration in seconds before steady-state PerfMon sampling begins (0..3600).
+.PARAMETER TargetDurationSec
+    Optional steady-state target wall-clock duration in seconds for paced OneShot execution (0..86400).
+.PARAMETER UseMeasuredWindowHours
+    Uses stopwatch-measured steady-state elapsed hours for windowHours even when both StepExecutor and PerfMonSampler are injected.
+.PARAMETER RequireUnlockedDesktop
+    Requires an active unlocked interactive session (SessionId >= 1, OpenInputDesktop == Default) before executing steps.
+.PARAMETER EnableWin32InputProbe
+    Pairs workload steps with a bounded inert printable ASCII Win32 SendInput probe targeting a Job-Object-contained owned window.
+.PARAMETER PerfMonScriptPath
+    Optional override path to Measure-AvdInputDelayPerfMon.ps1 for concurrent child-process testing.
 .PARAMETER StepExecutor
     Optional scriptblock accepting ($FilePath, $ArgumentList, $TimeoutSeconds, $WorkingDirectory, $StopFilePath) for offline testing.
 .PARAMETER PerfMonSampler
     Optional counter sampler scriptblock forwarded to Measure-AvdInputDelayPerfMon.ps1 -CounterSampler for offline testing.
+.PARAMETER DesktopStateChecker
+    Optional scriptblock returning { SessionId; InputDesktopName; Locked } for offline RequireUnlockedDesktop testing.
+.PARAMETER Win32InputProbeRunner
+    Optional scriptblock accepting ($Text, $SessionId) for offline EnableWin32InputProbe testing.
 #>
 [CmdletBinding()]
 param(
@@ -178,10 +194,36 @@ param(
     [switch]$CleanupScratch,
 
     [Parameter()]
+    [ValidateRange(0, 3600)]
+    [int]$WarmupSeconds = 0,
+
+    [Parameter()]
+    [ValidateRange(0, 86400)]
+    [int]$TargetDurationSec = 0,
+
+    [Parameter()]
+    [switch]$UseMeasuredWindowHours,
+
+    [Parameter()]
+    [switch]$RequireUnlockedDesktop,
+
+    [Parameter()]
+    [switch]$EnableWin32InputProbe,
+
+    [Parameter()]
+    [string]$PerfMonScriptPath = '',
+
+    [Parameter()]
     [scriptblock]$StepExecutor = $null,
 
     [Parameter()]
-    [scriptblock]$PerfMonSampler = $null
+    [scriptblock]$PerfMonSampler = $null,
+
+    [Parameter()]
+    [scriptblock]$DesktopStateChecker = $null,
+
+    [Parameter()]
+    [scriptblock]$Win32InputProbeRunner = $null
 )
 
 Set-StrictMode -Version Latest
@@ -239,10 +281,13 @@ function Assert-TwinTextNoLeaks {
         'windows-sid'        = '\bS-1-5-(?:\d+-){2,}\d+\b'
         'email-upn'          = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
         'ipv4'               = '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+        'ipv6'               = '(?i)(?:(?<![A-Za-z0-9:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![A-Za-z0-9:])|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}|::1\b)'
         'unc-or-share'       = '(\\\\[A-Za-z0-9._-]+\\[^\s"]+|\.file\.core\.windows\.net)'
+        'local-drive-path'   = '(?i)(?:\b[A-Za-z]:\\(?:Users|ProgramData|Program Files|Windows|AvdBmTmp|Temp)\\|[A-Za-z]:\\\\(?:Users|ProgramData|Program Files|Windows|AvdBmTmp|Temp)\\\\)'
         'sovereign-endpoint' = '\.(core\.usgovcloudapi\.net|core\.microsoft\.scloud|core\.eaglex\.ic\.gov|vault\.usgovcloudapi\.net|vault\.microsoft\.scloud|vault\.eaglex\.ic\.gov)\b'
         'azure-id'           = '/subscriptions/[0-9a-fA-F-]{36}'
         'bearer-token'       = '(\bBearer\s+[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)'
+        'banned-term'        = '(?i)\b(ai[-]brain|m[e]2)\b'
     }
     $hits = [System.Collections.Generic.List[string]]::new()
     foreach ($name in $leakPatterns.Keys) {
@@ -250,16 +295,399 @@ function Assert-TwinTextNoLeaks {
             $hits.Add($name)
         }
     }
+    $masked = $Text
+    $masked = [regex]::Replace($masked, '"(?:manifestCommit|assessCommit|benchmarkCommit)"\s*:\s*"[0-9a-f]{40}"', '"__commit__":"masked"')
+    $masked = [regex]::Replace($masked, '"(?:[A-Za-z0-9_]*[Ss]ha256)"\s*:\s*"[0-9a-f]{64}"', '"__sha256__":"masked"')
+    $masked = [regex]::Replace($masked, '"runRecordRef"\s*:\s*"[a-z0-9-]+@[0-9a-f]{40}#[A-Za-z0-9_-]+"', '"__runref__":"masked"')
+    if ($masked -match '(?<![0-9a-fA-F])(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?![0-9a-fA-F])') {
+        $hits.Add('raw-thumbprint')
+    }
     if ($hits.Count -gt 0) {
         throw "Fail-closed leak check rejected $Label (matched: $($hits -join ', '))."
     }
 }
 
+function Initialize-TwinDesktopInterop {
+    if (-not $IsWindows) { return $false }
+    if ('AvdBenchmark.TwinDesktopGuard' -as [type]) { return $true }
+    $cs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace AvdBenchmark {
+    public static class TwinDesktopGuard {
+        private const uint DESKTOP_READOBJECTS = 0x0001;
+        private const int UOI_NAME = 2;
+        private const int WTSSessionInfoEx = 24;
+        private const uint WTS_SESSIONSTATE_LOCK = 0;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WTSINFOEX_LEVEL1_W {
+            public uint SessionId;
+            public int SessionState;
+            public uint SessionFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 33)]
+            public string WinStationName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)]
+            public string UserName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 18)]
+            public string DomainName;
+            public long LogonTime;
+            public long ConnectTime;
+            public long DisconnectTime;
+            public long LastInputTime;
+            public long CurrentTime;
+            public uint IncomingBytes;
+            public uint OutgoingBytes;
+            public uint IncomingFrames;
+            public uint OutgoingFrames;
+            public uint IncomingCompressedBytes;
+            public uint OutgoingCompressedBytes;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WTSINFOEXW {
+            public uint Level;
+            public WTSINFOEX_LEVEL1_W Data;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr OpenInputDesktop(uint dwFlags, [MarshalAs(UnmanagedType.Bool)] bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseDesktop(IntPtr hDesktop);
+
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr pMemory);
+
+        public static string GetInputDesktopName() {
+            IntPtr hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+            if (hDesk == IntPtr.Zero) {
+                throw new InvalidOperationException("OpenInputDesktop failed (Win32 error " + Marshal.GetLastWin32Error() + ").");
+            }
+            try {
+                var sb = new StringBuilder(256);
+                uint needed = 0;
+                if (!GetUserObjectInformationW(hDesk, UOI_NAME, sb, (uint)(sb.Capacity * 2), out needed)) {
+                    throw new InvalidOperationException("GetUserObjectInformationW failed (Win32 error " + Marshal.GetLastWin32Error() + ").");
+                }
+                return sb.ToString();
+            } finally {
+                CloseDesktop(hDesk);
+            }
+        }
+
+        public static bool IsCurrentSessionLocked() {
+            IntPtr buffer = IntPtr.Zero;
+            uint bytes = 0;
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, WTSSessionInfoEx, out buffer, out bytes) || buffer == IntPtr.Zero) {
+                return false;
+            }
+            try {
+                if (bytes >= (uint)Marshal.SizeOf(typeof(WTSINFOEXW))) {
+                    var info = (WTSINFOEXW)Marshal.PtrToStructure(buffer, typeof(WTSINFOEXW));
+                    if (info.Level == 1) {
+                        return info.Data.SessionFlags == WTS_SESSIONSTATE_LOCK;
+                    }
+                }
+                return false;
+            } finally {
+                WTSFreeMemory(buffer);
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop | Out-Null
+    return $true
+}
+
+function Assert-TwinUnlockedDesktop {
+    param([scriptblock]$Checker)
+    if ($null -ne $Checker) {
+        $state = & $Checker
+        if ($null -eq $state) {
+            throw 'DesktopStateChecker returned null; refusing step execution.'
+        }
+        $sid = if ($state -is [System.Collections.IDictionary]) { [int]$state['SessionId'] } elseif ($state.PSObject.Properties['SessionId']) { [int]$state.SessionId } else { 0 }
+        $desk = if ($state -is [System.Collections.IDictionary]) { [string]$state['InputDesktopName'] } elseif ($state.PSObject.Properties['InputDesktopName']) { [string]$state.InputDesktopName } else { '' }
+        $locked = $false
+        if ($state -is [System.Collections.IDictionary] -and $state.Contains('Locked')) { $locked = [bool]$state['Locked'] }
+        elseif ($state.PSObject.Properties['Locked']) { $locked = [bool]$state.Locked }
+        elseif ($state.PSObject.Properties['IsLocked']) { $locked = [bool]$state.IsLocked }
+        if ($sid -lt 1) {
+            throw "Unlocked desktop check failed: interactive SessionId >= 1 required (got $sid)."
+        }
+        if ($desk -cne 'Default') {
+            throw "Unlocked desktop check failed: OpenInputDesktop expected 'Default' (got '$desk')."
+        }
+        if ($locked) {
+            throw 'Unlocked desktop check failed: session is locked.'
+        }
+        return
+    }
+    if (-not $IsWindows) {
+        throw 'RequireUnlockedDesktop requires Windows or an injected -DesktopStateChecker.'
+    }
+    $sid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    if ($sid -lt 1) {
+        throw "Unlocked desktop check failed: interactive SessionId >= 1 required (got $sid)."
+    }
+    $null = Initialize-TwinDesktopInterop
+    $deskName = [AvdBenchmark.TwinDesktopGuard]::GetInputDesktopName()
+    if ($deskName -cne 'Default') {
+        throw "Unlocked desktop check failed: OpenInputDesktop expected 'Default' (got '$deskName')."
+    }
+    if ([AvdBenchmark.TwinDesktopGuard]::IsCurrentSessionLocked()) {
+        throw "Unlocked desktop check failed: WTSINFOEX reports SessionId $sid is locked."
+    }
+}
+
+function Invoke-TwinWin32InputProbe {
+    param(
+        [Parameter(Mandatory)][string]$HarnessDir,
+        [Parameter(Mandatory)][int]$TargetSessionId,
+        [scriptblock]$Runner
+    )
+    $probeText = 'avdbm'
+    foreach ($ch in $probeText.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 0x20 -or $code -gt 0x7E) {
+            throw "Win32 input probe payload must contain strictly inert printable ASCII (0x20..0x7E)."
+        }
+    }
+    if ($null -ne $Runner) {
+        $res = & $Runner $probeText $TargetSessionId
+        if ($null -eq $res -or ($res -is [bool] -and (-not $res)) -or ($res.PSObject.Properties['Sent'] -and (-not [bool]$res.Sent))) {
+            throw 'Win32InputProbeRunner failed closed.'
+        }
+        return
+    }
+    if (-not $IsWindows) {
+        throw 'EnableWin32InputProbe requires Windows or an injected -Win32InputProbeRunner.'
+    }
+    $probeScriptPath = Join-Path $HarnessDir 'win32-probe.ps1'
+    if (-not (Test-Path -LiteralPath $probeScriptPath -PathType Leaf)) {
+        [System.Text.StringBuilder]::new() | Out-Null
+        $probeScriptContent = @'
+param([string]$Text = 'avdbm')
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+foreach ($ch in $Text.ToCharArray()) {
+    $c = [int]$ch
+    if ($c -lt 0x20 -or $c -gt 0x7E) { throw 'Only inert printable ASCII allowed.' }
+}
+$probeCs = '
+using System;
+using System.Runtime.InteropServices;
+
+namespace AvdBenchmark {
+    public static class TwinWin32Probe {
+        private const uint KEYEVENTF_UNICODE = 0x0004;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const int INPUT_KEYBOARD = 1;
+        private const int SW_SHOW = 5;
+        private const uint PM_REMOVE = 0x0001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION {
+            [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public long pad1;
+            [FieldOffset(8)] public long pad2;
+            [FieldOffset(16)] public long pad3;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT {
+            public int type;
+            public INPUTUNION u;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WNDCLASSEXW {
+            public uint cbSize;
+            public uint style;
+            public IntPtr lpfnWndProc;
+            public int cbClsExtra;
+            public int cbWndExtra;
+            public IntPtr hInstance;
+            public IntPtr hIcon;
+            public IntPtr hCursor;
+            public IntPtr hbrBackground;
+            public string lpszMenuName;
+            public string lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
+
+        private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        private static WndProcDelegate _wndProc;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowExW(uint exStyle, string className, string windowName, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint minFilter, uint maxFilter, uint removeMsg);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentProcessId();
+
+        public static int RunProbe(string text) {
+            _wndProc = (h, m, w, l) => DefWindowProcW(h, m, w, l);
+            string clsName = "AvdBmProbe_" + GetCurrentProcessId();
+            var wc = new WNDCLASSEXW {
+                cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEXW)),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
+                hInstance = GetModuleHandleW(null),
+                lpszClassName = clsName
+            };
+            RegisterClassExW(ref wc);
+            IntPtr hwnd = CreateWindowExW(0, clsName, "AvdBmWin32Probe", 0x10CF0000, 10, 10, 200, 100, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            if (hwnd == IntPtr.Zero) throw new InvalidOperationException("CreateWindowExW failed.");
+            try {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                MSG msg;
+                for (int p = 0; p < 10; p++) {
+                    while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(ref msg);
+                        DispatchMessageW(ref msg);
+                    }
+                    if (GetForegroundWindow() == hwnd) break;
+                    System.Threading.Thread.Sleep(20);
+                }
+                IntPtr fg = GetForegroundWindow();
+                uint fgPid = 0;
+                GetWindowThreadProcessId(fg, out fgPid);
+                if (fg != hwnd || fgPid != GetCurrentProcessId()) {
+                    throw new InvalidOperationException("Refusing SendInput: owned probe window is not foreground.");
+                }
+                int sent = 0;
+                foreach (char ch in text) {
+                    if (ch < (char)0x20 || ch > (char)0x7E) throw new InvalidOperationException("Non-ASCII char rejected.");
+                    var inputs = new INPUT[2];
+                    inputs[0].type = INPUT_KEYBOARD;
+                    inputs[0].u.ki.wScan = (ushort)ch;
+                    inputs[0].u.ki.dwFlags = KEYEVENTF_UNICODE;
+                    inputs[1].type = INPUT_KEYBOARD;
+                    inputs[1].u.ki.wScan = (ushort)ch;
+                    inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                    SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+                    sent++;
+                }
+                for (int p = 0; p < 5; p++) {
+                    while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(ref msg);
+                        DispatchMessageW(ref msg);
+                    }
+                    System.Threading.Thread.Sleep(10);
+                }
+                return sent;
+            } finally {
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+'
+Add-Type -Language CSharp -TypeDefinition $probeCs
+$sentCount = [AvdBenchmark.TwinWin32Probe]::RunProbe($Text)
+Write-Output "WIN32_PROBE_OK:$sentCount"
+'@
+        [System.IO.File]::WriteAllText($probeScriptPath, $probeScriptContent, [System.Text.UTF8Encoding]::new($false))
+    }
+    $pwshExe = (Get-Process -Id $PID).Path
+    $probeRes = Invoke-AvdUserTwinWatchdog `
+        -FilePath $pwshExe `
+        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $probeScriptPath, '-Text', $probeText) `
+        -TimeoutSeconds 10 `
+        -WorkingDirectory $HarnessDir
+    if ($probeRes.TimedOut -or $probeRes.ExitCode -ne 0) {
+        throw "Win32 input probe failed (ExitCode=$($probeRes.ExitCode), TimedOut=$($probeRes.TimedOut)): $($probeRes.Stderr)"
+    }
+}
+
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $twinModulePath = Join-Path $PSScriptRoot 'AvdUserTwin.psm1'
-$perfMonScript = Join-Path $repoRoot 'scripts' 'probes' 'Measure-AvdInputDelayPerfMon.ps1'
+$perfMonScript = if (-not [string]::IsNullOrWhiteSpace($PerfMonScriptPath)) {
+    $PerfMonScriptPath
+} else {
+    Join-Path $repoRoot 'scripts' 'probes' 'Measure-AvdInputDelayPerfMon.ps1'
+}
 
 Import-Module $twinModulePath -Force -ErrorAction Stop
+
+if (-not (Test-Path -LiteralPath $perfMonScript -PathType Leaf)) {
+    throw "PerfMon probe script not found: $perfMonScript"
+}
+Assert-NoReparsePoint -Path $perfMonScript
 
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     $ConfigPath = Join-Path $repoRoot 'templates' 'user-twin' 'application.offline.json'
@@ -387,12 +815,108 @@ try {
         Set-Content -LiteralPath $paths.StopFilePath -Value '' -Encoding ascii -NoNewline
     }
 
+    $effectiveSessionId = $SessionId
+    if ($effectiveSessionId -lt 0 -and $null -eq $PerfMonSampler -and $IsWindows) {
+        $procSid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        if ($procSid -ge 1) {
+            $effectiveSessionId = $procSid
+        }
+    }
+
+    $perfOutPath = Join-Path $paths.HarnessDir 'perfmon-input-delay.json'
+    $perfProc = $null
+    $perfStdoutTask = $null
+    $perfStderrTask = $null
+    $perfDelayScriptPath = ''
+    $perfMaxWaitMs = ($PerfMonSampleCount * $PerfMonSampleIntervalMs) + ($WarmupSeconds * 1000) + 60000
+
+    $startConcurrentPerfMon = {
+        param([int]$InitialDelaySec)
+        if ($null -ne $PerfMonSampler) { return }
+        $pwshExe = (Get-Process -Id $PID).Path
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $pwshExe
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = $paths.HarnessDir
+        [void]$psi.ArgumentList.Add('-NoLogo')
+        [void]$psi.ArgumentList.Add('-NoProfile')
+        [void]$psi.ArgumentList.Add('-NonInteractive')
+
+        if ($InitialDelaySec -gt 0) {
+            $perfDelayScriptPath = Join-Path $paths.HarnessDir 'perfmon-delayed.ps1'
+            $delayWrapper = @'
+param(
+    [int]$DelaySeconds,
+    [string]$TargetScript,
+    [int]$SampleCount,
+    [int]$SampleIntervalMs,
+    [int]$SessionId,
+    [string]$OutputPath,
+    [int]$AllowEmpty
+)
+if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
+$p = @{
+    SampleCount      = $SampleCount
+    SampleIntervalMs = $SampleIntervalMs
+    SessionId        = $SessionId
+    OutputPath       = $OutputPath
+}
+if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
+& $TargetScript @p | Out-Null
+'@
+            [System.IO.File]::WriteAllText($perfDelayScriptPath, $delayWrapper, [System.Text.UTF8Encoding]::new($false))
+            [void]$psi.ArgumentList.Add('-File')
+            [void]$psi.ArgumentList.Add($perfDelayScriptPath)
+            [void]$psi.ArgumentList.Add('-DelaySeconds')
+            [void]$psi.ArgumentList.Add([string]$InitialDelaySec)
+            [void]$psi.ArgumentList.Add('-TargetScript')
+            [void]$psi.ArgumentList.Add($perfMonScript)
+            [void]$psi.ArgumentList.Add('-SampleCount')
+            [void]$psi.ArgumentList.Add([string]$PerfMonSampleCount)
+            [void]$psi.ArgumentList.Add('-SampleIntervalMs')
+            [void]$psi.ArgumentList.Add([string]$PerfMonSampleIntervalMs)
+            [void]$psi.ArgumentList.Add('-SessionId')
+            [void]$psi.ArgumentList.Add([string]$effectiveSessionId)
+            [void]$psi.ArgumentList.Add('-OutputPath')
+            [void]$psi.ArgumentList.Add($perfOutPath)
+            [void]$psi.ArgumentList.Add('-AllowEmpty')
+            [void]$psi.ArgumentList.Add($(if ($AllowEmptyInputDelay) { '1' } else { '0' }))
+        } else {
+            [void]$psi.ArgumentList.Add('-File')
+            [void]$psi.ArgumentList.Add($perfMonScript)
+            [void]$psi.ArgumentList.Add('-SampleCount')
+            [void]$psi.ArgumentList.Add([string]$PerfMonSampleCount)
+            [void]$psi.ArgumentList.Add('-SampleIntervalMs')
+            [void]$psi.ArgumentList.Add([string]$PerfMonSampleIntervalMs)
+            [void]$psi.ArgumentList.Add('-SessionId')
+            [void]$psi.ArgumentList.Add([string]$effectiveSessionId)
+            [void]$psi.ArgumentList.Add('-OutputPath')
+            [void]$psi.ArgumentList.Add($perfOutPath)
+            if ($AllowEmptyInputDelay) {
+                [void]$psi.ArgumentList.Add('-AllowEmptySampleForTest')
+            }
+        }
+
+        $pObj = [System.Diagnostics.Process]::new()
+        $pObj.StartInfo = $psi
+        [void]$pObj.Start()
+        $pObj.StandardInput.Close()
+        $script:perfStdoutTask = $pObj.StandardOutput.ReadToEndAsync()
+        $script:perfStderrTask = $pObj.StandardError.ReadToEndAsync()
+        $script:perfProc = $pObj
+    }
+
     $durations = [System.Collections.Generic.List[double]]::new()
     $attempted = 0
     $succeeded = 0
     $timedOutCount = 0
     $effectiveTimeoutSec = if ($ExecutionMode -eq 'OneShot') { [double]$StepTimeoutSec } else { [double]$RunDurationSec }
     $censoredLowerBoundMs = [Math]::Round($effectiveTimeoutSec * 1000.0, 1)
+    $steadySw = $null
 
     if ($ExecutionMode -eq 'OneShot') {
         $eligible = @($timelineObj.handlers | Where-Object {
@@ -411,7 +935,12 @@ try {
         }
 
         $rng = [System.Random]::new($Seed)
-        for ($i = 0; $i -lt $StepCount; $i++) {
+        $invokeOneShotStep = {
+            param([bool]$RecordMetrics)
+            if ($RequireUnlockedDesktop) {
+                Assert-TwinUnlockedDesktop -Checker $DesktopStateChecker
+            }
+
             $pick = $rng.Next(0, $totalWeight)
             $cursor = 0
             $selected = $eligible[0]
@@ -437,7 +966,6 @@ try {
                 }
             }
 
-            $attempted++
             $stepResult = if ($null -ne $StepExecutor) {
                 & $StepExecutor $TwinBinaryPath $argList $StepTimeoutSec $paths.HarnessDir ''
             } else {
@@ -448,11 +976,18 @@ try {
                     -WorkingDirectory $paths.HarnessDir
             }
 
+            if ($EnableWin32InputProbe) {
+                Invoke-TwinWin32InputProbe -HarnessDir $paths.HarnessDir -TargetSessionId $effectiveSessionId -Runner $Win32InputProbeRunner
+            }
+
+            if (-not $RecordMetrics) { return }
+
+            $script:attempted++
             $isTimedOut = ($null -ne $stepResult -and $stepResult.PSObject.Properties['TimedOut'] -and [bool]$stepResult.TimedOut)
             if ($isTimedOut) {
-                $timedOutCount++
+                $script:timedOutCount++
                 $durations.Add($censoredLowerBoundMs)
-                continue
+                return
             }
 
             $exitCode = if ($null -ne $stepResult -and $stepResult.PSObject.Properties['ExitCode']) { [int]$stepResult.ExitCode } else { 1 }
@@ -477,10 +1012,46 @@ try {
                 }
             }
             if ($stepOk) {
-                $succeeded++
+                $script:succeeded++
             }
         }
+
+        if ($WarmupSeconds -gt 0) {
+            $warmupSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($warmupSw.Elapsed.TotalSeconds -lt $WarmupSeconds) {
+                & $invokeOneShotStep $false
+                $warmRem = $WarmupSeconds - $warmupSw.Elapsed.TotalSeconds
+                if ($warmRem -gt 0.05) {
+                    Start-Sleep -Milliseconds ([int][Math]::Ceiling([Math]::Min(1.0, $warmRem) * 1000.0))
+                }
+            }
+            $warmupSw.Stop()
+        }
+
+        $steadySw = [System.Diagnostics.Stopwatch]::StartNew()
+        & $startConcurrentPerfMon 0
+
+        if ($TargetDurationSec -le 0) {
+            for ($i = 0; $i -lt $StepCount; $i++) {
+                & $invokeOneShotStep $true
+            }
+        } else {
+            $paceIntervalSec = [Math]::Min(15.0, [Math]::Max(0.1, [double]$TargetDurationSec / [double][Math]::Max(1, $StepCount)))
+            do {
+                & $invokeOneShotStep $true
+                $remSec = $TargetDurationSec - $steadySw.Elapsed.TotalSeconds
+                if ($remSec -gt 0.05) {
+                    Start-Sleep -Milliseconds ([int][Math]::Ceiling([Math]::Min($paceIntervalSec, $remSec) * 1000.0))
+                }
+            } while ($steadySw.Elapsed.TotalSeconds -lt $TargetDurationSec)
+        }
     } else {
+        if ($RequireUnlockedDesktop) {
+            Assert-TwinUnlockedDesktop -Checker $DesktopStateChecker
+        }
+        $steadySw = [System.Diagnostics.Stopwatch]::StartNew()
+        & $startConcurrentPerfMon $WarmupSeconds
+
         $attempted = 1
         $runResult = if ($null -ne $StepExecutor) {
             & $StepExecutor $TwinBinaryPath @() $RunDurationSec $paths.HarnessDir $paths.StopFilePath
@@ -491,6 +1062,10 @@ try {
                 -TimeoutSeconds $RunDurationSec `
                 -WorkingDirectory $paths.HarnessDir `
                 -StopFilePath $paths.StopFilePath
+        }
+
+        if ($EnableWin32InputProbe) {
+            Invoke-TwinWin32InputProbe -HarnessDir $paths.HarnessDir -TargetSessionId $effectiveSessionId -Runner $Win32InputProbeRunner
         }
 
         $isTimedOut = ($null -ne $runResult -and $runResult.PSObject.Properties['TimedOut'] -and [bool]$runResult.TimedOut)
@@ -544,18 +1119,56 @@ try {
     $nonTimeoutFailedCount = $attempted - $succeeded - $timedOutCount
     $successRatePct = [Math]::Round(([double]$succeeded / [double]$attempted) * 100.0, 1)
 
-    $perfParams = @{
-        SampleCount      = $PerfMonSampleCount
-        SampleIntervalMs = $PerfMonSampleIntervalMs
-        SessionId        = $SessionId
-    }
-    if ($AllowEmptyInputDelay) {
-        $perfParams['AllowEmptySampleForTest'] = $true
-    }
+    $perf = $null
     if ($null -ne $PerfMonSampler) {
-        $perfParams['CounterSampler'] = $PerfMonSampler
+        $perfParams = @{
+            SampleCount      = $PerfMonSampleCount
+            SampleIntervalMs = $PerfMonSampleIntervalMs
+            SessionId        = $effectiveSessionId
+            CounterSampler   = $PerfMonSampler
+        }
+        if ($AllowEmptyInputDelay) {
+            $perfParams['AllowEmptySampleForTest'] = $true
+        }
+        $perf = & $perfMonScript @perfParams
+    } else {
+        $remainingWaitMs = [int][Math]::Max(1000.0, $perfMaxWaitMs - $steadySw.Elapsed.TotalMilliseconds)
+        $perfDone = $perfProc.WaitForExit($remainingWaitMs)
+        if (-not $perfDone) {
+            try { $perfProc.Kill($true) } catch { }
+            [void]$perfProc.WaitForExit(2000)
+            throw "Concurrent PerfMon collector timed out after $perfMaxWaitMs ms."
+        }
+        $perfOutText = ''
+        $perfErrText = ''
+        try {
+            if ($null -ne $perfStdoutTask -and $perfStdoutTask.Wait(2000)) { $perfOutText = $perfStdoutTask.Result }
+            if ($null -ne $perfStderrTask -and $perfStderrTask.Wait(2000)) { $perfErrText = $perfStderrTask.Result }
+        } catch { }
+        if ($perfProc.ExitCode -ne 0) {
+            throw "Concurrent PerfMon collector failed (ExitCode=$($perfProc.ExitCode)): $perfErrText $perfOutText"
+        }
+        if (-not (Test-Path -LiteralPath $perfOutPath -PathType Leaf)) {
+            throw "Concurrent PerfMon collector did not write expected output: $perfOutPath"
+        }
+        Assert-NoReparsePoint -Path $perfOutPath
+        $perf = Get-Content -LiteralPath $perfOutPath -Raw | ConvertFrom-Json
     }
-    $perf = & $perfMonScript @perfParams
+
+    if ($null -ne $steadySw) {
+        $steadySw.Stop()
+    }
+    $measuredTotalHours = if ($ExecutionMode -eq 'Timeline' -and $WarmupSeconds -gt 0) {
+        [Math]::Max(0.0, $steadySw.Elapsed.TotalHours - ([double]$WarmupSeconds / 3600.0))
+    } else {
+        $steadySw.Elapsed.TotalHours
+    }
+    $isDualMock = ($null -ne $StepExecutor) -and ($null -ne $PerfMonSampler)
+    $effectiveWindowHours = if ($isDualMock -and (-not $UseMeasuredWindowHours)) {
+        [double]$WindowHours
+    } else {
+        [Math]::Max(0.000001, [Math]::Round($measuredTotalHours, 6))
+    }
 
     $metrics = [ordered]@{
         actionLatencyMs    = $actionLatencyDist
@@ -587,7 +1200,7 @@ try {
         $gate = 'insufficient'
     } else {
         $hasInputDelay = $metrics.Contains('inputDelayMs')
-        if ((-not $hasInputDelay) -or ([int]$metrics['inputDelayMs']['n'] -lt 20) -or ($WindowHours -lt 0.25) -or ($null -eq $metrics['inputDelayMs']['p95'])) {
+        if ((-not $hasInputDelay) -or ([int]$metrics['inputDelayMs']['n'] -lt 20) -or ($effectiveWindowHours -lt 0.25) -or ($null -eq $metrics['inputDelayMs']['p95'])) {
             $gate = 'insufficient'
         } elseif ([double]$metrics['inputDelayMs']['p95'] -gt 100.0) {
             $gate = 'fail'
@@ -610,7 +1223,7 @@ try {
         manifestCommit      = $ManifestCommit
         sampleHostsCount    = [int]$SampleHostsCount
         sampleSessionsCount = [int]$SampleSessionsCount
-        windowHours         = [double]$WindowHours
+        windowHours         = [double]$effectiveWindowHours
         gate                = $gate
         extensions          = [ordered]@{
             generator = [ordered]@{
@@ -621,7 +1234,7 @@ try {
         }
         telemetryIntegrity  = $telemetryIntegrity
         metrics             = $metrics
-        claims              = $defaultClaims
+        claims              = @($defaultClaims)
     }
 
     $jsonText = $measured | ConvertTo-Json -Depth 10
@@ -635,12 +1248,20 @@ try {
 
     return $measured
 } finally {
+    if ($null -ne $perfProc) {
+        try {
+            if (-not $perfProc.HasExited) {
+                $perfProc.Kill($true)
+            }
+        } catch { }
+        $perfProc.Dispose()
+    }
     if ($CleanupScratch) {
         if (Test-Path -LiteralPath $paths.HarnessDir) {
-            Remove-Item -LiteralPath $paths.HarnessDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-AvdUserTwinSafeDirectory -DirectoryPath $paths.HarnessDir
         }
         if ($null -ne $paths.FslogixWorkDir -and (Test-Path -LiteralPath $paths.FslogixWorkDir)) {
-            Remove-Item -LiteralPath $paths.FslogixWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-AvdUserTwinSafeDirectory -DirectoryPath $paths.FslogixWorkDir
         }
     }
 }
