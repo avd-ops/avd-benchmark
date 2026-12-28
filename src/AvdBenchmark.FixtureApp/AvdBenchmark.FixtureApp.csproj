@@ -6,10 +6,14 @@
     <AssemblyName>AvdBenchmark.FixtureApp</AssemblyName>
     <RootNamespace>AvdBenchmark.FixtureApp</RootNamespace>
     <Deterministic>true</Deterministic>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
   </ItemGroup>
 </Project>
