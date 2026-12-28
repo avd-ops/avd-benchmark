@@ -941,46 +941,70 @@ Optional scriptblock overriding Start-Sleep during watcher polling in offline te
             throw "RunStepAWithWatcher requires valid DeployScriptPath or ChildRunner."
         }
         $pwshExe = (Get-Process -Id $PID).Path
-        $psi = [System.Diagnostics.ProcessStartInfo]::new($pwshExe)
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        [void]$psi.ArgumentList.Add('-NoLogo')
-        [void]$psi.ArgumentList.Add('-NoProfile')
-        [void]$psi.ArgumentList.Add('-File')
-        [void]$psi.ArgumentList.Add($DeployScriptPath)
-        if ($null -ne $DeployCommandParams) {
-            foreach ($k in $DeployCommandParams.Keys) {
-                $val = $DeployCommandParams[$k]
-                if ($val -is [bool] -or $val -is [switch]) {
-                    if ([bool]$val) {
-                        [void]$psi.ArgumentList.Add("-$k")
-                    }
-                } elseif ($val -is [System.Collections.IList]) {
-                    [void]$psi.ArgumentList.Add("-$k")
-                    foreach ($item in $val) {
-                        [void]$psi.ArgumentList.Add([string]$item)
-                    }
-                } elseif ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    [void]$psi.ArgumentList.Add("-$k")
-                    [void]$psi.ArgumentList.Add([string]$val)
-                }
-            }
-        }
-
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        $tmpSpec = Join-Path ([System.IO.Path]::GetTempPath()) ("avdbm-pwsh-" + [guid]::NewGuid().ToString('N') + '.json')
         try {
-            while (-not $proc.HasExited) {
-                $discovered = & $readCheckpointIds
-                if (@($discovered).Count -gt 0) {
-                    & $writeChunks $discovered $false ([ordered]@{ source = 'deploy-checkpoint-watcher' })
-                }
-                Invoke-AvdStepSleepInternal -Seconds $PollIntervalSeconds -SleepFn $SleepFn
-                $proc.Refresh()
+            $specParams = if ($null -ne $DeployCommandParams) { $DeployCommandParams } else { [ordered]@{} }
+            $payload = [ordered]@{
+                scriptPath = $DeployScriptPath
+                parameters = $specParams
             }
-            $proc.WaitForExit()
-            $exitCode = [int]$proc.ExitCode
+            $json = ConvertTo-RunnerCanonicalJson -InputObject $payload
+            [System.IO.File]::WriteAllText($tmpSpec, $json, [System.Text.UTF8Encoding]::new($false))
+            $childBody = @'
+$ErrorActionPreference = 'Stop'
+$spec = Get-Content -LiteralPath $env:AVDBM_CHILD_SPEC_PATH -Raw | ConvertFrom-Json -AsHashtable
+$sp = [string]$spec['scriptPath']
+$rawP = $spec['parameters']
+$bound = @{}
+foreach ($k in $rawP.Keys) {
+    $v = $rawP[$k]
+    if ($v -is [System.Collections.IList]) {
+        $bound[$k] = [string[]]@($v | ForEach-Object { [string]$_ })
+    }
+    elseif ($v -is [bool]) {
+        $bound[$k] = [bool]$v
+    }
+    elseif ($k -eq 'ApproveEstimate') {
+        $bound[$k] = [decimal]$v
+    }
+    else {
+        $bound[$k] = $v
+    }
+}
+& $sp @bound
+if ($null -ne $LASTEXITCODE) { exit [int]$LASTEXITCODE }
+exit 0
+'@
+            $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childBody))
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($pwshExe)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.Environment['AVDBM_CHILD_SPEC_PATH'] = $tmpSpec
+            [void]$psi.ArgumentList.Add('-NoLogo')
+            [void]$psi.ArgumentList.Add('-NoProfile')
+            [void]$psi.ArgumentList.Add('-NonInteractive')
+            [void]$psi.ArgumentList.Add('-EncodedCommand')
+            [void]$psi.ArgumentList.Add($encoded)
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+                while (-not $proc.HasExited) {
+                    $discovered = & $readCheckpointIds
+                    if (@($discovered).Count -gt 0) {
+                        & $writeChunks $discovered $false ([ordered]@{ source = 'deploy-checkpoint-watcher' })
+                    }
+                    Invoke-AvdStepSleepInternal -Seconds $PollIntervalSeconds -SleepFn $SleepFn
+                    $proc.Refresh()
+                }
+                $proc.WaitForExit()
+                $exitCode = [int]$proc.ExitCode
+            } finally {
+                $proc.Dispose()
+            }
         } finally {
-            $proc.Dispose()
+            if (Test-Path -LiteralPath $tmpSpec) {
+                Remove-Item -LiteralPath $tmpSpec -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 

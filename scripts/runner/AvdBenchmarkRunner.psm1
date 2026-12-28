@@ -1245,6 +1245,9 @@ Optional FederalAVD deploy-config/v1 dictionary used to compute SutEstimateDiges
 
 .PARAMETER SutWrittenCostEstimate
 Optional FederalAVD written-cost-estimate/v2 dictionary used to compute SutEstimateDigest.
+
+.PARAMETER PreferEmbeddedSutEstimateDigest
+When set and SutWrittenCostEstimate contains a valid lowercase 64-character hex estimateDigest, preserves that exact digest instead of recomputing over RFC 8785 JSON.
 #>
     [CmdletBinding()]
     param(
@@ -1253,7 +1256,10 @@ Optional FederalAVD written-cost-estimate/v2 dictionary used to compute SutEstim
 
         [System.Collections.IDictionary]$SutConfigObject,
 
-        [System.Collections.IDictionary]$SutWrittenCostEstimate
+        [System.Collections.IDictionary]$SutWrittenCostEstimate,
+
+        [Parameter()]
+        [switch]$PreferEmbeddedSutEstimateDigest
     )
 
     $cleanBatch = Copy-RunnerJsonValueInternal -Value $BatchObject
@@ -1305,17 +1311,25 @@ Optional FederalAVD written-cost-estimate/v2 dictionary used to compute SutEstim
 
     $sutEstimateDigest = $null
     if ($null -ne $SutConfigObject -and $null -ne $SutWrittenCostEstimate) {
-        $cleanSutConfig = Copy-RunnerJsonValueInternal -Value $SutConfigObject
-        $cleanSutEst = Copy-RunnerJsonValueInternal -Value $SutWrittenCostEstimate
-        foreach ($volatileKey in @('pricedAtUtc', 'estimateDigest', 'goBatchRef')) {
-            if ($cleanSutEst.Contains($volatileKey)) {
-                $cleanSutEst.Remove($volatileKey)
+        if ($PreferEmbeddedSutEstimateDigest -and $SutWrittenCostEstimate.Contains('estimateDigest')) {
+            $embeddedDigest = [string]$SutWrittenCostEstimate['estimateDigest']
+            if ($embeddedDigest -cmatch '^[0-9a-f]{64}$') {
+                $sutEstimateDigest = $embeddedDigest
             }
         }
-        $sutInput = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        $sutInput['resolvedConfig'] = $cleanSutConfig
-        $sutInput['writtenCostEstimate'] = $cleanSutEst
-        $sutEstimateDigest = Get-RunnerSha256Hex -Text (ConvertTo-RunnerCanonicalJson -InputObject $sutInput)
+        if ($null -eq $sutEstimateDigest) {
+            $cleanSutConfig = Copy-RunnerJsonValueInternal -Value $SutConfigObject
+            $cleanSutEst = Copy-RunnerJsonValueInternal -Value $SutWrittenCostEstimate
+            foreach ($volatileKey in @('pricedAtUtc', 'estimateDigest', 'goBatchRef')) {
+                if ($cleanSutEst.Contains($volatileKey)) {
+                    $cleanSutEst.Remove($volatileKey)
+                }
+            }
+            $sutInput = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            $sutInput['resolvedConfig'] = $cleanSutConfig
+            $sutInput['writtenCostEstimate'] = $cleanSutEst
+            $sutEstimateDigest = Get-RunnerSha256Hex -Text (ConvertTo-RunnerCanonicalJson -InputObject $sutInput)
+        }
     }
     elseif ($BatchObject.Contains('lifecycleChain') -and $BatchObject['lifecycleChain'] -is [System.Collections.IDictionary] -and $BatchObject['lifecycleChain'].Contains('sutEstimateDigest')) {
         $sutEstimateDigest = [string]$BatchObject['lifecycleChain']['sutEstimateDigest']

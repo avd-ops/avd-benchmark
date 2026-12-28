@@ -2807,4 +2807,262 @@ function global:Invoke-WebRequest {
             }
         }
     }
+
+    It 'Regression: Get-RunnerBatchDigests -PreferEmbeddedSutEstimateDigest and New-AvdBenchmarkBatch preserve exact embedded estimateDigest' {
+        $embeddedHex = 'a1b2c3d4' * 8
+        $b = New-SyntheticBatchSpec -ExecutionMode 'local'
+        $sutCfg = [ordered]@{ schema = 'deploy-config/v2'; path = 'poc'; labRunId = 'lab-dig-01' }
+        $sutEst = [ordered]@{
+            schema          = 'written-cost-estimate/v2'
+            totalCeilingUsd = 68.63
+            estimateDigest  = $embeddedHex
+            pricedAtUtc     = '2026-12-28T12:00:00Z'
+        }
+
+        $dDefault = Get-RunnerBatchDigests -BatchObject $b -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst
+        $dDefault.SutEstimateDigest | Should -Not -Be $embeddedHex
+
+        $dPrefer = Get-RunnerBatchDigests -BatchObject $b -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst -PreferEmbeddedSutEstimateDigest
+        $dPrefer.SutEstimateDigest | Should -Be $embeddedHex
+
+        $sutEstNoDigest = [ordered]@{
+            schema          = 'written-cost-estimate/v2'
+            totalCeilingUsd = 68.63
+            pricedAtUtc     = '2026-12-28T12:00:00Z'
+        }
+        $dFallback = Get-RunnerBatchDigests -BatchObject $b -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEstNoDigest -PreferEmbeddedSutEstimateDigest
+        $dFallback.SutEstimateDigest | Should -Be $dDefault.SutEstimateDigest
+
+        $dir = Join-Path $TestDrive 'reg-new-batch-dig'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $groupsPath = Join-Path $dir 'groups.json'
+        $sutCfgPath = Join-Path $dir 'sut-config.json'
+        $sutEstPath = Join-Path $dir 'written-cost-estimate.json'
+        $chainPath = Join-Path $dir 'lifecycle-chain.json'
+        $batchOutPath = Join-Path $dir 'batch.json'
+
+        $runnerSha = Get-RunnerSha256Hex -Path $script:EngineScript
+        $entrySha = Get-RunnerSha256Hex -Path (Join-Path $script:RunnerDir 'entrypoint.sh')
+        Write-Utf8NoBomFile -Path $groupsPath -Content (@(
+            @{
+                groupId        = 'g1-dig'
+                region         = 'centralus'
+                estimatedHours = 1.0
+                executionClass = 'attended'
+                codeHashes     = @{
+                    sourceRepo         = 'avd-ops/avd-benchmark'
+                    sourceSha          = 'c' * 40
+                    runnerScriptSha256 = $runnerSha
+                    entrypointSha256   = $entrySha
+                }
+                trialParams    = @{
+                    experimentMode  = 'FixedDensityAB'
+                    trialsPerArm    = 7
+                    driverCount     = 1
+                    driverVmSku     = 'Standard_D4s_v5'
+                    requiresSidecar = $false
+                }
+                steps          = @(
+                    @{ stepId = 'run-batch'; scriptPath = 'scripts/runner/Invoke-AvdBenchmarkBatch.ps1'; sha256 = $runnerSha }
+                )
+            }
+        ) | ConvertTo-Json -Depth 10)
+        Write-Utf8NoBomFile -Path $sutCfgPath -Content ($sutCfg | ConvertTo-Json -Depth 6)
+        Write-Utf8NoBomFile -Path $sutEstPath -Content ($sutEst | ConvertTo-Json -Depth 6)
+        $cfgDig = Get-RunnerSha256Hex -Path $sutCfgPath
+        Write-Utf8NoBomFile -Path $chainPath -Content ([ordered]@{
+            deployConfigDigest = $cfgDig
+            avdOpsCommit       = '3' * 40
+            labRunId           = 'lab-dig-01'
+            optInLabRgTeardown = $true
+        } | ConvertTo-Json -Depth 6)
+
+        $newBatchScript = Join-Path $script:RunnerDir 'New-AvdBenchmarkBatch.ps1'
+        & $newBatchScript -BatchId 'b20261228-1200' -ExecutionMode 'local' -GuardTopology 'two-sub' `
+            -CloudProfile 'commercial' -GuardSubscriptionId '11111111-1111-1111-1111-111111111111' `
+            -TargetSubscriptionId '22222222-2222-2222-2222-222222222222' -RunnerCommit ('a' * 40) `
+            -GroupsJsonPath $groupsPath -SutConfigPath $sutCfgPath -SutWrittenCostEstimatePath $sutEstPath `
+            -LifecycleChainPath $chainPath -OutputPath $batchOutPath
+
+        $built = Read-RunnerJsonSafe -Path $batchOutPath
+        $built['lifecycleChain']['sutEstimateDigest'] | Should -Be $embeddedHex
+        $built['writtenCostEstimate']['sutEstimateDigest'] | Should -Be $embeddedHex
+    }
+
+    It 'Regression: Invoke-AvdBenchmarkBatch Step A forwards -UseKeyVaultLookup/-ApprovedKeyVaults and fails closed on missing or unapproved vaults' {
+        $dir = Join-Path $TestDrive 'reg-step-a-kv'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $sutCfgPath = Join-Path $dir 'sut-config.json'
+        $mockDeployPath = Join-Path $dir 'Mock-FedDeploy-KV.ps1'
+        $capturedPath = Join-Path $dir 'captured-kv-calls.jsonl'
+        $artDir = Join-Path $dir 'art'
+        $outDir = Join-Path $dir 'out'
+        New-Item -ItemType Directory -Path $artDir -Force | Out-Null
+
+        Write-Utf8NoBomFile -Path $mockDeployPath -Content @"
+param(
+    [string]`$ConfigFile,
+    [switch]`$Unattended,
+    [decimal]`$ApproveEstimate,
+    [string]`$ApproveEstimateDigest,
+    [string]`$GoBatchRef,
+    [string]`$OutputPath,
+    [switch]`$UseKeyVaultLookup,
+    [string[]]`$ApprovedKeyVaults,
+    [switch]`$Teardown,
+    [string]`$Resume,
+    [string]`$TenantId,
+    [string[]]`$ApprovedSubscriptions,
+    [switch]`$Execute,
+    [switch]`$DiscardLastCopy
+)
+`$entry = [ordered]@{
+    mode              = if (`$Teardown) { 'teardown' } else { 'config' }
+    useKeyVaultLookup = [bool]`$UseKeyVaultLookup
+    approvedKeyVaults = @(`$ApprovedKeyVaults)
+    unattended        = [bool]`$Unattended
+} | ConvertTo-Json -Compress
+[System.IO.File]::AppendAllText('$($capturedPath.Replace("'", "''"))', `$entry + "`n", [System.Text.UTF8Encoding]::new(`$false))
+if (-not `$Teardown) {
+    New-Item -ItemType Directory -Path `$OutputPath -Force | Out-Null
+    `$cp = @{ createdResourceGroups = @('/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-avd-lab-kv') } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText((Join-Path `$OutputPath 'deploy-checkpoint.json'), `$cp, [System.Text.UTF8Encoding]::new(`$false))
+    `$handoff = @{
+        schema = 'federalavd-handoff/v1'; exportMode = 'local-attach'; path = 'poc'; cloud = 'commercial'; identitySolution = 'EntraKerberos-CloudOnly'; isLab = `$true
+        outputs = @{
+            hostPoolResourceId = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-avd-lab-kv/providers/Microsoft.DesktopVirtualization/hostPools/hp-kv'
+            hostResourceGroupId = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-avd-lab-kv'
+            createdResourceGroups = @('/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-avd-lab-kv')
+            logAnalyticsWorkspaceResourceId = '/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg-avd-lab-kv/providers/Microsoft.OperationalInsights/workspaces/la-kv'
+        }
+    } | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText((Join-Path `$OutputPath 'federalavd-handoff-local-attach.json'), `$handoff, [System.Text.UTF8Encoding]::new(`$false))
+}
+exit 0
+"@
+
+        $sub1 = '22222222-2222-2222-2222-222222222222'
+        $tenant1 = '66666666-6666-6666-6666-666666666666'
+        $sutCfg = [ordered]@{
+            schema = 'deploy-config/v2'; path = 'poc'; labRunId = 'lab-run-kv-01'
+            tenantId = $tenant1; targetSubscriptionId = $sub1
+            approvedSubscriptions = @($sub1); isLab = $true
+            keyVaultSecretRefs = [ordered]@{
+                virtualMachineAdminUserName = [ordered]@{ vaultName = 'kv-lab-01'; secretName = 'vm-user' }
+                virtualMachineAdminPassword = [ordered]@{ vaultName = 'kv-lab-02'; secretName = 'vm-pass' }
+            }
+        }
+        Write-Utf8NoBomFile -Path $sutCfgPath -Content ($sutCfg | ConvertTo-Json -Depth 6)
+        $cfgDig = Get-RunnerSha256Hex -Path $sutCfgPath
+        $chain = [ordered]@{ deployConfigDigest = $cfgDig; sutEstimateDigest = '2' * 64; avdOpsCommit = '3' * 40; labRunId = 'lab-run-kv-01'; optInLabRgTeardown = $true }
+        $b = New-SyntheticBatchSpec -ExecutionMode 'local' -LifecycleChain $chain
+        $inp = New-CleanGateInputs -RootDir $dir -Batch $b
+
+        # Fail closed: missing -ApprovedKeyVaults when keyVaultSecretRefs is present
+        $rFail1 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -SutConfigPath '$sutCfgPath' -FederalAvdDeployScript '$mockDeployPath' -TenantId '$tenant1' -ApprovedSubscriptions @('$sub1') -OutputPath '$(Join-Path $outDir 'fail1')' -RedactedArtifactDir '$artDir' -ClaimHandler { `$true } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rFail1.ExitCode | Should -Not -Be 0
+        $rFail1.Output | Should -Match 'requires -UseKeyVaultLookup and -ApprovedKeyVaults'
+
+        # Fail closed: -UseKeyVaultLookup without -ApprovedKeyVaults
+        $rFail2 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -SutConfigPath '$sutCfgPath' -FederalAvdDeployScript '$mockDeployPath' -TenantId '$tenant1' -ApprovedSubscriptions @('$sub1') -UseKeyVaultLookup -OutputPath '$(Join-Path $outDir 'fail2')' -RedactedArtifactDir '$artDir' -ClaimHandler { `$true } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rFail2.ExitCode | Should -Not -Be 0
+        $rFail2.Output | Should -Match 'requires non-empty -ApprovedKeyVaults'
+
+        # Fail closed: unapproved vault referenced by keyVaultSecretRefs
+        $rFail3 = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -SutConfigPath '$sutCfgPath' -FederalAvdDeployScript '$mockDeployPath' -TenantId '$tenant1' -ApprovedSubscriptions @('$sub1') -UseKeyVaultLookup -ApprovedKeyVaults @('kv-lab-01') -OutputPath '$(Join-Path $outDir 'fail3')' -RedactedArtifactDir '$artDir' -ClaimHandler { `$true } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z'))
+"@
+        $rFail3.ExitCode | Should -Not -Be 0
+        $rFail3.Output | Should -Match "unapproved Key Vault 'kv-lab-02'"
+
+        if (Test-Path -LiteralPath $capturedPath) {
+            $preCalls = @(Get-Content -LiteralPath $capturedPath | ForEach-Object { $_ | ConvertFrom-Json })
+            @($preCalls | Where-Object { $_.mode -eq 'config' }).Count | Should -Be 0
+        }
+
+        # Success: both vaults explicitly allowlisted
+        $okOut = Join-Path $outDir 'ok'
+        $rOk = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+& '$($script:EngineScript)' -BatchFile '$($inp.BatchPath)' -ApprovalFile '$($inp.ApprovalPath)' -GroupId 'g1-density' -SutConfigPath '$sutCfgPath' -FederalAvdDeployScript '$mockDeployPath' -TenantId '$tenant1' -ApprovedSubscriptions @('$sub1') -UseKeyVaultLookup -ApprovedKeyVaults @('kv-lab-01', 'kv-lab-02') -OutputPath '$okOut' -RedactedArtifactDir '$artDir' -ClaimHandler { `$true } -ResourceGraphDiffer { @{ leftovers = @() } } -NowUtc ([datetimeoffset]::Parse('2026-12-26T18:10:00Z')) | Out-Null
+"@
+        $rOk.ExitCode | Should -Be 0 -Because $rOk.Output
+
+        $calls = @(Get-Content -LiteralPath $capturedPath | ForEach-Object { $_ | ConvertFrom-Json })
+        $configCalls = @($calls | Where-Object { $_.mode -eq 'config' })
+        $configCalls.Count | Should -Be 1
+        $configCall = $configCalls[0]
+        $configCall.useKeyVaultLookup | Should -BeTrue
+        $configCall.approvedKeyVaults | Should -HaveCount 2
+        $configCall.approvedKeyVaults | Should -Contain 'kv-lab-01'
+        $configCall.approvedKeyVaults | Should -Contain 'kv-lab-02'
+    }
+
+    It 'Regression: Register-AvdAzureStageRgs RunStepAWithWatcher forwards multi-element string[] and decimal params intact' {
+        $dir = Join-Path $TestDrive 'reg-watcher-splat'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $mockDeployPath = Join-Path $dir 'Mock-WatcherDeploy.ps1'
+        $outDir = Join-Path $dir 'out'
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+        $captureFile = Join-Path $dir 'watcher-captured.json'
+        $commCtx = [pscustomobject]@{
+            Tenant       = [pscustomobject]@{ Id = '66666666-6666-6666-6666-666666666666' }
+            Subscription = [pscustomobject]@{ Id = '22222222-2222-2222-2222-222222222222' }
+            Environment  = [pscustomobject]@{
+                Name                             = 'AzureCloud'
+                ResourceManagerUrl               = 'https://management.azure.com/'
+                StorageEndpointSuffix            = 'core.windows.net'
+                AzureKeyVaultDnsSuffix           = 'vault.azure.net'
+                AzureOperationalInsightsEndpoint = 'https://api.loganalytics.io/v1'
+            }
+        }
+
+        Write-Utf8NoBomFile -Path $mockDeployPath -Content @"
+param(
+    [switch]`$UseKeyVaultLookup,
+    [string[]]`$ApprovedKeyVaults,
+    [decimal]`$ApproveEstimate,
+    [string]`$GoBatchRef,
+    [string]`$OutputPath
+)
+[ordered]@{
+    useKeyVaultLookup = [bool]`$UseKeyVaultLookup
+    approvedKeyVaults = @(`$ApprovedKeyVaults)
+    approveEstimate   = `$ApproveEstimate
+    goBatchRef        = `$GoBatchRef
+    outputPath        = `$OutputPath
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '$($captureFile.Replace("'", "''"))' -Encoding utf8
+exit 0
+"@
+
+        $res = Register-AvdAzureStageRgs -Mode 'RunStepAWithWatcher' -BatchId 'b20261228-1200' -GroupId 'g1' `
+            -StorageAccountName 'stavdbmguard' -ContainerName 'detached-logs' -DeployScriptPath $mockDeployPath `
+            -DeployCommandParams ([ordered]@{
+                UseKeyVaultLookup = $true
+                ApprovedKeyVaults = @('kv-a', 'kv-b')
+                ApproveEstimate   = [decimal]68.63
+                GoBatchRef        = 'go batch b20261228-1200 $70.10'
+                OutputPath        = $outDir
+            }) `
+            -CheckpointPath (Join-Path $outDir 'deploy-checkpoint.json') `
+            -Context $commCtx -RepoRoot $script:RepoRoot `
+            -BlobWriter { param($b) } -PollIntervalSeconds 1 -SleepFn { param($s) Start-Sleep -Milliseconds 50 }
+
+        $res.ExitCode | Should -Be 0
+        $cap = Read-RunnerJsonSafe -Path $captureFile
+        $cap['useKeyVaultLookup'] | Should -BeTrue
+        $cap['approvedKeyVaults'] | Should -HaveCount 2
+        $cap['approvedKeyVaults'][0] | Should -Be 'kv-a'
+        $cap['approvedKeyVaults'][1] | Should -Be 'kv-b'
+        [decimal]$cap['approveEstimate'] | Should -Be ([decimal]68.63)
+        $cap['goBatchRef'] | Should -Be 'go batch b20261228-1200 $70.10'
+        $cap['outputPath'] | Should -Be $outDir
+    }
 }
