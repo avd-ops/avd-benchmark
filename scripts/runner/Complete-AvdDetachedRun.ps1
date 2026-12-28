@@ -47,6 +47,12 @@ Optional scriptblock disarming Layer 3 (aa-avdbm-runs) and Layer 4 (aa-avdbm-gua
 .PARAMETER RbacRevoker
 Optional scriptblock revoking ephemeral per-batch role assignments.
 
+.PARAMETER RedactedArtifactDir
+Optional local directory holding redacted artifacts (including kql-<batchId>-<groupId>.redacted.json) for read-back verification.
+
+.PARAMETER UseLiveAzureHandlers
+Enable live Az.* Azure handler defaults from AvdBenchmarkAzureHandlers.psm1 when operator scriptblocks are omitted.
+
 .PARAMETER OutputPath
 Optional directory where redacted ACI stdout and closeout summary JSON are written.
 
@@ -89,6 +95,12 @@ param(
     [scriptblock]$RbacRevoker,
 
     [Parameter()]
+    [string]$RedactedArtifactDir,
+
+    [Parameter()]
+    [switch]$UseLiveAzureHandlers,
+
+    [Parameter()]
     [string]$OutputPath,
 
     [Parameter()]
@@ -125,7 +137,8 @@ function Write-HoldFile {
         [Parameter(Mandatory)][string]$GroupId,
         [Parameter(Mandatory)][string]$Reason,
         [Parameter(Mandatory)]$CodeHashes,
-        [Parameter(Mandatory)][DateTimeOffset]$TimestampUtc
+        [Parameter(Mandatory)][DateTimeOffset]$TimestampUtc,
+        [Parameter()][string]$PreservedUntilUtc = ''
     )
     if (-not (Test-Path -LiteralPath $Dir)) {
         [void](New-Item -ItemType Directory -Path $Dir -Force)
@@ -145,6 +158,9 @@ function Write-HoldFile {
     $holdDoc['batchId'] = $BatchId
     $holdDoc['groupId'] = $GroupId
     $holdDoc['failedAtUtc'] = $TimestampUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    if (-not [string]::IsNullOrWhiteSpace($PreservedUntilUtc)) {
+        $holdDoc['preservedUntilUtc'] = $PreservedUntilUtc
+    }
     $holdDoc['reason'] = Protect-RunnerRedactedText -Text $Reason
     $holdDoc['codeHashes'] = $ch
 
@@ -163,11 +179,105 @@ $batch = Read-RunnerJsonSafe -Path $BatchFile
 [void](Test-RunnerJsonSchema -Data $batch -Schema $batchSchema -RootSchema $batchSchema -ThrowOnError)
 
 $batchId = [string]$batch['batchId']
+$hasLifecycleChain = ($null -ne (Get-MapValue $batch 'lifecycleChain' $null))
 $group = @($batch['groups'] | Where-Object { [string](Get-MapValue $_ 'groupId' '') -eq $GroupId }) | Select-Object -First 1
 if ($null -eq $group) {
     throw "Group '$GroupId' not found in batch '$batchId'."
 }
 $codeHashes = Get-MapValue $group 'codeHashes'
+
+$liveAzContext = $null
+if ($UseLiveAzureHandlers) {
+    $handlersPath = Join-Path $PSScriptRoot 'AvdBenchmarkAzureHandlers.psm1'
+    if (-not (Test-Path -LiteralPath $handlersPath -PathType Leaf)) {
+        throw "UseLiveAzureHandlers requires missing module: $handlersPath"
+    }
+    Import-Module -Name $handlersPath -Force -ErrorAction Stop
+    $liveAzContext = Assert-AvdAzureLiveContext `
+        -CloudProfile ([string]$batch['cloudProfile']) `
+        -ApprovedSubscriptions @([string]$batch['guardSubscriptionId'], [string]$batch['targetSubscriptionId']) `
+        -RepoRoot $contractRoot
+
+    if ($null -eq $StorageOperator) {
+        $guardSub = [string]$batch['guardSubscriptionId']
+        $targetSub = [string]$batch['targetSubscriptionId']
+        $storageAccountName = if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_STORAGE_ACCOUNT)) { $env:AVDBM_STORAGE_ACCOUNT } else { 'stavdbmguard' }
+        $logsContainer = if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_LOGS_CONTAINER)) { $env:AVDBM_LOGS_CONTAINER } else { 'detached-logs' }
+        $recordsContainer = if (-not [string]::IsNullOrWhiteSpace($env:AVDBM_RECORDS_CONTAINER)) { $env:AVDBM_RECORDS_CONTAINER } else { 'records-detached' }
+        $StorageOperator = {
+            param($op)
+            $act = [string]$op['action']
+            $ctx = New-AzStorageContext -StorageAccountName $storageAccountName -UseConnectedAccount -ErrorAction Stop
+            if ($act -eq 'verify-log-chunk') {
+                $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avdbm-verify-" + [guid]::NewGuid().ToString('N') + '.tmp')
+                try {
+                    [void](Get-AzStorageBlobContent -Container $logsContainer -Blob "$($op['batchId'])/$($op['groupId'])/$($op['chunkName'])" -Destination $tmp -Context $ctx -Force -ErrorAction Stop)
+                    $b = [System.IO.File]::ReadAllBytes($tmp)
+                    [void](Test-RunnerRedactedBytes -Bytes $b -ContextLabel ([string]$op['chunkName']))
+                    $sha = Get-RunnerSha256Hex -Bytes $b
+                    return @{ sha256 = $sha; verified = ($sha -ceq [string]$op['expectedSha256']) }
+                }
+                finally {
+                    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                }
+            }
+            elseif ($act -eq 'verify-kql-redacted') {
+                $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avdbm-verify-kql-" + [guid]::NewGuid().ToString('N') + '.tmp')
+                try {
+                    [void](Get-AzStorageBlobContent -Container $recordsContainer -Blob "$($op['batchId'])/$($op['groupId'])/$($op['kqlFileName'])" -Destination $tmp -Context $ctx -Force -ErrorAction Stop)
+                    $b = [System.IO.File]::ReadAllBytes($tmp)
+                    [void](Test-RunnerRedactedBytes -Bytes $b -ContextLabel ([string]$op['kqlFileName']))
+                    $sha = Get-RunnerSha256Hex -Bytes $b
+                    return @{ sha256 = $sha; verified = ($sha -ceq [string]$op['expectedSha256']) }
+                }
+                finally {
+                    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                }
+            }
+            elseif ($act -eq 'delete-runner-rg') {
+                $rgName = [string]$op['resourceGroupName']
+                if ($rgName -ceq 'rg-avdbm-guard') { throw 'Refusing to delete rg-avdbm-guard.' }
+                [void](Set-AzContext -SubscriptionId $targetSub -Tenant $liveAzContext.Tenant.Id -ErrorAction Stop)
+                [void](Remove-AzResourceGroup -Name $rgName -Force -ErrorAction Stop)
+                return $true
+            }
+            throw "Unsupported StorageOperator action '$act'."
+        }
+    }
+
+    if ($null -eq $DisarmOperator) {
+        $guardSub = [string]$batch['guardSubscriptionId']
+        $DisarmOperator = {
+            param($op)
+            [void](Set-AzContext -SubscriptionId $guardSub -Tenant $liveAzContext.Tenant.Id -ErrorAction Stop)
+            $safeB = ([string]$op['batchId'] -replace '[^A-Za-z0-9-]', '-')
+            $safeG = ([string]$op['groupId'] -replace '[^A-Za-z0-9-]', '-')
+            foreach ($pair in @(
+                @{ acct = 'aa-avdbm-runs'; sched = "sched-l3-$safeB-$safeG" },
+                @{ acct = 'aa-avdbm-guard'; sched = "sched-l4-$safeB-$safeG" }
+            )) {
+                [void](Remove-AzAutomationSchedule -ResourceGroupName 'rg-avdbm-guard' -AutomationAccountName $pair.acct -Name $pair.sched -Force -ErrorAction SilentlyContinue)
+            }
+            return $true
+        }
+    }
+
+    if ($null -eq $RbacRevoker) {
+        $targetSub = [string]$batch['targetSubscriptionId']
+        $RbacRevoker = {
+            param($op)
+            [void](Set-AzContext -SubscriptionId $targetSub -Tenant $liveAzContext.Tenant.Id -ErrorAction Stop)
+            $batchScope = "/subscriptions/$targetSub/resourceGroups/avd-bm-batch-$($op['batchId'])"
+            $assigns = @(Get-AzRoleAssignment -Scope $batchScope -ErrorAction SilentlyContinue)
+            foreach ($ra in $assigns) {
+                if ($ra.Scope -ieq $batchScope) {
+                    [void](Remove-AzRoleAssignment -ObjectId $ra.ObjectId -RoleDefinitionId $ra.RoleDefinitionId -Scope $ra.Scope -ErrorAction Stop)
+                }
+            }
+            return $true
+        }
+    }
+}
 
 # Best-effort ACI stdout redaction before saving off-host
 $redactedStdoutPath = $null
@@ -278,13 +388,92 @@ if (-not $preserveAndAlert -and $null -ne $manifest) {
                 throw "Log chunk SHA-256 mismatch for '$chunkName': expected $expectedSha, got $actualSha."
             }
         }
+        # Verify kqlRedactedSha256 (mandatory when lifecycleChain is present; always verified when non-null)
+        $kqlShaRaw = Get-MapValue $manifest 'kqlRedactedSha256' $null
+        if ($hasLifecycleChain) {
+            if ($null -eq $kqlShaRaw -or ([string]$kqlShaRaw) -notmatch '^[0-9a-f]{64}$') {
+                throw 'Manifest kqlRedactedSha256 must be a non-null 64-character SHA-256 hex digest when lifecycleChain is present.'
+            }
+        }
+        if ($null -ne $kqlShaRaw -and -not [string]::IsNullOrWhiteSpace([string]$kqlShaRaw)) {
+            $expectedKqlSha = [string]$kqlShaRaw
+            if ($expectedKqlSha -notmatch '^[0-9a-f]{64}$') {
+                throw "Malformed kqlRedactedSha256 '$expectedKqlSha'."
+            }
+            $kqlFileName = "kql-$batchId-$GroupId.redacted.json"
+            $localKqlPath = $null
+            foreach ($candDir in @($RedactedArtifactDir, $LogChunkDirectory)) {
+                if (-not [string]::IsNullOrWhiteSpace($candDir)) {
+                    $candFile = Join-Path $candDir $kqlFileName
+                    if (Test-Path -LiteralPath $candFile -PathType Leaf) {
+                        $localKqlPath = $candFile
+                        break
+                    }
+                }
+            }
+
+            $actualKqlSha = $null
+            if ($null -ne $StorageOperator) {
+                $kqlReadRes = & $StorageOperator @{
+                    action         = 'verify-kql-redacted'
+                    batchId        = $batchId
+                    groupId        = $GroupId
+                    kqlFileName    = $kqlFileName
+                    expectedSha256 = $expectedKqlSha
+                }
+                if ($kqlReadRes -is [string]) {
+                    $actualKqlSha = $kqlReadRes
+                }
+                elseif ($kqlReadRes -is [bool]) {
+                    if (-not $kqlReadRes) {
+                        throw "Storage read-back failed for KQL artifact '$kqlFileName'."
+                    }
+                    if ($null -ne $localKqlPath) {
+                        $kBytes = [System.IO.File]::ReadAllBytes($localKqlPath)
+                        [void](Test-RunnerRedactedBytes -Bytes $kBytes -ContextLabel $kqlFileName)
+                        $actualKqlSha = Get-RunnerSha256Hex -Bytes $kBytes
+                    }
+                    elseif (-not [string]::IsNullOrWhiteSpace($RedactedArtifactDir)) {
+                        throw "Missing KQL redacted artifact '$kqlFileName' in RedactedArtifactDir '$RedactedArtifactDir'."
+                    }
+                    else {
+                        $actualKqlSha = $expectedKqlSha
+                    }
+                }
+                else {
+                    $actualKqlSha = [string](Get-MapValue $kqlReadRes 'sha256' '')
+                    if (-not [bool](Get-MapValue $kqlReadRes 'verified' ($actualKqlSha -eq $expectedKqlSha))) {
+                        throw "Storage read-back failed for KQL artifact '$kqlFileName'."
+                    }
+                }
+            }
+            elseif ($null -ne $localKqlPath) {
+                $kBytes = [System.IO.File]::ReadAllBytes($localKqlPath)
+                [void](Test-RunnerRedactedBytes -Bytes $kBytes -ContextLabel $kqlFileName)
+                $actualKqlSha = Get-RunnerSha256Hex -Bytes $kBytes
+            }
+            else {
+                throw "RedactedArtifactDir, LogChunkDirectory, or StorageOperator is required to verify KQL artifact '$kqlFileName'."
+            }
+
+            if ($actualKqlSha -ne $expectedKqlSha) {
+                throw "KQL redacted SHA-256 mismatch for '$kqlFileName': expected $expectedKqlSha, got $actualKqlSha."
+            }
+        }
         $logsVerified = $true
     }
     catch {
         $preserveAndAlert = $true
         $logsVerified = $false
-        $failureReason = "Log chunk SHA-256 read-back failed: $($_.Exception.Message); preserving runner RG."
+        $failureReason = "Log chunk / KQL SHA-256 read-back failed: $($_.Exception.Message); preserving runner RG."
     }
+}
+
+$preservedUntilUtc = if ($preserveAndAlert) {
+    $NowUtc.ToUniversalTime().AddHours(72).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+else {
+    ''
 }
 
 # Step 3: Check manifest outcome == 'passed' (never trust exitCode == 0 alone!)
@@ -317,24 +506,40 @@ if ($logsVerified -and -not $preserveAndAlert -and -not [string]::IsNullOrWhiteS
     }
 }
 
-# Step 5: Always disarm Layer 3/4 schedules and revoke per-batch ephemeral roles
+# Step 5: Always disarm Layer 3/4 schedules and revoke per-batch ephemeral roles (isolated try/catch)
 $disarmed = $false
 if ($null -ne $DisarmOperator) {
-    [void](& $DisarmOperator @{
-        batchId = $batchId
-        groupId = $GroupId
-        layers  = @('layer3-aa-avdbm-runs', 'layer4-aa-avdbm-guard')
-    })
-    $disarmed = $true
+    try {
+        [void](& $DisarmOperator @{
+            batchId = $batchId
+            groupId = $GroupId
+            layers  = @('layer3-aa-avdbm-runs', 'layer4-aa-avdbm-guard')
+        })
+        $disarmed = $true
+    }
+    catch {
+        $disarmErr = Protect-RunnerRedactedText -Text ("DisarmOperator failed: $($_.Exception.Message)")
+        $outcomePassed = $false
+        $failureReason = if ($failureReason) { "$failureReason; $disarmErr" } else { $disarmErr }
+        Write-Error $disarmErr -ErrorAction Continue
+    }
 }
 
 $rbacRevoked = $false
 if ($null -ne $RbacRevoker) {
-    [void](& $RbacRevoker @{
-        batchId = $batchId
-        groupId = $GroupId
-    })
-    $rbacRevoked = $true
+    try {
+        [void](& $RbacRevoker @{
+            batchId = $batchId
+            groupId = $GroupId
+        })
+        $rbacRevoked = $true
+    }
+    catch {
+        $rbacErr = Protect-RunnerRedactedText -Text ("RbacRevoker failed: $($_.Exception.Message)")
+        $outcomePassed = $false
+        $failureReason = if ($failureReason) { "$failureReason; $rbacErr" } else { $rbacErr }
+        Write-Error $rbacErr -ErrorAction Continue
+    }
 }
 
 # Step 6: Write hold-<item>.json on failure or preserve-and-alert
@@ -347,7 +552,8 @@ if (-not $outcomePassed) {
         -GroupId $GroupId `
         -Reason $failureReason `
         -CodeHashes $codeHashes `
-        -TimestampUtc $NowUtc)
+        -TimestampUtc $NowUtc `
+        -PreservedUntilUtc $preservedUntilUtc)
 }
 
 $entraChecklist = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
@@ -365,6 +571,9 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     $summary['groupId'] = $GroupId
     $summary['outcomePassed'] = $outcomePassed
     $summary['preserveAndAlert'] = $preserveAndAlert
+    if (-not [string]::IsNullOrWhiteSpace($preservedUntilUtc)) {
+        $summary['preservedUntilUtc'] = $preservedUntilUtc
+    }
     $summary['logsVerified'] = $logsVerified
     $summary['runnerResourceGroupName'] = $RunnerResourceGroupName
     $summary['runnerRgDeleted'] = $runnerRgDeleted

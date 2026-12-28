@@ -1,17 +1,34 @@
 {
-  "$comment": "Sample Azure/FederalAVD vmApplications.json and sessionHostConfigurations entry for policy-compliant Commercial Automated Host Pool lab benchmarking (non-production only; zero Run Command, zero baked-in secrets).",
-  "name": "AvdBenchmarkGuest",
-  "version": "1.0.0",
-  "cloud": "commercial",
-  "description": "Transient, SHA-256-verified avd-benchmark lab guest bundle with Managed Identity mTLS enrollment (uninstall after benchmark run).",
-  "packageFileName": "AvdBenchmarkGuest.zip",
-  "installCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& .\\Install-AvdBenchmarkGuest.ps1 -Action Install; & .\\Enroll-AvdAutomatedHostMtls.ps1 -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'\"",
-  "removeCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-AvdBenchmarkGuest.ps1 -Action Uninstall",
-  "updateCommand": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& .\\Install-AvdBenchmarkGuest.ps1 -Action Install; & .\\Enroll-AvdAutomatedHostMtls.ps1 -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'\"",
-  "supportedOperatingSystem": "Windows",
-  "configurationReferenceRequired": false,
-  "runCommandAllowed": false,
-  "bakedInSecrets": false,
+  "$comment": "Sample Azure/FederalAVD Publish-VMApplications.ps1 manifest and sessionHostVmApplications snippet for policy-compliant Commercial Automated Host Pool lab benchmarking (non-production only; zero Run Command, zero baked-in secrets).",
+  "applications": [
+    {
+      "name": "AvdBenchmarkGuest",
+      "version": "1.0.0",
+      "packageBlob": "vmapp/AvdBenchmarkGuest-1.0.0.zip",
+      "packageFileName": "AvdBenchmarkGuest-1.0.0.zip",
+      "supportedOSType": "Windows",
+      "description": "Transient, SHA-256-verified avd-benchmark lab guest bundle with Managed Identity mTLS enrollment (uninstall after benchmark run).",
+      "install": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '.\\AvdBenchmarkGuest-1.0.0.zip' -DestinationPath '.\\package' -Force; $LASTEXITCODE = 0; & '.\\package\\Install-AvdBenchmarkGuest.ps1' -Action Install -SourcePath '.\\package'; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & '.\\package\\Enroll-AvdAutomatedHostMtls.ps1' -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
+      "remove": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; $pkgZip = Join-Path (Get-Location).Path 'AvdBenchmarkGuest-1.0.0.zip'; $uninstDir = Join-Path $env:TEMP ('avdbm-uninstall-' + [guid]::NewGuid().ToString('N')); if (Test-Path -LiteralPath $pkgZip -PathType Leaf) { Expand-Archive -LiteralPath $pkgZip -DestinationPath $uninstDir -Force; $uninstScript = Join-Path $uninstDir 'Install-AvdBenchmarkGuest.ps1' } else { $uninstScript = Join-Path $env:ProgramFiles 'AvdBenchmark\\Install-AvdBenchmarkGuest.ps1' }; Set-Location -LiteralPath $env:TEMP; try { $LASTEXITCODE = 0; & $uninstScript -Action Uninstall; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { if (Test-Path -LiteralPath $uninstDir) { Remove-Item -LiteralPath $uninstDir -Recurse -Force -ErrorAction SilentlyContinue } }\"",
+      "update": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '.\\AvdBenchmarkGuest-1.0.0.zip' -DestinationPath '.\\package' -Force; $LASTEXITCODE = 0; & '.\\package\\Install-AvdBenchmarkGuest.ps1' -Action Install -SourcePath '.\\package'; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & '.\\package\\Enroll-AvdAutomatedHostMtls.ps1' -BatchId 'b20261226-0000' -KeyVaultName 'kv-avdbm-batch' -CloudProfile 'commercial'; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
+      "targetRegions": [
+        {
+          "name": "eastus2",
+          "regionalReplicaCount": 1,
+          "storageAccountType": "Standard_LRS"
+        }
+      ],
+      "excludeFromLatest": false,
+      "scriptBehaviorAfterReboot": "None"
+    }
+  ],
+  "sessionHostVmApplications": [
+    {
+      "packageReferenceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-avd-images/providers/Microsoft.Compute/galleries/gal_avd_images/applications/AvdBenchmarkGuest/versions/1.0.0",
+      "order": 1,
+      "treatFailureAsDeploymentFailure": true
+    }
+  ],
   "sessionHostConfigurations": {
     "verificationStatus": "[verify in cloud]",
     "customConfigurationScriptUrl": "https://<storage-account>.blob.<storage-suffix>/vmapp/Install-AvdBenchmarkGuest.ps1 [verify in cloud]",
@@ -20,7 +37,10 @@
       "publisher": "microsoftwindowsdesktop",
       "offer": "windows-11",
       "sku": "win11-24h2-avd-m365",
+      "version": "[verify in cloud]",
       "verificationStatus": "[verify in cloud]"
     }
-  }
+  },
+  "runCommandAllowed": false,
+  "bakedInSecrets": false
 }

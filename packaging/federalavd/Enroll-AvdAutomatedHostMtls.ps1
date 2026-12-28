@@ -12,7 +12,9 @@
 .PARAMETER BatchId
     Immutable benchmark batch identifier (matching ^[a-z0-9][a-z0-9._-]{2,63}$).
 .PARAMETER KeyVaultName
-    Name of the ephemeral per-batch Key Vault hosting the batch CA issuer.
+    Name of the ephemeral per-batch Key Vault hosting the batch CA issuer (required for Enroll).
+.PARAMETER Purge
+    Purges the persisted CNG machine key and local mTLS metadata from SecretsRoot without requiring KeyVaultName.
 .PARAMETER HostId
     Short host identifier stamped in the leaf certificate Common Name (defaults to sanitized computer name).
 .PARAMETER SecretsRoot
@@ -30,7 +32,7 @@
 .PARAMETER CaCertificateName
     Key Vault certificate name for the batch root CA. Defaults to avdbm-batch-root-ca.
 .PARAMETER Action
-    Lifecycle action: Enroll (default) generates and enrolls the key/certificate, or Purge deletes the CNG machine key and metadata.
+    Lifecycle action for the Enroll parameter set (Enroll only). Use -Purge to delete the CNG machine key and metadata.
 .PARAMETER KeyStorageMode
     Private key storage backend: empty string (defaults to CngMachineKey on Windows, PemFile on non-Windows), CngMachineKey, or PemFile.
 .PARAMETER AllowInsecurePemForOfflineTest
@@ -44,19 +46,28 @@
 .PARAMETER HttpRequester
     Optional dependency-injected scriptblock executing HTTP requests ($Method, $Uri, $Headers, $Body) for offline testing.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Enroll')]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Enroll')]
+    [Parameter(ParameterSetName = 'Purge')]
     [ValidatePattern('^[a-z0-9][a-z0-9._-]{2,63}$')]
     [string]$BatchId,
 
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Enroll')]
     [ValidatePattern('^[A-Za-z0-9-]{3,24}$')]
     [string]$KeyVaultName,
 
+    [Parameter(Mandatory, ParameterSetName = 'Purge')]
+    [switch]$Purge,
+
     [Parameter()]
     [ValidatePattern('^[A-Za-z0-9._-]{1,48}$')]
-    [string]$HostId = $(if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) { ($env:COMPUTERNAME -replace '[^A-Za-z0-9._-]', '-').ToLowerInvariant() } else { 'sut-host' }),
+    [string]$HostId = $(
+        $rawHost = if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) { $env:COMPUTERNAME.ToLowerInvariant() } else { '' }
+        $normHost = ($rawHost -replace '[^a-z0-9-]+', '-').Trim('-')
+        if ($normHost.Length -gt 48) { $normHost = $normHost.Substring(0, 48).Trim('-') }
+        if ([string]::IsNullOrEmpty($normHost)) { 'sut-host' } else { $normHost }
+    ),
 
     [Parameter()]
     [string]$SecretsRoot = $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { Join-Path (Join-Path $env:ProgramData 'AvdBenchmark') 'Secrets' } else { '/etc/avdbm/secrets' }),
@@ -82,8 +93,8 @@ param(
     [ValidatePattern('^[a-zA-Z0-9-]{3,64}$')]
     [string]$CaCertificateName = 'avdbm-batch-root-ca',
 
-    [Parameter()]
-    [ValidateSet('Enroll', 'Purge')]
+    [Parameter(ParameterSetName = 'Enroll')]
+    [ValidateSet('Enroll')]
     [string]$Action = 'Enroll',
 
     [Parameter()]
@@ -866,30 +877,33 @@ if ($isWin -and $resolvedKeyStorageMode -ceq 'CngMachineKey' -and $null -eq $Cng
     throw 'CngMachineKey requires elevated SYSTEM or Administrators context.'
 }
 
+$isPurge = ($PSCmdlet.ParameterSetName -ceq 'Purge') -or [bool]$Purge
 $role = 'sut'
 $cngProviderName = 'Microsoft Software Key Storage Provider'
 $cngProvider = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
 $cngOpenOptions = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
 $cngKeyName = ''
 if ($resolvedKeyStorageMode -ceq 'CngMachineKey') {
-    if ($BatchId -cnotmatch '^[a-z0-9-]+$') {
-        throw "BatchId '$BatchId' must match ^[a-z0-9-]+$ under CngMachineKey."
-    }
-    if ($role -cnotmatch '^[a-z0-9-]+$') {
-        throw "Role '$role' must match ^[a-z0-9-]+$ under CngMachineKey."
-    }
-    if ($HostId -cnotmatch '^[a-z0-9-]+$') {
-        throw "HostId '$HostId' must match ^[a-z0-9-]+$ under CngMachineKey."
-    }
-    $cngKeyName = "avdbm-$BatchId-$role-$HostId"
-    if ($cngKeyName -cnotmatch '^avdbm-[a-z0-9-]+$') {
-        throw "Invalid CNG keyName '$cngKeyName': must match ^avdbm-[a-z0-9-]+$."
+    if (-not $isPurge -or -not [string]::IsNullOrWhiteSpace($BatchId)) {
+        if ($BatchId -cnotmatch '^[a-z0-9-]+$') {
+            throw "BatchId '$BatchId' must match ^[a-z0-9-]+$ under CngMachineKey."
+        }
+        if ($role -cnotmatch '^[a-z0-9-]+$') {
+            throw "Role '$role' must match ^[a-z0-9-]+$ under CngMachineKey."
+        }
+        if ($HostId -cnotmatch '^[a-z0-9-]+$') {
+            throw "HostId '$HostId' must match ^[a-z0-9-]+$ under CngMachineKey."
+        }
+        $cngKeyName = "avdbm-$BatchId-$role-$HostId"
+        if ($cngKeyName -cnotmatch '^avdbm-[a-z0-9-]+$') {
+            throw "Invalid CNG keyName '$cngKeyName': must match ^avdbm-[a-z0-9-]+$."
+        }
     }
 }
 
 $safeSecrets = Assert-SafeSecretPath -Path $SecretsRoot -Label 'SecretsRoot'
 
-if ($Action -ceq 'Purge') {
+if ($isPurge) {
     if ($resolvedKeyStorageMode -cne 'CngMachineKey') {
         throw 'Action Purge is supported only for CngMachineKey storage mode.'
     }
@@ -899,10 +913,14 @@ if ($Action -ceq 'Purge') {
         $null = Assert-SafeSecretPath -Path (Join-Path $safeSecrets $cleanupFile) -Label 'CleanupPath'
     }
     $targetKeyName = $cngKeyName
+    $resolvedBatchId = $BatchId
     if (Test-Path -LiteralPath $cngMetaPath) {
         $metaRaw = if ($isWin) {
             [AvdBm.EnrollReparseGuard]::ReadUtf8TextSafe($cngMetaPath)
         } else {
+            if (Test-ReparsePointEntry -Path $cngMetaPath) {
+                throw "Refusing reparse point in path: $cngMetaPath"
+            }
             Get-Content -LiteralPath $cngMetaPath -Raw
         }
         $metaObj = $metaRaw | ConvertFrom-Json
@@ -916,6 +934,12 @@ if ($Action -ceq 'Purge') {
             throw "Refusing purge for invalid CNG keyName '$($metaObj.keyName)'."
         }
         $targetKeyName = [string]$metaObj.keyName
+        if ([string]::IsNullOrWhiteSpace($resolvedBatchId) -and -not [string]::IsNullOrWhiteSpace([string]$metaObj.batchId)) {
+            $resolvedBatchId = [string]$metaObj.batchId
+        }
+    }
+    elseif ([string]::IsNullOrWhiteSpace($targetKeyName)) {
+        throw "Purge requires either an existing '$role.cng.json' metadata file or -BatchId."
     }
 
     $deleteErrors = New-Object System.Collections.Generic.List[string]
@@ -950,7 +974,7 @@ if ($Action -ceq 'Purge') {
         KeyStorageMode = $resolvedKeyStorageMode
         KeyName        = $targetKeyName
         Role           = $role
-        BatchId        = $BatchId
+        BatchId        = $resolvedBatchId
         SecretsRoot    = $safeSecrets
     }
 }

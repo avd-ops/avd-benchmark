@@ -165,8 +165,68 @@ class VerifyRpaBundleManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Symlink"):
                 verifier.verify_bundle(bundle, expected)
 
+    def test_rejects_empty_files_invalid_digest_and_cli_env_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            raw = json.dumps(
+                {"schema": "avd-benchmark-rpa-manifest/v1", "files": []}
+            ).encode("utf-8")
+            (bundle / "manifest.sha256.json").write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "non-empty JSON array"):
+                verifier.verify_bundle(bundle, _sha256(raw))
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            raw = json.dumps(
+                {
+                    "schema": "avd-benchmark-rpa-manifest/v1",
+                    "files": [{"path": "a.exe", "sha256": "not-a-hex-digest"}],
+                }
+            ).encode("utf-8")
+            (bundle / "manifest.sha256.json").write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "Invalid SHA-256 digest"):
+                verifier.verify_bundle(bundle, _sha256(raw))
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            expected = _write_bundle(bundle, {"a.exe": b"ok"})
+            self.assertEqual(
+                verifier.main(
+                    ["--bundle-dir", str(bundle), "--expected-manifest-sha256", expected]
+                ),
+                0,
+            )
+            wrong = ("0" if expected[0] != "0" else "1") + expected[1:]
+            with self.assertRaisesRegex(ValueError, "Manifest SHA-256 mismatch"):
+                verifier.main(
+                    ["--bundle-dir", str(bundle), "--expected-manifest-sha256", wrong]
+                )
+
 
 class BuildRpaWorkerWorkflowStructureTests(unittest.TestCase):
+    @staticmethod
+    def _assert_no_run_interpolation(lines: list[str]) -> None:
+        in_run = False
+        run_indent = 0
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                elif "${{" in line:
+                    raise AssertionError(
+                        f"Expression interpolation inside run block at line {lineno}: {line}"
+                    )
+            if re.match(r"^\s*run:\s*", line):
+                if "${{" in line:
+                    raise AssertionError(
+                        f"Expression interpolation in run line {lineno}: {line}"
+                    )
+                if stripped.endswith(("|", ">")):
+                    in_run = True
+                    run_indent = indent
+
     def test_workflow_enforces_oidc_containment(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "build-rpa-worker.yml"
         text = wf_path.read_text(encoding="utf-8")
@@ -185,6 +245,10 @@ class BuildRpaWorkerWorkflowStructureTests(unittest.TestCase):
         self.assertNotIn("id-token", build_block)
         self.assertNotIn("attestations", build_block)
         self.assertIn("timeout-minutes:", build_block)
+
+        # All three net48 projects must build with RestoreLockedMode=true
+        for proj in ("FixtureApp", "RpaWorker", "DriverCapture"):
+            self.assertIn(f"AvdBenchmark.{proj}.csproj -c Release -p:RestoreLockedMode=true", build_block)
 
         # Privileged attest job must be main push only, zero checkout, merge-multiple: false
         self.assertIn(
@@ -206,25 +270,56 @@ class BuildRpaWorkerWorkflowStructureTests(unittest.TestCase):
                 ref, SHA40_RE, f"Action {action} not pinned to 40-char SHA: {ref}"
             )
 
-        # Zero ${{ }} interpolation inside run: lines/blocks
-        in_run = False
-        run_indent = 0
-        for lineno, line in enumerate(lines, 1):
-            stripped = line.lstrip()
-            indent = len(line) - len(stripped)
-            if in_run:
-                if stripped and indent <= run_indent:
-                    in_run = False
-                elif "${{" in line:
-                    self.fail(
-                        f"Expression interpolation inside run block at line {lineno}: {line}"
-                    )
-            if re.match(r"^\s*run:\s*", line):
-                if "${{" in line:
-                    self.fail(f"Expression interpolation in run line {lineno}: {line}")
-                if stripped.endswith(("|", ">")):
-                    in_run = True
-                    run_indent = indent
+        self._assert_no_run_interpolation(lines)
+
+    def test_release_workflow_and_lockfiles_enforced(self) -> None:
+        rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        text = rel_path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+
+        self.assertIn("permissions: {}", lines)
+        uses_matches = re.findall(r"uses:\s*([^@\s]+)@([^\s#]+)", text)
+        self.assertGreaterEqual(len(uses_matches), 7)
+        for action, ref in uses_matches:
+            self.assertRegex(
+                ref, SHA40_RE, f"Action {action} in release.yml not pinned to 40-char SHA: {ref}"
+            )
+        self._assert_no_run_interpolation(lines)
+
+        build_idx = next(i for i, line in enumerate(lines) if line == "  build-rpa-release:")
+        verify_idx = next(i for i, line in enumerate(lines) if line == "  verify-rpa-release:")
+        release_idx = next(i for i, line in enumerate(lines) if line == "  release:")
+        build_block = "\n".join(lines[build_idx:verify_idx])
+        verify_block = "\n".join(lines[verify_idx:release_idx])
+        release_block = "\n".join(lines[release_idx:])
+
+        self.assertIn("runs-on: windows-latest", build_block)
+        self.assertIn("timeout-minutes: 30", build_block)
+        self.assertNotIn("id-token", build_block)
+        self.assertIn("AvdBenchmark.RpaWorker.exe --self-test", build_block)
+        self.assertIn("AvdBenchmark.DriverCapture.exe --self-test", build_block)
+        self.assertIn("verify_rpa_bundle_manifest.py", build_block)
+        for proj in ("FixtureApp", "RpaWorker", "DriverCapture"):
+            self.assertIn(f"AvdBenchmark.{proj}.csproj -c Release -p:RestoreLockedMode=true", build_block)
+
+        self.assertNotIn("actions/checkout", verify_block)
+        self.assertIn("merge-multiple: false", verify_block)
+        self.assertIn("id-token: write", verify_block)
+        self.assertIn("attestations: write", verify_block)
+        self.assertIn("actions/attest-build-provenance@", verify_block)
+
+        self.assertIn("needs: [build-rpa-release, verify-rpa-release]", release_block)
+        self.assertIn("artifact-name: 'rpa-release-assets'", release_block)
+
+        for proj in ("FixtureApp", "RpaWorker", "DriverCapture"):
+            proj_dir = REPO_ROOT / "src" / f"AvdBenchmark.{proj}"
+            csproj = (proj_dir / f"AvdBenchmark.{proj}.csproj").read_text(encoding="utf-8")
+            self.assertIn("<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>", csproj)
+            lock_path = proj_dir / "packages.lock.json"
+            self.assertTrue(lock_path.is_file(), f"Missing {lock_path}")
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(int(lock_data.get("version", 0)), 1)
+            self.assertTrue(bool(lock_data.get("dependencies")), f"Empty dependencies in {lock_path}")
 
 
 if __name__ == "__main__":

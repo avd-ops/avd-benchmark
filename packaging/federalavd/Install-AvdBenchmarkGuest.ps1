@@ -26,6 +26,8 @@
     Optional per-user AppData\Local folder removed from user profiles during Uninstall when FSLogix soak was used.
 .PARAMETER UserProfilesRoot
     Root directory containing user profile folders inspected for cleanup during Uninstall. Defaults to %SystemDrive%\Users.
+.PARAMETER CngPurgeHandler
+    Optional dependency-injected scriptblock invoked during Uninstall to purge the persisted CNG machine key ($CngMeta, $SecretsRoot, $EnrollmentMeta) for offline testing.
 #>
 [CmdletBinding()]
 param(
@@ -52,7 +54,10 @@ param(
     [string]$UserTwinLocalAppDataFolder = 'AvdBenchmarkTwin',
 
     [Parameter()]
-    [string]$UserProfilesRoot = "$env:SystemDrive\Users"
+    [string]$UserProfilesRoot = "$env:SystemDrive\Users",
+
+    [Parameter()]
+    [scriptblock]$CngPurgeHandler = $null
 )
 
 Set-StrictMode -Version Latest
@@ -125,6 +130,158 @@ function Assert-SafeDirectoryChain {
 
 function Test-IsWindowsPlatform {
     return ($PSVersionTable.PSEdition -eq 'Desktop') -or ($env:OS -eq 'Windows_NT')
+}
+
+if ((Test-IsWindowsPlatform) -and -not ('AvdBm.EnrollReparseGuard' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace AvdBm {
+    public static class EnrollReparseGuard {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint FILE_READ_ATTRIBUTES = 0x0080;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_ALL = 0x00000007;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x0010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(
+            IntPtr hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static void AssertNotReparsePoint(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                    return;
+                }
+                throw new InvalidOperationException("Failed safe open on path (" + err + "): " + path);
+            }
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on path (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+            }
+            finally {
+                CloseHandle(handle);
+            }
+        }
+
+        public static string ReadUtf8TextSafe(string path) {
+            IntPtr handle = CreateFileW(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("Failed safe read open on path (" + err + "): " + path);
+            }
+            BY_HANDLE_FILE_INFORMATION info;
+            try {
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Failed handle inspection on file (" + err + "): " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Refusing reparse point in path: " + path);
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    throw new InvalidOperationException("Expected file but found directory: " + path);
+                }
+            }
+            catch {
+                CloseHandle(handle);
+                throw;
+            }
+            using (var safeHandle = new SafeFileHandle(handle, true))
+            using (var fs = new FileStream(safeHandle, FileAccess.Read))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                return sr.ReadToEnd();
+            }
+        }
+    }
+}
+'@
+}
+
+function Read-GuestUtf8TextSafe {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$Label = 'MetadataFile'
+    )
+    $safeFile = Assert-SafeDirectoryChain -Path $Path -Label $Label
+    if (Test-IsWindowsPlatform) {
+        return [AvdBm.EnrollReparseGuard]::ReadUtf8TextSafe($safeFile)
+    }
+    $item = Get-Item -LiteralPath $safeFile -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing reparse point in ${Label}: $safeFile"
+    }
+    if (($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+        throw "Expected file but found directory for ${Label}: $safeFile"
+    }
+    return [System.IO.File]::ReadAllText($safeFile, [System.Text.Encoding]::UTF8)
 }
 
 function Test-IsElevatedWindows {
@@ -370,12 +527,101 @@ switch ($Action) {
                 }
             }
         }
-        foreach ($dir in @($SecretsRoot, $ScratchRoot, $InstallRoot)) {
+        if (-not [string]::IsNullOrWhiteSpace($SecretsRoot)) {
+            $secretsItem = Get-Item -LiteralPath $SecretsRoot -Force -ErrorAction SilentlyContinue
+            if ($null -ne $secretsItem) {
+                $safeSecrets = Assert-SafeDirectoryChain -Path $SecretsRoot -Label 'SecretsRoot'
+                if (Test-ReparsePoint -Path $safeSecrets) {
+                    throw "Refusing reparse point in SecretsRoot: $safeSecrets"
+                }
+                $enrollmentMeta = $null
+                $enrollmentPath = Join-Path $safeSecrets 'sut-enrollment.json'
+                if ($null -ne (Get-Item -LiteralPath $enrollmentPath -Force -ErrorAction SilentlyContinue)) {
+                    $enrollRaw = Read-GuestUtf8TextSafe -Path $enrollmentPath -Label 'SutEnrollmentMetadata'
+                    if ([string]::IsNullOrWhiteSpace($enrollRaw)) {
+                        throw "Malformed empty enrollment metadata: $enrollmentPath"
+                    }
+                    $enrollmentMeta = $enrollRaw | ConvertFrom-Json
+                    if ($null -eq $enrollmentMeta -or [string]$enrollmentMeta.schema -cne 'avdbm-mtls-enrollment/v1') {
+                        throw "Malformed or unsupported sut-enrollment.json schema in $enrollmentPath"
+                    }
+                    if ([string]$enrollmentMeta.role -cne 'sut' -or [string]::IsNullOrWhiteSpace([string]$enrollmentMeta.batchId)) {
+                        throw "Malformed sut-enrollment.json fields in $enrollmentPath"
+                    }
+                }
+
+                $cngMetaPath = Join-Path $safeSecrets 'sut.cng.json'
+                if ($null -ne (Get-Item -LiteralPath $cngMetaPath -Force -ErrorAction SilentlyContinue)) {
+                    $cngRaw = Read-GuestUtf8TextSafe -Path $cngMetaPath -Label 'SutCngMetadata'
+                    if ([string]::IsNullOrWhiteSpace($cngRaw)) {
+                        throw "Malformed empty CNG metadata: $cngMetaPath"
+                    }
+                    $cngMeta = $cngRaw | ConvertFrom-Json
+                    if ($null -eq $cngMeta -or [string]$cngMeta.schema -cne 'avdbm-cng-key-ref/v1') {
+                        throw "Refusing uninstall purge for unsupported sut.cng.json schema."
+                    }
+                    if ([string]$cngMeta.provider -cne 'Microsoft Software Key Storage Provider') {
+                        throw "Refusing uninstall purge for unexpected CNG provider '$($cngMeta.provider)'."
+                    }
+                    if ([string]$cngMeta.keyName -cnotmatch '^avdbm-[a-z0-9-]+$') {
+                        throw "Refusing uninstall purge for invalid CNG keyName '$($cngMeta.keyName)'."
+                    }
+                    if ([string]$cngMeta.role -cne 'sut' -or [string]::IsNullOrWhiteSpace([string]$cngMeta.batchId)) {
+                        throw "Malformed sut.cng.json role or batchId in $cngMetaPath"
+                    }
+
+                    if ($null -ne $CngPurgeHandler) {
+                        $purgeOut = & $CngPurgeHandler $cngMeta $safeSecrets $enrollmentMeta
+                        if ($purgeOut -is [bool] -and -not $purgeOut) {
+                            throw "CNG purge handler returned false for '$($cngMeta.keyName)'."
+                        }
+                        if ($null -ne $purgeOut -and $purgeOut.PSObject.Properties['Purged'] -and -not [bool]$purgeOut.Purged) {
+                            throw "CNG purge handler reported Purged=false for '$($cngMeta.keyName)'."
+                        }
+                        if (Test-IsWindowsPlatform) {
+                            $cngProv = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
+                            $cngOpts = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
+                            if ([System.Security.Cryptography.CngKey]::Exists([string]$cngMeta.keyName, $cngProv, $cngOpts)) {
+                                throw "Purge failed closed: CNG machine key '$($cngMeta.keyName)' still exists after CngPurgeHandler."
+                            }
+                        }
+                    }
+                    else {
+                        $enrollScript = $null
+                        foreach ($candDir in @($PSScriptRoot, $SourcePath)) {
+                            if ([string]::IsNullOrWhiteSpace($candDir)) { continue }
+                            $candPath = Join-Path $candDir 'Enroll-AvdAutomatedHostMtls.ps1'
+                            if (Test-Path -LiteralPath $candPath -PathType Leaf) {
+                                $enrollScript = Assert-SafeDirectoryChain -Path $candPath -Label 'EnrollScript'
+                                break
+                            }
+                        }
+                        if ([string]::IsNullOrWhiteSpace($enrollScript)) {
+                            throw 'Enroll-AvdAutomatedHostMtls.ps1 not found for CNG machine key purge.'
+                        }
+                        $null = & $enrollScript -Purge -BatchId ([string]$cngMeta.batchId) -SecretsRoot $safeSecrets -KeyStorageMode 'CngMachineKey'
+                    }
+                }
+            }
+        }
+        foreach ($dir in @($SecretsRoot, $ScratchRoot)) {
             if (-not [string]::IsNullOrWhiteSpace($dir)) {
                 $dirItem = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
                 if ($null -ne $dirItem) {
                     Remove-SafeDirectory -DirectoryPath $dir
                 }
+            }
+        }
+        $tempWorkDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $env:TEMP -PathType Container)) {
+            $env:TEMP
+        } else {
+            [System.IO.Path]::GetTempPath()
+        }
+        Set-Location -LiteralPath $tempWorkDir
+        if (-not [string]::IsNullOrWhiteSpace($InstallRoot)) {
+            $instItem = Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue
+            if ($null -ne $instItem) {
+                Remove-SafeDirectory -DirectoryPath $InstallRoot
             }
         }
         Write-Output 'UNINSTALLED'

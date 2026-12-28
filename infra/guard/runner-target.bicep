@@ -77,9 +77,26 @@ var chainedFederalAvdTeardownActions = [
   'Microsoft.Authorization/locks/read'
   'Microsoft.Authorization/locks/delete'
   'Microsoft.RecoveryServices/vaults/read'
+  'Microsoft.RecoveryServices/vaults/delete'
   'Microsoft.RecoveryServices/vaults/backupFabrics/protectionContainers/protectedItems/read'
   'Microsoft.RecoveryServices/vaults/backupFabrics/protectionContainers/protectedItems/delete'
   'Microsoft.RecoveryServices/vaults/backupFabrics/protectionContainers/delete'
+  'Microsoft.DataProtection/backupVaults/read'
+  'Microsoft.DataProtection/backupVaults/delete'
+  'Microsoft.DataProtection/backupVaults/backupInstances/read'
+  'Microsoft.DataProtection/backupVaults/backupInstances/delete'
+  'Microsoft.DesktopVirtualization/hostPools/read'
+  'Microsoft.DesktopVirtualization/hostPools/delete'
+  'Microsoft.DesktopVirtualization/applicationGroups/read'
+  'Microsoft.DesktopVirtualization/applicationGroups/delete'
+  'Microsoft.DesktopVirtualization/scalingPlans/read'
+  'Microsoft.DesktopVirtualization/scalingPlans/delete'
+  'Microsoft.DesktopVirtualization/hostPools/sessionHostConfigurations/read'
+  'Microsoft.DesktopVirtualization/hostPools/sessionHostConfigurations/delete'
+  'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/read'
+  'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/delete'
+  'Microsoft.OperationalInsights/workspaces/read'
+  'Microsoft.OperationalInsights/workspaces/delete'
   'Microsoft.NetApp/netAppAccounts/read'
   'Microsoft.NetApp/netAppAccounts/capacityPools/read'
   'Microsoft.NetApp/netAppAccounts/capacityPools/volumes/read'
@@ -96,6 +113,8 @@ var chainedFederalAvdTeardownActions = [
   'Microsoft.KeyVault/locations/deletedManagedHSMs/purge/action'
   'Microsoft.Authorization/policyAssignments/read'
   'Microsoft.Authorization/policyAssignments/delete'
+  'Microsoft.Authorization/policyDefinitions/read'
+  'Microsoft.Authorization/policyDefinitions/delete'
   'Microsoft.Authorization/roleAssignments/read'
   'Microsoft.Authorization/roleAssignments/delete'
 ]
@@ -104,12 +123,16 @@ var deadlineRoleActions = includeChainedFederalAvdTeardown ? concat(baseDeadline
 
 var batchRgId = subscriptionResourceId('Microsoft.Resources/resourceGroups', batchResourceGroupName)
 var sutRgId = !empty(sutResourceGroupName) ? subscriptionResourceId('Microsoft.Resources/resourceGroups', sutResourceGroupName) : ''
-var deadlineAssignableScopes = (!empty(sutResourceGroupName) && includeChainedFederalAvdTeardown) ? [
+var deployChainedDeadlineSubScope = enableChainedSubscriptionScope && includeChainedFederalAvdTeardown && (guardTopology == 'two-sub' || allowSingleSubSubscriptionScope)
+var perRgDeadlineScopes = (!empty(sutResourceGroupName) && includeChainedFederalAvdTeardown) ? [
   batchRgId
   sutRgId
 ] : [
   batchRgId
 ]
+var deadlineAssignableScopes = deployChainedDeadlineSubScope ? [
+  subscription().id
+] : perRgDeadlineScopes
 
 var guardStopAssignableScopes = !empty(runnerResourceGroupName) ? [
   subscriptionResourceId('Microsoft.Resources/resourceGroups', runnerResourceGroupName)
@@ -124,10 +147,10 @@ var canDeployChainedSubScope = enableChainedSubscriptionScope && !empty(approved
 var deploySingleSubGuardPolicy = guardTopology == 'single-sub' && allowSingleSubSubscriptionScope
 
 resource deadlineTeardownRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
-  name: guid(subscription().id, 'avdbm-layer3-deadline-teardown', string(includeChainedFederalAvdTeardown))
+  name: deployChainedDeadlineSubScope ? guid(subscription().id, 'avdbm-layer3-deadline-teardown', string(includeChainedFederalAvdTeardown), 'sub') : guid(subscription().id, 'avdbm-layer3-deadline-teardown', string(includeChainedFederalAvdTeardown))
   properties: {
-    roleName: includeChainedFederalAvdTeardown ? 'AVD Benchmark Layer 3 Chained Deadline Teardown' : 'AVD Benchmark Layer 3 Deadline Teardown'
-    description: 'Layer 3 deadline teardown role for aa-avdbm-runs scoped to registered batch and opted-in lab resource groups.'
+    roleName: deployChainedDeadlineSubScope ? 'AVD Benchmark Layer 3 Chained Subscription Deadline Teardown' : (includeChainedFederalAvdTeardown ? 'AVD Benchmark Layer 3 Chained Deadline Teardown' : 'AVD Benchmark Layer 3 Deadline Teardown')
+    description: 'Layer 3 deadline teardown role for aa-avdbm-runs scoped to registered batch and opted-in lab resource groups (or subscription when chained subscription scope is explicitly opted in).'
     type: 'CustomRole'
     permissions: [
       {
@@ -173,7 +196,7 @@ module batchRgRunnerContributorRbac './modules/rg-role-assignment.bicep' = if (b
   }
 }
 
-module batchRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (batchSafe) {
+module batchRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (batchSafe && !deployChainedDeadlineSubScope) {
   name: 'avdbm-batch-deadline-${uniqueString(subscription().id, batchResourceGroupName, runsAutomationPrincipalId)}'
   scope: resourceGroup(batchResourceGroupName)
   params: {
@@ -204,13 +227,22 @@ module sutRgVmContributorRbac './modules/rg-role-assignment.bicep' = if (sutSafe
   }
 }
 
-module sutRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (sutSafe && includeChainedFederalAvdTeardown) {
+module sutRgDeadlineRbac './modules/rg-role-assignment.bicep' = if (sutSafe && includeChainedFederalAvdTeardown && !deployChainedDeadlineSubScope) {
   name: 'avdbm-sut-deadline-${uniqueString(subscription().id, sutResourceGroupName, runsAutomationPrincipalId)}'
   scope: resourceGroup(sutResourceGroupName)
   params: {
     assignmentName: guid(sutRgId, runsAutomationPrincipalId, deadlineTeardownRole.name)
     roleDefinitionId: deadlineTeardownRole.id
     principalId: runsAutomationPrincipalId
+  }
+}
+
+resource chainedSubDeadlineRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployChainedDeadlineSubScope) {
+  name: guid(subscription().id, runsAutomationPrincipalId, deadlineTeardownRole.name, 'chained-sub-deadline')
+  properties: {
+    roleDefinitionId: deadlineTeardownRole.id
+    principalId: runsAutomationPrincipalId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -443,4 +475,5 @@ resource chainedScopeRbacDenyAssignment 'Microsoft.Authorization/policyAssignmen
 output deadlineTeardownRoleId string = deadlineTeardownRole.id
 output guardStopOnlyRoleId string = guardStopOnlyRole.id
 output chainedSubscriptionScopeEnabled bool = canDeployChainedSubScope
+output deadlineSubscriptionScopeEnabled bool = deployChainedDeadlineSubScope
 output singleSubDenyPolicyDefinitionId string = deploySingleSubGuardPolicy ? singleSubGuardDenyPolicyDef.id : ''

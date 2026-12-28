@@ -38,14 +38,14 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build FixtureApp (net48)
-        run: dotnet build src/AvdBenchmark.FixtureApp/AvdBenchmark.FixtureApp.csproj -c Release -o out/rpa-bundle
+      - name: Build FixtureApp (net48, locked NuGet)
+        run: dotnet build src/AvdBenchmark.FixtureApp/AvdBenchmark.FixtureApp.csproj -c Release -p:RestoreLockedMode=true -o out/rpa-bundle
 
       - name: Build RpaWorker (net48, locked NuGet)
         run: dotnet build src/AvdBenchmark.RpaWorker/AvdBenchmark.RpaWorker.csproj -c Release -p:RestoreLockedMode=true -o out/rpa-bundle
 
-      - name: Build DriverCapture (net48)
-        run: dotnet build src/AvdBenchmark.DriverCapture/AvdBenchmark.DriverCapture.csproj -c Release -o out/rpa-bundle
+      - name: Build DriverCapture (net48, locked NuGet)
+        run: dotnet build src/AvdBenchmark.DriverCapture/AvdBenchmark.DriverCapture.csproj -c Release -p:RestoreLockedMode=true -o out/rpa-bundle
 
       - name: Run bundle self-tests
         shell: pwsh
