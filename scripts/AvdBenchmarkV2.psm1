@@ -1197,6 +1197,25 @@ function New-AvdV2OfflineRunBundle {
         [string]$RedactedArtifactSha256 = ('a' * 64)
     )
 
+    if ($Platform -eq 'windows365') {
+        if ($Mode -eq 'SandboxBatch') {
+            throw "Platform 'windows365' rejects Mode 'SandboxBatch'; only 'ExternalAttach' is permitted under the Phase 5 exploratory waiver."
+        }
+        if (-not $PSBoundParameters.ContainsKey('Mode')) {
+            $Mode = 'ExternalAttach'
+        } elseif ($Mode -ne 'ExternalAttach') {
+            throw "Platform 'windows365' requires Mode 'ExternalAttach' under the Phase 5 exploratory waiver (got '$Mode')."
+        }
+        if ($null -ne $Capabilities) {
+            if ($Capabilities.Contains('systemPrivilegeStaging') -and [bool]$Capabilities['systemPrivilegeStaging']) {
+                throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: capabilities.systemPrivilegeStaging must be false."
+            }
+            if ($Capabilities.Contains('hostTenancyVisibility') -and [bool]$Capabilities['hostTenancyVisibility']) {
+                throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: capabilities.hostTenancyVisibility must be false."
+            }
+        }
+    }
+
     $descriptor = if ($null -ne $FederalAvdHandoff) {
         ConvertFrom-FederalAvdHandoff -Handoff $FederalAvdHandoff -VmSku $VmSku -OsDiskType $OsDiskType
     } else {
@@ -1249,6 +1268,10 @@ function New-AvdV2OfflineRunBundle {
     $resolvedCapabilities = if ($null -ne $Capabilities) {
         $cap = [ordered]@{}
         foreach ($k in $Capabilities.Keys) { $cap[[string]$k] = [bool]$Capabilities[$k] }
+        if ($Platform -eq 'windows365') {
+            $cap['hostTenancyVisibility'] = $false
+            $cap['systemPrivilegeStaging'] = $false
+        }
         $cap
     } else {
         [ordered]@{
@@ -1257,7 +1280,7 @@ function New-AvdV2OfflineRunBundle {
             controlPlaneTelemetry  = $true
             clockCalibration       = $true
             hostTenancyVisibility  = ($Platform -in @('avd', 'local'))
-            systemPrivilegeStaging = ([string]$descriptor.HostPoolManagement -ne 'external')
+            systemPrivilegeStaging = ($Platform -ne 'windows365' -and [string]$descriptor.HostPoolManagement -ne 'external')
         }
     }
 
@@ -1271,6 +1294,15 @@ function New-AvdV2OfflineRunBundle {
         $cov = [ordered]@{}
         foreach ($k in $Covariates.Keys) { $cov[[string]$k] = $Covariates[$k] }
         $cov
+    } elseif ($Platform -eq 'windows365') {
+        [ordered]@{
+            region                 = $defaultRegion
+            driverNetworkPlacement = 'external-public'
+            sessionModel           = 'single-session-persistent'
+            billingModel           = 'per-user-monthly'
+            licensingBasis         = 'm365-e3-e5'
+            priceAsOfUtc           = "${dateStr}T00:00:00Z"
+        }
     } else {
         [ordered]@{
             region                 = $defaultRegion
@@ -1320,16 +1352,26 @@ function New-AvdV2OfflineRunBundle {
         $corr['clientDecodedFps'] = [ordered]@{ n = 60; p50 = 30.0; p90 = 30.0; p95 = 30.0; p99 = 30.0 }
     }
 
+    $resolvedSource = if ($Platform -eq 'windows365') { 'lab' } else { 'fixture' }
+    $resolvedMgmt = if ($Platform -eq 'windows365') { 'external' } else { [string]$descriptor.HostPoolManagement }
+    $resolvedHwVmSku = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.VmSku) -and -not ($Platform -eq 'windows365' -and -not $PSBoundParameters.ContainsKey('VmSku'))) {
+        [string]$descriptor.VmSku
+    } elseif ($Platform -eq 'windows365' -and -not $PSBoundParameters.ContainsKey('VmSku')) {
+        "Win365_${Vcpu}vCPU_${MemoryGiB}GiB"
+    } else {
+        $VmSku
+    }
+
     $bundle = [ordered]@{
         schema               = 'euc-benchmark-run/v2'
         runId                = "bmv2-$dateCompact-$ScenarioId-$cloudId"
         date                 = $dateStr
         mode                 = $Mode
-        source               = 'fixture'
+        source               = $resolvedSource
         platform             = $Platform
         cloud                = $cloudId
         airGapped            = [bool]$descriptor.AirGapped
-        hostPoolManagement   = [string]$descriptor.HostPoolManagement
+        hostPoolManagement   = $resolvedMgmt
         topologyMode         = [string]$descriptor.TopologyMode
         identitySolution     = [string]$descriptor.IdentitySolution
         securityPosture      = $descriptor.SecurityPosture
@@ -1349,7 +1391,7 @@ function New-AvdV2OfflineRunBundle {
             manifestSha256 = $manifestHash
         }
         hardwareDescriptor   = [ordered]@{
-            vmSku                  = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.VmSku)) { [string]$descriptor.VmSku } else { $VmSku }
+            vmSku                  = $resolvedHwVmSku
             vcpu                   = $Vcpu
             memoryGiB              = $MemoryGiB
             osDiskType             = if (-not [string]::IsNullOrWhiteSpace([string]$descriptor.OsDiskType)) { [string]$descriptor.OsDiskType } else { $OsDiskType }
@@ -1386,6 +1428,12 @@ function New-AvdV2OfflineRunBundle {
             inBatchScannerRan      = $true
             redactedArtifactSha256 = $RedactedArtifactSha256
         }
+    }
+
+    if ($Platform -eq 'windows365') {
+        $bundle['executionTransport'] = 'rdp-session-harness'
+        $bundle['inferenceClass'] = 'observational-only'
+        $bundle['costNormalizationStatus'] = 'unavailable-byo'
     }
 
     $scan = Protect-AvdV2RunRedaction -RunObject $bundle
@@ -1534,6 +1582,10 @@ function ConvertFrom-ByoAvdTarget {
         live arc-run-command execution until Wave 2C.
     .PARAMETER InputObject
         Optional JSON string, hashtable, or PSObject representing a byo-deployer-handoff/v1 payload or C11 hostPool slice.
+    .PARAMETER Platform
+        Optional target platform identifier (avd, windows365, vdi-external, or local).
+    .PARAMETER Mode
+        Optional target adapter mode (ExternalAttach or SandboxBatch; windows365 allows only ExternalAttach).
     .PARAMETER HostPlacement
         Target host placement (azure, azure-local, or avd-hybrid; mixed and L3 disconnected are rejected).
     .PARAMETER Cloud
@@ -1574,6 +1626,8 @@ function ConvertFrom-ByoAvdTarget {
     [CmdletBinding()]
     param(
         [Parameter()]$InputObject = $null,
+        [Parameter()][string]$Platform = '',
+        [Parameter()][string]$Mode = '',
         [Parameter()][string]$HostPlacement = '',
         [Parameter()][string]$Cloud = 'commercial',
         [Parameter()][string]$Connectivity = 'connected',
@@ -1626,6 +1680,52 @@ function ConvertFrom-ByoAvdTarget {
         throw "Unsupported connectivity '$resolvedConnectivity'."
     }
 
+    $resolvedPlatform = if (-not [string]::IsNullOrWhiteSpace($Platform)) {
+        $Platform.Trim()
+    } elseif ($null -ne $doc -and $doc.ContainsKey('platform') -and -not [string]::IsNullOrWhiteSpace([string]$doc['platform'])) {
+        ([string]$doc['platform']).Trim()
+    } else {
+        ''
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPlatform) -and $resolvedPlatform -notin @('avd', 'windows365', 'vdi-external', 'local')) {
+        throw "Unsupported platform '$resolvedPlatform'."
+    }
+
+    $resolvedMode = if (-not [string]::IsNullOrWhiteSpace($Mode)) {
+        $Mode.Trim()
+    } elseif ($null -ne $doc -and $doc.ContainsKey('mode') -and -not [string]::IsNullOrWhiteSpace([string]$doc['mode'])) {
+        ([string]$doc['mode']).Trim()
+    } else {
+        'ExternalAttach'
+    }
+
+    $isWin365 = ($resolvedPlatform -eq 'windows365')
+    if ($isWin365) {
+        if ($resolvedMode -ne 'ExternalAttach') {
+            throw "Platform 'windows365' rejects mode '$resolvedMode'; only 'ExternalAttach' is permitted under the Phase 5 exploratory waiver."
+        }
+        if ($null -ne $doc) {
+            if ($doc.ContainsKey('capabilities') -and $doc['capabilities'] -is [System.Collections.IDictionary]) {
+                $capsDoc = $doc['capabilities']
+                if ($capsDoc.ContainsKey('systemPrivilegeStaging') -and [bool]$capsDoc['systemPrivilegeStaging']) {
+                    throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: systemPrivilegeStaging must be false."
+                }
+                if ($capsDoc.ContainsKey('hostTenancyVisibility') -and [bool]$capsDoc['hostTenancyVisibility']) {
+                    throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: hostTenancyVisibility must be false."
+                }
+            }
+            if ($doc.ContainsKey('systemPrivilegeStaging') -and [bool]$doc['systemPrivilegeStaging']) {
+                throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: systemPrivilegeStaging must be false."
+            }
+            if ($doc.ContainsKey('hostTenancyVisibility') -and [bool]$doc['hostTenancyVisibility']) {
+                throw "Platform 'windows365' enforces degraded non-SYSTEM boundary: hostTenancyVisibility must be false."
+            }
+            if ($doc.ContainsKey('degradedNonSystemSupported') -and -not [bool]$doc['degradedNonSystemSupported']) {
+                throw "Platform 'windows365' requires degradedNonSystemSupported = true."
+            }
+        }
+    }
+
     $resolvedPlacement = if (-not [string]::IsNullOrWhiteSpace($HostPlacement)) {
         $HostPlacement
     } elseif ($null -ne $doc -and $doc.ContainsKey('hostPlacement') -and -not [string]::IsNullOrWhiteSpace([string]$doc['hostPlacement'])) {
@@ -1637,7 +1737,11 @@ function ConvertFrom-ByoAvdTarget {
     if ($resolvedPlacement -eq 'mixed') {
         throw "Host placement 'mixed' is rejected by avd-benchmark target adapters; split or normalize the pool first."
     }
-    if ($resolvedPlacement -notin @('azure', 'azure-local', 'avd-hybrid')) {
+    if ($isWin365) {
+        if (-not [string]::IsNullOrWhiteSpace($resolvedPlacement) -and $resolvedPlacement -notin @('azure', 'azure-local', 'avd-hybrid')) {
+            throw "Unsupported hostPlacement '$resolvedPlacement'. Expected azure, azure-local, or avd-hybrid."
+        }
+    } elseif ($resolvedPlacement -notin @('azure', 'azure-local', 'avd-hybrid')) {
         throw "Unsupported hostPlacement '$resolvedPlacement'. Expected azure, azure-local, or avd-hybrid."
     }
 
@@ -1669,6 +1773,8 @@ function ConvertFrom-ByoAvdTarget {
         $ExecutionTransport
     } elseif ($null -ne $doc -and $doc.ContainsKey('executionTransport') -and -not [string]::IsNullOrWhiteSpace([string]$doc['executionTransport'])) {
         [string]$doc['executionTransport']
+    } elseif ($isWin365) {
+        'rdp-session-harness'
     } elseif ($resolvedPlacement -eq 'azure') {
         'azure-run-command'
     } else {
@@ -1678,6 +1784,9 @@ function ConvertFrom-ByoAvdTarget {
     $validTransports = @('azure-run-command', 'arc-run-command', 'rdp-session-harness', 'log-analytics-only', 'manual-ingest')
     if ($validTransports -notcontains $resolvedTransport) {
         throw "Unsupported executionTransport '$resolvedTransport'."
+    }
+    if ($isWin365 -and $resolvedTransport -notin @('rdp-session-harness', 'manual-ingest')) {
+        throw "Platform 'windows365' rejects executionTransport '$resolvedTransport'; only 'rdp-session-harness' or 'manual-ingest' are allowed."
     }
 
     if ($ExecuteLive -and $resolvedTransport -eq 'arc-run-command') {
@@ -1729,6 +1838,8 @@ function ConvertFrom-ByoAvdTarget {
         $Hypervisor
     } elseif ($null -ne $doc -and $doc.ContainsKey('hypervisor') -and -not [string]::IsNullOrWhiteSpace([string]$doc['hypervisor'])) {
         [string]$doc['hypervisor']
+    } elseif ($isWin365) {
+        'other'
     } elseif ($resolvedPlacement -eq 'azure') {
         'azure-iaas'
     } elseif ($resolvedPlacement -eq 'azure-local') {
@@ -1739,6 +1850,8 @@ function ConvertFrom-ByoAvdTarget {
 
     $resolvedVmSku = if (-not [string]::IsNullOrWhiteSpace($VmSku)) {
         $VmSku
+    } elseif ($isWin365) {
+        "Win365_${Vcpu}vCPU_${MemoryGiB}GiB"
     } elseif ($resolvedPlacement -eq 'azure') {
         'Standard_D8ads_v5'
     } elseif ($resolvedPlacement -eq 'azure-local') {
@@ -1749,6 +1862,8 @@ function ConvertFrom-ByoAvdTarget {
 
     $resolvedOsDisk = if (-not [string]::IsNullOrWhiteSpace($OsDiskType)) {
         $OsDiskType
+    } elseif ($isWin365) {
+        'Unknown'
     } elseif ($resolvedPlacement -eq 'azure') {
         'Premium_LRS'
     } elseif ($resolvedPlacement -eq 'azure-local') {
@@ -1771,36 +1886,46 @@ function ConvertFrom-ByoAvdTarget {
         'none'
     }
 
+    $adapterPlatform = if (-not [string]::IsNullOrWhiteSpace($resolvedPlatform)) {
+        $resolvedPlatform
+    } elseif ($resolvedPlacement -eq 'azure') {
+        'avd'
+    } else {
+        'local'
+    }
+
     $targetAdapter = [ordered]@{
         schema                     = 'avd-target-adapter/v1'
-        platform                   = if ($resolvedPlacement -eq 'azure') { 'avd' } else { 'local' }
+        platform                   = $adapterPlatform
         mode                       = 'ExternalAttach'
         cloud                      = [string]$cloudProfile.id
         airGapped                  = [bool]$cloudProfile.airGapped
         targetSource               = 'byo-external-attach'
-        hostPlacement              = $resolvedPlacement
-        executionTransport         = $resolvedTransport
-        residualBillingWindowHours = [double]$ResidualBillingWindowHours
-        hostPoolManagement         = 'external'
-        automatedPoolPolicySafe    = $false
-        multiSubscription          = [ordered]@{
-            controlPlaneSeparate = $false
-            monitoringSeparate   = $false
-        }
-        batchPrefix                = 'avd-bm-batch-'
-        degradedNonSystemSupported = $false
-        operations                 = [ordered]@{
-            prepareOrAttach     = $false
-            stageAndVerifyGuest = ($resolvedTransport -eq 'arc-run-command')
-            collectControlPlane = $true
-            cleanupAndVerify    = $true
-        }
-        teardown                   = [ordered]@{
-            entraAdministrativeUnitScoped = $true
-            testAccountPrefix             = 'avd-bm-test-'
-            crashTtlSweeper               = $true
-            keepCopyBeforeDelete          = $true
-        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPlacement)) {
+        $targetAdapter['hostPlacement'] = $resolvedPlacement
+    }
+    $targetAdapter['executionTransport'] = $resolvedTransport
+    $targetAdapter['residualBillingWindowHours'] = [double]$ResidualBillingWindowHours
+    $targetAdapter['hostPoolManagement'] = 'external'
+    $targetAdapter['automatedPoolPolicySafe'] = $false
+    $targetAdapter['multiSubscription'] = [ordered]@{
+        controlPlaneSeparate = $false
+        monitoringSeparate   = $false
+    }
+    $targetAdapter['batchPrefix'] = 'avd-bm-batch-'
+    $targetAdapter['degradedNonSystemSupported'] = $isWin365
+    $targetAdapter['operations'] = [ordered]@{
+        prepareOrAttach     = $false
+        stageAndVerifyGuest = (-not $isWin365) -and ($resolvedTransport -eq 'arc-run-command')
+        collectControlPlane = $true
+        cleanupAndVerify    = $true
+    }
+    $targetAdapter['teardown'] = [ordered]@{
+        entraAdministrativeUnitScoped = $true
+        testAccountPrefix             = 'avd-bm-test-'
+        crashTtlSweeper               = $true
+        keepCopyBeforeDelete          = $true
     }
 
     if ($resolvedTransport -eq 'arc-run-command') {
@@ -1812,13 +1937,13 @@ function ConvertFrom-ByoAvdTarget {
         $targetAdapter['teardownDeadlineUtc'] = $deadlineVal
     }
 
-    $outObj = [pscustomobject]@{
+    $outProps = [ordered]@{
         TargetAdapter           = $targetAdapter
-        HostPlacement           = $resolvedPlacement
+        HostPlacement           = if (-not [string]::IsNullOrWhiteSpace($resolvedPlacement)) { $resolvedPlacement } else { $null }
         Hypervisor              = $resolvedHypervisor
         ExecutionTransport      = $resolvedTransport
-        CostNormalizationStatus = if ($resolvedPlacement -eq 'azure') { 'normalized' } else { 'unavailable-byo' }
-        InferenceClass          = if ($resolvedPlacement -eq 'azure') { 'confirmatory' } else { 'observational-only' }
+        CostNormalizationStatus = if (-not $isWin365 -and $resolvedPlacement -eq 'azure') { 'normalized' } else { 'unavailable-byo' }
+        InferenceClass          = if (-not $isWin365 -and $resolvedPlacement -eq 'azure') { 'confirmatory' } else { 'observational-only' }
         VmSku                   = $resolvedVmSku
         Vcpu                    = $Vcpu
         MemoryGiB               = $MemoryGiB
@@ -1826,6 +1951,14 @@ function ConvertFrom-ByoAvdTarget {
         ProfileStorageSku       = $resolvedProfileStorage
         PostIngestionRedaction  = ($resolvedTransport -eq 'log-analytics-only')
     }
+    if ($isWin365) {
+        $outProps['Phase5Waiver'] = [ordered]@{
+            Date     = '2026-12-28'
+            Document = 'README.md#phase-5-exploratory-waiver-windows-365-externalattach-2026-12-28'
+            Scope    = 'exploratory-single-seat-non-inferential'
+        }
+    }
+    $outObj = [pscustomobject]$outProps
 
     $scan = Protect-AvdV2RunRedaction -RunObject $outObj
     if (-not $scan.Passed) {
@@ -1868,6 +2001,20 @@ function Export-AvdV2Corpus {
         if ($null -eq $rec) { continue }
         $src = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'source')
         $mode = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'mode')
+        $plat = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'platform')
+        if ([string]::IsNullOrWhiteSpace($plat)) {
+            $envObjTmp = Get-AvdV2BundleFieldInternal -Object $rec -Name 'environment'
+            if ($null -ne $envObjTmp) {
+                $plat = [string](Get-AvdV2BundleFieldInternal -Object $envObjTmp -Name 'platform')
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($plat)) {
+            $taObjTmp = Get-AvdV2BundleFieldInternal -Object $rec -Name 'TargetAdapter'
+            if ($null -eq $taObjTmp) { $taObjTmp = Get-AvdV2BundleFieldInternal -Object $rec -Name 'targetAdapter' }
+            if ($null -ne $taObjTmp) {
+                $plat = [string](Get-AvdV2BundleFieldInternal -Object $taObjTmp -Name 'platform')
+            }
+        }
         $inf = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'inferenceClass')
         $cost = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'costNormalizationStatus')
         $hp = [string](Get-AvdV2BundleFieldInternal -Object $rec -Name 'hostPlacement')
@@ -1879,7 +2026,9 @@ function Export-AvdV2Corpus {
         }
 
         $reason = $null
-        if ($inf -eq 'observational-only') {
+        if ($plat -eq 'windows365') {
+            $reason = 'platform=windows365 is quarantined from corpus.json and C25 export (Phase 5 exploratory waiver)'
+        } elseif ($inf -eq 'observational-only') {
             $reason = 'inferenceClass=observational-only is quarantined from corpus.json'
         } elseif ($src -in @('estate', 'fixture')) {
             $reason = "source=$src is quarantined from corpus.json"
