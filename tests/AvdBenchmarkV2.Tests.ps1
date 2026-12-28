@@ -973,3 +973,143 @@ Describe 'Wave 2A Hybrid & Azure Local Contracts, Quarantine, BYO Target Adapter
         { Test-RunnerRedactedBytes -Bytes $bytes -KnownValues @('azl-node-09.corp.local') -ContextLabel 'wave2a-redaction' } | Should -Not -Throw
     }
 }
+
+Describe 'Phase 5 Exploratory Waiver: Windows 365 ExternalAttach & Degraded Non-SYSTEM Boundary' {
+    BeforeAll {
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'AvdBenchmark.psm1') -Force
+        Import-Module (Join-Path $script:RepoRoot 'scripts' 'runner' 'AvdBenchmarkRunner.psm1') -Force
+        $script:Win365RunV2Schema = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'contracts' 'benchmark-run-v2.schema.json')
+        $script:Win365AdapterSchema = Read-RunnerJsonSafe -Path (Join-Path $script:RepoRoot 'contracts' 'target-adapter.schema.json')
+    }
+
+    It 'Documents the dated 2026-12-28 Phase 5 exploratory waiver in README.md' {
+        $readme = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw
+        $readme | Should -Match 'Phase 5 Exploratory Waiver: Windows 365 ExternalAttach \(2026-12-28\)'
+        $readme | Should -Match 'observational-only'
+        $readme | Should -Match 'unavailable-byo'
+        $readme | Should -Match 'ExternalAttach'
+        $readme | Should -Match 'degradedNonSystemSupported'
+    }
+
+    It 'Validates target-adapter.schema.json and ConvertFrom-ByoAvdTarget for windows365 ExternalAttach and fails closed on invalid modes/transports/privileges' {
+        $rdpRes = ConvertFrom-ByoAvdTarget -Platform 'windows365' -Vcpu 4 -MemoryGiB 16
+        $rdpRes.TargetAdapter.platform | Should -Be 'windows365'
+        $rdpRes.TargetAdapter.mode | Should -Be 'ExternalAttach'
+        $rdpRes.TargetAdapter.targetSource | Should -Be 'byo-external-attach'
+        $rdpRes.TargetAdapter.executionTransport | Should -Be 'rdp-session-harness'
+        $rdpRes.TargetAdapter.degradedNonSystemSupported | Should -BeTrue
+        $rdpRes.TargetAdapter.operations.stageAndVerifyGuest | Should -BeFalse
+        $rdpRes.InferenceClass | Should -Be 'observational-only'
+        $rdpRes.CostNormalizationStatus | Should -Be 'unavailable-byo'
+        $rdpRes.VmSku | Should -Be 'Win365_4vCPU_16GiB'
+        $rdpRes.Phase5Waiver.Date | Should -Be '2026-12-28'
+        $rdpRes.Phase5Waiver.Scope | Should -Be 'exploratory-single-seat-non-inferential'
+
+        $rdpJson = $rdpRes.TargetAdapter | ConvertTo-Json -Depth 6
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $rdpJson) -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Not -Throw
+
+        $manualRes = ConvertFrom-ByoAvdTarget -InputObject @{
+            platform           = 'windows365'
+            mode               = 'ExternalAttach'
+            executionTransport = 'manual-ingest'
+            cloud              = 'usgov'
+        }
+        $manualJson = $manualRes.TargetAdapter | ConvertTo-Json -Depth 6
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $manualJson) -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Not -Throw
+
+        # Fail-closed converter guards
+        { ConvertFrom-ByoAvdTarget -Platform 'windows365' -Mode 'SandboxBatch' } | Should -Throw '*ExternalAttach*'
+        { ConvertFrom-ByoAvdTarget -Platform 'windows365' -ExecutionTransport 'azure-run-command' } | Should -Throw '*azure-run-command*'
+        { ConvertFrom-ByoAvdTarget -Platform 'windows365' -ExecutionTransport 'arc-run-command' } | Should -Throw '*arc-run-command*'
+        { ConvertFrom-ByoAvdTarget -Platform 'windows365' -ExecutionTransport 'log-analytics-only' } | Should -Throw '*log-analytics-only*'
+        { ConvertFrom-ByoAvdTarget -InputObject @{ platform = 'windows365'; capabilities = @{ systemPrivilegeStaging = $true } } } | Should -Throw '*systemPrivilegeStaging*'
+        { ConvertFrom-ByoAvdTarget -InputObject @{ platform = 'windows365'; capabilities = @{ hostTenancyVisibility = $true } } } | Should -Throw '*hostTenancyVisibility*'
+        { ConvertFrom-ByoAvdTarget -InputObject @{ platform = 'windows365'; degradedNonSystemSupported = $false } } | Should -Throw '*degradedNonSystemSupported*'
+
+        # Schema rejections for windows365 target-adapter
+        $badMode = Read-RunnerJsonSafe -RawText $rdpJson
+        $badMode['mode'] = 'SandboxBatch'
+        { Test-RunnerJsonSchema -Data $badMode -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Throw
+
+        $badTransport = Read-RunnerJsonSafe -RawText $rdpJson
+        $badTransport['executionTransport'] = 'azure-run-command'
+        { Test-RunnerJsonSchema -Data $badTransport -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Throw
+
+        $badDegraded = Read-RunnerJsonSafe -RawText $rdpJson
+        $badDegraded['degradedNonSystemSupported'] = $false
+        { Test-RunnerJsonSchema -Data $badDegraded -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Throw
+
+        $badStage = Read-RunnerJsonSafe -RawText $rdpJson
+        $badStage['operations']['stageAndVerifyGuest'] = $true
+        { Test-RunnerJsonSchema -Data $badStage -Schema $script:Win365AdapterSchema -RootSchema $script:Win365AdapterSchema -ThrowOnError } | Should -Throw
+    }
+
+    It 'Validates benchmark-run-v2.schema.json for windows365 ExternalAttach with frontline licensingBasis and enforces non-SYSTEM and C25 quarantine gates' {
+        $w365Bundle = New-AvdV2OfflineRunBundle -ScenarioId 'knowledge-worker-multiapp' -Platform 'windows365' -Vcpu 4 -MemoryGiB 16
+        $w365Bundle.mode | Should -Be 'ExternalAttach'
+        $w365Bundle.executionTransport | Should -Be 'rdp-session-harness'
+        $w365Bundle.inferenceClass | Should -Be 'observational-only'
+        $w365Bundle.costNormalizationStatus | Should -Be 'unavailable-byo'
+        $w365Bundle.capabilities.systemPrivilegeStaging | Should -BeFalse
+        $w365Bundle.capabilities.hostTenancyVisibility | Should -BeFalse
+        $w365Bundle.hardwareDescriptor.vmSku | Should -Be 'Win365_4vCPU_16GiB'
+
+        $w365Json = $w365Bundle | ConvertTo-Json -Depth 12
+        { Test-RunnerJsonSchema -Data (Read-RunnerJsonSafe -RawText $w365Json) -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Not -Throw
+
+        foreach ($basis in @('frontline-shared', 'frontline-dedicated')) {
+            $fl = Read-RunnerJsonSafe -RawText $w365Json
+            $fl['covariates']['licensingBasis'] = $basis
+            $fl['hardwareDescriptor']['vmSku'] = 'CPC_8vCPU_32GiB'
+            $fl['executionTransport'] = 'manual-ingest'
+            { Test-RunnerJsonSchema -Data $fl -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Not -Throw
+        }
+
+        # Negative schema cases for windows365
+        $badSandbox = Read-RunnerJsonSafe -RawText $w365Json
+        $badSandbox['mode'] = 'SandboxBatch'
+        { Test-RunnerJsonSchema -Data $badSandbox -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badAzCmd = Read-RunnerJsonSafe -RawText $w365Json
+        $badAzCmd['executionTransport'] = 'azure-run-command'
+        { Test-RunnerJsonSchema -Data $badAzCmd -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badSys = Read-RunnerJsonSafe -RawText $w365Json
+        $badSys['capabilities']['systemPrivilegeStaging'] = $true
+        { Test-RunnerJsonSchema -Data $badSys -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badTenancy = Read-RunnerJsonSafe -RawText $w365Json
+        $badTenancy['capabilities']['hostTenancyVisibility'] = $true
+        { Test-RunnerJsonSchema -Data $badTenancy -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badArm = Read-RunnerJsonSafe -RawText $w365Json
+        $badArm['scenario']['arm'] = 'treatment'
+        { Test-RunnerJsonSchema -Data $badArm -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badConf = Read-RunnerJsonSafe -RawText $w365Json
+        $badConf['inferenceClass'] = 'confirmatory'
+        { Test-RunnerJsonSchema -Data $badConf -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        $badSku = Read-RunnerJsonSafe -RawText $w365Json
+        $badSku['hardwareDescriptor']['vmSku'] = 'Standard_D8ads_v5'
+        { Test-RunnerJsonSchema -Data $badSku -Schema $script:Win365RunV2Schema -RootSchema $script:Win365RunV2Schema -ThrowOnError } | Should -Throw
+
+        # Fail-closed C25 & corpus export gates even if inferenceClass/source were spoofed
+        $spoofedW365 = Read-RunnerJsonSafe -RawText $w365Json
+        $spoofedW365['source'] = 'sandbox'
+        $spoofedW365['inferenceClass'] = 'confirmatory'
+        $spoofedW365['costNormalizationStatus'] = 'normalized'
+        (@(Export-AvdV2Corpus -Records @($spoofedW365))).Count | Should -Be 0
+        { Export-AvdV2Corpus -Records @($spoofedW365) -ThrowOnQuarantined } | Should -Throw '*windows365*'
+
+        { New-AvdV2OfflineRunBundle -Platform 'windows365' -Mode 'SandboxBatch' } | Should -Throw '*SandboxBatch*'
+        { New-AvdV2OfflineRunBundle -Platform 'windows365' -Capabilities @{ systemPrivilegeStaging = $true } } | Should -Throw '*systemPrivilegeStaging*'
+        { Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -Platform 'windows365' } | Should -Throw '*windows365*'
+
+        $c25Rec = Invoke-AvdBenchmarkProfile -ProfileId 'multisession-density' -VmSku 'Standard_E4s_v5' -Mode OfflineFixture
+        $c25Rec['platform'] = 'windows365'
+        $c25Check = Test-AvdBenchmarkResult -InputObject $c25Rec
+        $c25Check.IsValid | Should -BeFalse
+        ($c25Check.Errors -join ' ') | Should -Match 'windows365'
+    }
+}

@@ -69,6 +69,13 @@ bash ./scripts/run-benchmark.sh --profile multisession-density --workload-class 
 - **Air-gapped offline artifact & VM-App bundle (`packaging/federalavd/`):** Build a SHA-256-verified staging bundle with `New-AvdBenchmarkOfflineBundle.ps1` and install/verify/uninstall cleanly on lab hosts with `Install-AvdBenchmarkGuest.ps1` (Windows PowerShell 5.1+, strictly ASCII).
 - **Hardened driver VM (`infra/driver-vm/main.bicep`):** `TrustedLaunch`/`ConfidentialVM`, `encryptionAtHost`, accelerated networking, optional `diskEncryptionSetResourceId`, `availabilityZone`, and `galleryImageVersionResourceId` for air-gapped images.
 
+## Phase 5 Exploratory Waiver: Windows 365 ExternalAttach (2026-12-28)
+
+- **Date & Scope:** `2026-12-28` -- non-inferential, exploratory single-seat Windows 365 Cloud PC scope (`scenario.arm: "single"`, `inferenceClass: "observational-only"`, `costNormalizationStatus: "unavailable-byo"`).
+- **Written Capability & Attachment Contract:** Conforms to `contracts/target-adapter.schema.json` (`avd-target-adapter/v1`, `platform: "windows365"`, `mode: "ExternalAttach"`, `targetSource: "byo-external-attach"`, `executionTransport: "rdp-session-harness" | "manual-ingest"`) and `contracts/benchmark-run-v2.schema.json` (`euc-benchmark-run/v2`).
+- **Degraded Non-`SYSTEM` Measurement Boundary:** `capabilities.systemPrivilegeStaging: false`, `capabilities.hostTenancyVisibility: false`, `degradedNonSystemSupported: true`, and `operations.stageAndVerifyGuest: false`. `SandboxBatch`, `azure-run-command`, `arc-run-command`, and `log-analytics-only` are rejected; Windows 365 runs use locked off-SUT `net48` fixtures only (never live SaaS browser/Teams launch inside Job Object workloads).
+- **Explicit `C25` Exclusion:** Windows 365 `ExternalAttach` bundles must never be exported or promoted into the `C25` (`avd-benchmark-result/v2`) public corpus (`Export-AvdV2Corpus`, `Test-AvdBenchmarkResult`, and `Invoke-AvdBenchmarkProfile` fail closed).
+
 ## Contract C25 (`avd-benchmark-result/v2`) and Redaction Guard
 
 Every result written by `Invoke-AvdBenchmark.ps1` is validated by `scripts/AvdBenchmark.psm1` (`Test-AvdBenchmarkResult`) before it touches disk:

@@ -328,7 +328,12 @@ function Test-AvdBenchmarkResult {
         $errors.Add('Pinned C25 schema file contracts/benchmark-result.schema.json is missing.')
     }
 
-    # 2. Top-level fields
+    # 2. Top-level fields and Phase 5 Windows 365 C25 exclusion
+    $topPlatform = if ($doc.ContainsKey('platform')) { [string]$doc['platform'] } else { '' }
+    $envPlatform = if ($doc['environment'] -is [System.Collections.IDictionary] -and $doc['environment'].ContainsKey('platform')) { [string]$doc['environment']['platform'] } else { '' }
+    if ($topPlatform -eq 'windows365' -or $envPlatform -eq 'windows365') {
+        $errors.Add("C25 export/promotion blocked: platform 'windows365' is under Phase 5 exploratory waiver and cannot be exported to C25.")
+    }
     if ($doc['schema'] -ne 'avd-benchmark-result/v2') {
         $errors.Add("schema must be 'avd-benchmark-result/v2'.")
     }
@@ -958,8 +963,15 @@ function Invoke-AvdBenchmarkProfile {
         [hashtable]$LifecycleAttestation = $null,
 
         [Parameter()]
-        [string]$BenchmarkCommit = ''
+        [string]$BenchmarkCommit = '',
+
+        [Parameter()]
+        [string]$Platform = 'avd'
     )
+
+    if ($Platform -eq 'windows365') {
+        throw "C25 export/promotion blocked: platform 'windows365' is restricted to ExternalAttach observational-only runs under the Phase 5 exploratory waiver."
+    }
 
     $approval = Test-AvdSandboxApproval -Mode $Mode -StartStoppedHosts:$StartStoppedHosts -SandboxBatchApproval $SandboxBatchApproval
     if (-not $approval.Approved) {

@@ -49,6 +49,13 @@
       "if": {
         "not": {
           "required": ["hostPlacement"]
+        },
+        "properties": {
+          "platform": {
+            "not": {
+              "const": "windows365"
+            }
+          }
         }
       },
       "then": {
@@ -57,6 +64,48 @@
             "properties": {
               "vmSku": {
                 "pattern": "^Standard_[A-Za-z0-9_]{1,39}(?!\\n)$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "platform": {
+            "const": "windows365"
+          }
+        },
+        "required": ["platform"]
+      },
+      "then": {
+        "required": [
+          "executionTransport",
+          "inferenceClass",
+          "costNormalizationStatus"
+        ],
+        "properties": {
+          "mode": { "const": "ExternalAttach" },
+          "executionTransport": { "enum": ["rdp-session-harness", "manual-ingest"] },
+          "inferenceClass": { "const": "observational-only" },
+          "costNormalizationStatus": { "const": "unavailable-byo" },
+          "scenario": {
+            "required": ["arm"],
+            "properties": {
+              "arm": { "const": "single" }
+            }
+          },
+          "capabilities": {
+            "properties": {
+              "systemPrivilegeStaging": { "const": false },
+              "hostTenancyVisibility": { "const": false }
+            }
+          },
+          "hardwareDescriptor": {
+            "properties": {
+              "vmSku": {
+                "pattern": "^(?:Win365|CPC|CloudPC|Standard_W365)_[A-Za-z0-9_-]{2,42}(?!\\n)$"
               }
             }
           }
@@ -334,7 +383,7 @@
         },
         "licensingBasis": {
           "type": "string",
-          "enum": ["avd-per-user-access", "m365-e3-e5", "vda-addon", "byol-excluded", "none"]
+          "enum": ["avd-per-user-access", "m365-e3-e5", "vda-addon", "byol-excluded", "none", "frontline-shared", "frontline-dedicated"]
         },
         "priceAsOfUtc": { "type": "string", "format": "date-time" },
         "utilizationAssumptions": { "type": "string", "minLength": 1, "maxLength": 256 }

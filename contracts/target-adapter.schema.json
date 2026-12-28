@@ -36,6 +36,32 @@
           "goBatchApproved": { "const": true }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "platform": { "const": "windows365" }
+        },
+        "required": ["platform"]
+      },
+      "then": {
+        "required": [
+          "targetSource",
+          "executionTransport",
+          "degradedNonSystemSupported"
+        ],
+        "properties": {
+          "mode": { "const": "ExternalAttach" },
+          "targetSource": { "const": "byo-external-attach" },
+          "executionTransport": { "enum": ["rdp-session-harness", "manual-ingest"] },
+          "degradedNonSystemSupported": { "const": true },
+          "operations": {
+            "properties": {
+              "stageAndVerifyGuest": { "const": false }
+            }
+          }
+        }
+      }
     }
   ],
   "properties": {

@@ -110,3 +110,53 @@ test('benchmark-run-v2.schema.json accepts backward-compatible and Stage 2 Drive
   const extraRes = validateWithPowerShellSchemaValidator(extraPropBundle);
   assert.notEqual(extraRes.status, 0, 'Unknown property inside correlation must be rejected by additionalProperties: false');
 });
+
+test('benchmark-run-v2.schema.json enforces Windows 365 ExternalAttach, non-SYSTEM capabilities, and frontline licensingBasis rules', () => {
+  const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+  const licensingBasis = schema.properties?.covariates?.properties?.licensingBasis?.enum ?? [];
+  for (const expected of ['avd-per-user-access', 'm365-e3-e5', 'vda-addon', 'byol-excluded', 'none', 'frontline-shared', 'frontline-dedicated']) {
+    assert.ok(licensingBasis.includes(expected), `licensingBasis must include ${expected}`);
+  }
+
+  const baseBundle = makeBaseRunBundle();
+  const win365Bundle = structuredClone(baseBundle);
+  win365Bundle.platform = 'windows365';
+  win365Bundle.mode = 'ExternalAttach';
+  win365Bundle.source = 'lab';
+  win365Bundle.hostPoolManagement = 'external';
+  win365Bundle.executionTransport = 'rdp-session-harness';
+  win365Bundle.inferenceClass = 'observational-only';
+  win365Bundle.costNormalizationStatus = 'unavailable-byo';
+  win365Bundle.scenario.arm = 'single';
+  win365Bundle.capabilities.systemPrivilegeStaging = false;
+  win365Bundle.capabilities.hostTenancyVisibility = false;
+  win365Bundle.covariates.sessionModel = 'single-session-persistent';
+  win365Bundle.covariates.billingModel = 'per-user-monthly';
+  win365Bundle.covariates.licensingBasis = 'frontline-shared';
+  win365Bundle.hardwareDescriptor.vmSku = 'Win365_4vCPU_16GB_256GB';
+
+  const validRes = validateWithPowerShellSchemaValidator(win365Bundle);
+  assert.equal(validRes.status, 0, `Valid Windows 365 ExternalAttach bundle must validate: ${validRes.stderr}`);
+
+  const dedicatedBundle = structuredClone(win365Bundle);
+  dedicatedBundle.covariates.licensingBasis = 'frontline-dedicated';
+  dedicatedBundle.executionTransport = 'manual-ingest';
+  const dedicatedRes = validateWithPowerShellSchemaValidator(dedicatedBundle);
+  assert.equal(dedicatedRes.status, 0, `Valid Windows 365 frontline-dedicated bundle must validate: ${dedicatedRes.stderr}`);
+
+  const badSandbox = structuredClone(win365Bundle);
+  badSandbox.mode = 'SandboxBatch';
+  assert.notEqual(validateWithPowerShellSchemaValidator(badSandbox).status, 0, 'windows365 SandboxBatch must be rejected');
+
+  const badTransport = structuredClone(win365Bundle);
+  badTransport.executionTransport = 'azure-run-command';
+  assert.notEqual(validateWithPowerShellSchemaValidator(badTransport).status, 0, 'windows365 azure-run-command must be rejected');
+
+  const badPrivilege = structuredClone(win365Bundle);
+  badPrivilege.capabilities.systemPrivilegeStaging = true;
+  assert.notEqual(validateWithPowerShellSchemaValidator(badPrivilege).status, 0, 'windows365 systemPrivilegeStaging: true must be rejected');
+
+  const badTenancy = structuredClone(win365Bundle);
+  badTenancy.capabilities.hostTenancyVisibility = true;
+  assert.notEqual(validateWithPowerShellSchemaValidator(badTenancy).status, 0, 'windows365 hostTenancyVisibility: true must be rejected');
+});
