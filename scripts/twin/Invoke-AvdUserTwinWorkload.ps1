@@ -634,6 +634,8 @@ namespace AvdBenchmark {
             IntPtr hwnd = CreateWindowExW(0, clsName, "AvdBmWin32Probe", 0x10CF0000, 10, 10, 200, 100, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero) throw new InvalidOperationException("CreateWindowExW failed.");
             try {
+                // STARTF_USESHOWWINDOW (SW_HIDE) from Invoke-AvdUserTwinWatchdog overrides the first ShowWindow call per Win32 spec.
+                ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
                 if (GetForegroundWindow() != hwnd) {
@@ -646,6 +648,7 @@ namespace AvdBenchmark {
                         attached = AttachThreadInput(curTid, fgTid, true);
                     }
                     try {
+                        ShowWindow(hwnd, SW_SHOW);
                         BringWindowToTop(hwnd);
                         SetForegroundWindow(hwnd);
                         SetFocus(hwnd);
