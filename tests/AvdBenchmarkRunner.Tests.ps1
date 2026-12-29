@@ -1920,8 +1920,9 @@ function Get-AzContext { return `$null }
             'Microsoft.DesktopVirtualization/scalingPlans/delete',
             'Microsoft.DesktopVirtualization/hostPools/sessionHostConfigurations/read',
             'Microsoft.DesktopVirtualization/hostPools/sessionHostConfigurations/delete',
-            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/read',
-            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/delete',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagements/read',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagements/controlSessionHostProvisioning/action',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagements/controlSessionHostUpdate/action',
             'Microsoft.OperationalInsights/workspaces/read',
             'Microsoft.OperationalInsights/workspaces/delete',
             'Microsoft.KeyVault/vaults/read',
@@ -1937,6 +1938,12 @@ function Get-AzContext { return `$null }
         )
         foreach ($act in $requiredTeardownActions) {
             $rtRaw | Should -Match ([regex]::Escape($act)) -Because "runner-target.bicep chainedFederalAvdTeardownActions missing '$act'"
+        }
+        foreach ($invalidAct in @(
+            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/read',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHostManagement/delete'
+        )) {
+            $rtRaw | Should -Not -Match ([regex]::Escape($invalidAct)) -Because "runner-target.bicep must not reference invalid singular action '$invalidAct'"
         }
     }
 
