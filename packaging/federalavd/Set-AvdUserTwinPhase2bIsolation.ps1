@@ -1481,7 +1481,7 @@ switch ($Action) {
         $profiles = @(Invoke-FirewallOp -Operation 'GetProfiles' -Payload $null -Operator $FirewallOperator)
         foreach ($profName in @('Domain', 'Private', 'Public')) {
             $pObj = @($profiles | Where-Object { [string]$_.Name -ieq $profName })
-            if ($pObj.Count -eq 0 -or -not [bool]$pObj[0].Enabled) {
+            if ($pObj.Count -eq 0 -or (($pObj[0].Enabled -ne $true) -and ("$($pObj[0].Enabled)" -ine 'True'))) {
                 throw "Windows Firewall profile '$profName' must be enabled."
             }
         }

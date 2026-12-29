@@ -701,4 +701,17 @@ $json = $rep | ConvertTo-Json -Depth 6
         $pathEnvMatches = [regex]::Matches($workloadText, '-EnvironmentVariables\s+@\{\s*PATH\s*=\s*"\$twinDir;\$\(\$env:PATH\)"\s*\}')
         $pathEnvMatches.Count | Should -Be 2
     }
+
+    It 'Calls ShowWindow(hwnd, SW_SHOW) at least twice before SetForegroundWindow in TwinWin32Probe.RunProbe' {
+        $workloadText = Get-Content -LiteralPath $script:WorkloadScript -Raw
+        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\nAdd-Type")
+        $csMatch.Success | Should -BeTrue
+        $probeCs = $csMatch.Groups[1].Value
+
+        $fgIdx = $probeCs.IndexOf('SetForegroundWindow(hwnd);', [System.StringComparison]::Ordinal)
+        $fgIdx | Should -BeGreaterThan 0
+        $beforeFg = $probeCs.Substring(0, $fgIdx)
+        $showMatches = [regex]::Matches($beforeFg, 'ShowWindow\(hwnd,\s*SW_SHOW\);')
+        $showMatches.Count | Should -BeGreaterOrEqual 2
+    }
 }

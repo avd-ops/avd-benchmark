@@ -863,6 +863,64 @@ Describe '2. Set-AvdUserTwinPhase2bIsolation.ps1' {
         Test-Path -LiteralPath $zeroHosts -PathType Leaf | Should -BeTrue
         (Get-Item -LiteralPath $zeroHosts).Length | Should -Be 0
     }
+
+    It 'Fails closed in Verify when a firewall profile returns Enabled as string False (GpoBoolean::False semantics)' {
+        $batch = 'b2b-gpo-01'
+        $sec = Join-Path $TestDrive 'gpo-sec'
+        $inst = Join-Path $TestDrive 'gpo-inst'
+        $hosts = Join-Path $TestDrive 'gpo-hosts'
+        [System.IO.File]::WriteAllText($hosts, "127.0.0.1 localhost`n", [System.Text.UTF8Encoding]::new($false))
+        $caPath = Join-Path $TestDrive 'gpo-ca.crt'
+        $tp = New-TestPhase2bRootCaFile -OutputPath $caPath -SubjectCn "AvdBenchmark-Batch-$batch-CA"
+
+        $rules = [System.Collections.Generic.List[object]]::new()
+        $fwOp = {
+            param($op, $p)
+            if ($op -eq 'AddRule') { $rules.Add($p); return $true }
+            if ($op -eq 'RemoveRulesByPrefix') { $rules.Clear(); return 0 }
+            if ($op -eq 'GetRulesByPrefix') {
+                return @($rules | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Enabled = 'True' } })
+            }
+            if ($op -eq 'GetProfiles') {
+                return @(
+                    [pscustomobject]@{ Name = 'Domain'; Enabled = 'True' },
+                    [pscustomobject]@{ Name = 'Private'; Enabled = 'False' },
+                    [pscustomobject]@{ Name = 'Public'; Enabled = 'True' }
+                )
+            }
+        }.GetNewClosure()
+        $certOp = {
+            param($op, $p)
+            if ($op -eq 'FindByThumbprint') { return ($p.Thumbprint -eq $tp) }
+            return $true
+        }.GetNewClosure()
+        $regOp = {
+            param($op, $p)
+            if ($op -eq 'ReadAll') {
+                $vals = @{}
+                foreach ($vn in $p.ValueNames) { $vals[$vn] = @{ Existed = $false; Kind = 'DWord'; Value = $null } }
+                return [pscustomobject]@{ KeyExists = $false; Values = $vals }
+            }
+            return $true
+        }
+
+        $null = & $script:IsolationScript -Action Apply -BatchId $batch -InstallRoot $inst -SecretsRoot $sec `
+            -SessionUserSid 'S-1-5-21-100-200-300-1001' -SidecarPrivateIp '10.20.0.5' -CaCertPath $caPath -HostsPath $hosts `
+            -FirewallOperator $fwOp -CertStoreOperator $certOp -RegistryOperator $regOp
+
+        $okProbe = {
+            param($spec)
+            if ($spec.Phase -eq 'Control') { return @{ Reachable = $true; StatusCode = 0 } }
+            if ($spec.Kind -eq 'Https') { return @{ Reachable = $true; StatusCode = 200 } }
+            if ($spec.Kind -eq 'Loopback') { return @{ Reachable = $true; StatusCode = 0 } }
+            return @{ Reachable = $false; StatusCode = 0 }
+        }
+
+        {
+            & $script:IsolationScript -Action Verify -BatchId $batch -InstallRoot $inst -SecretsRoot $sec `
+                -FirewallOperator $fwOp -CertStoreOperator $certOp -RegistryOperator $regOp -ProbeRunner $okProbe
+        } | Should -Throw "*Windows Firewall profile 'Private' must be enabled.*"
+    }
 }
 
 Describe '3. Install-AvdBenchmarkGuest.ps1 -Action Uninstall & New-AvdBenchmarkOfflineBundle.ps1 Parity' {
