@@ -1277,16 +1277,19 @@ When set and SutWrittenCostEstimate contains a valid lowercase 64-character hex 
 
     $execMode = [string]$BatchObject['executionMode']
     $estGroups = [System.Collections.Generic.List[object]]::new()
-    foreach ($g in @($BatchObject['groups'])) {
-        $gObj = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        $gObj['groupId'] = [string]$g['groupId']
-        $gObj['region'] = [string]$g['region']
-        $gObj['estimatedHours'] = $g['estimatedHours']
-        $gObj['trialParams'] = Copy-RunnerJsonValueInternal -Value $g['trialParams']
-        if ($execMode -ceq 'detached-aci' -and $g.Contains('runnerMaxUsd') -and $null -ne $g['runnerMaxUsd']) {
-            $gObj['runnerMaxUsd'] = $g['runnerMaxUsd']
+    if ($BatchObject.Contains('groups') -and $null -ne $BatchObject['groups']) {
+        foreach ($g in @($BatchObject['groups'])) {
+            if ($null -eq $g) { continue }
+            $gObj = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            $gObj['groupId'] = [string]$g['groupId']
+            $gObj['region'] = [string]$g['region']
+            $gObj['estimatedHours'] = $g['estimatedHours']
+            $gObj['trialParams'] = Copy-RunnerJsonValueInternal -Value $g['trialParams']
+            if ($execMode -ceq 'detached-aci' -and $g.Contains('runnerMaxUsd') -and $null -ne $g['runnerMaxUsd']) {
+                $gObj['runnerMaxUsd'] = $g['runnerMaxUsd']
+            }
+            $estGroups.Add($gObj)
         }
-        $estGroups.Add($gObj)
     }
 
     $cleanEst = if ($BatchObject.Contains('writtenCostEstimate') -and $null -ne $BatchObject['writtenCostEstimate']) {

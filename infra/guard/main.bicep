@@ -41,8 +41,11 @@ param operatorObjectId string
 @description('Optional subscription Policy Definition ID for two-pass single-sub Deny assignment onto rg-avdbm-guard.')
 param singleSubDenyPolicyDefinitionId string = ''
 
-@description('Optional VNet subnet resource IDs permitted to reach the guard Storage account; empty disables publicNetworkAccess.')
+@description('Optional VNet subnet resource IDs permitted to reach the guard Storage account; empty disables publicNetworkAccess unless allowCloudAutomationAndLocalAccess is true.')
 param allowedSubnetIds array = []
+
+@description('Explicit opt-in enabling Entra OAuth-only public network access to the guard Storage account for Azure Automation cloud sandboxes (Microsoft.Automation/automationAccounts is not on the Azure Storage trusted services list) and attended local workstations; default false keeps publicNetworkAccess Disabled unless allowedSubnetIds is populated.')
+param allowCloudAutomationAndLocalAccess bool = false
 
 @minValue(1)
 @maxValue(365)
@@ -103,9 +106,9 @@ resource guardStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     allowCrossTenantReplication: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
-    publicNetworkAccess: empty(allowedSubnetIds) ? 'Disabled' : 'Enabled'
+    publicNetworkAccess: (allowCloudAutomationAndLocalAccess || !empty(allowedSubnetIds)) ? 'Enabled' : 'Disabled'
     networkAcls: {
-      defaultAction: 'Deny'
+      defaultAction: allowCloudAutomationAndLocalAccess ? 'Allow' : 'Deny'
       bypass: 'AzureServices'
       virtualNetworkRules: virtualNetworkRules
     }
@@ -197,7 +200,7 @@ resource detachedLogsContainer 'Microsoft.Storage/storageAccounts/blobServices/c
   }
 }
 
-// Operator write access to approvals and records-attended (runner is denied records-attended and read-only on approvals).
+// Operator write access to approvals, records-attended, and detached-logs (runner is denied records-attended and read-only on approvals).
 resource operatorApprovalsRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: approvalsContainer
   name: guid(approvalsContainer.id, operatorObjectId, storageBlobDataContributorRoleId)
@@ -210,6 +213,15 @@ resource operatorApprovalsRbac 'Microsoft.Authorization/roleAssignments@2022-04-
 resource operatorAttendedRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: recordsAttendedContainer
   name: guid(recordsAttendedContainer.id, operatorObjectId, storageBlobDataContributorRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
+    principalId: operatorObjectId
+  }
+}
+
+resource operatorDetachedLogsRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: detachedLogsContainer
+  name: guid(detachedLogsContainer.id, operatorObjectId, storageBlobDataContributorRoleId)
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: operatorObjectId
@@ -283,10 +295,22 @@ resource guardAutomationAccount 'Microsoft.Automation/automationAccounts@2023-11
   }
 }
 
-// Layer 3 Automation MI: ABAC no-delete Contributor on records-detached for deadline keep-copy manifests.
+// Layer 3 Automation MI: ABAC no-delete Contributor on records-detached (keep-copy manifests) and detached-logs (rg-registry reads and deadline-progress writes).
 resource runsRecordsDetachedAbacRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: recordsDetachedContainer
   name: guid(recordsDetachedContainer.id, runsAutomationAccount.id, storageBlobDataContributorRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
+    principalId: runsAutomationAccount.identity.principalId
+    principalType: 'ServicePrincipal'
+    conditionVersion: '2.0'
+    condition: noBlobDeleteCondition
+  }
+}
+
+resource runsDetachedLogsAbacRbac 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: detachedLogsContainer
+  name: guid(detachedLogsContainer.id, runsAutomationAccount.id, storageBlobDataContributorRoleId)
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: runsAutomationAccount.identity.principalId

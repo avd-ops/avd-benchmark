@@ -1502,6 +1502,22 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
         $raw | Should -Match '(?s)resource\s+guardAutomationAccount\s+.*?location:\s*automationLocation'
     }
 
+    It 'Grants detached-logs RBAC to operator and runsAutomationAccount and keeps public network access opt-in in main.bicep' {
+        $mainPath = Join-Path $script:RepoRoot 'infra/guard/main.bicep'
+        $raw = Get-Content -LiteralPath $mainPath -Raw
+
+        $raw | Should -Match '(?m)^param\s+allowCloudAutomationAndLocalAccess\s+bool\s*=\s*false\s*$'
+        $raw | Should -Match "publicNetworkAccess:\s*\(allowCloudAutomationAndLocalAccess \|\| !empty\(allowedSubnetIds\)\) \? 'Enabled' : 'Disabled'"
+        $raw | Should -Match "defaultAction:\s*allowCloudAutomationAndLocalAccess \? 'Allow' : 'Deny'"
+        $raw | Should -Match '(?s)resource\s+operatorDetachedLogsRbac\s+.*?scope:\s*detachedLogsContainer.*?principalId:\s*operatorObjectId'
+        $raw | Should -Match '(?s)resource\s+runsDetachedLogsAbacRbac\s+.*?scope:\s*detachedLogsContainer.*?principalId:\s*runsAutomationAccount\.identity\.principalId.*?conditionVersion:\s*''2\.0''.*?condition:\s*noBlobDeleteCondition'
+
+        $bicepBin = Get-PortableBicepPath
+        $bicepBin | Should -Not -BeNullOrEmpty -Because 'bicep CLI must resolve on PATH or ~/.azure/bin'
+        $null = & $bicepBin build $mainPath --stdout
+        $LASTEXITCODE | Should -Be 0 -Because 'bicep build failed for infra/guard/main.bicep'
+    }
+
     It 'Passes bash -n, strictly LF line endings, and hardened contract checks on scripts/runner/entrypoint.sh' {
         $entryPath = Join-Path $script:RunnerDir 'entrypoint.sh'
         Test-Path -LiteralPath $entryPath | Should -BeTrue
@@ -2896,6 +2912,25 @@ function global:Invoke-WebRequest {
         $built = Read-RunnerJsonSafe -Path $batchOutPath
         $built['lifecycleChain']['sutEstimateDigest'] | Should -Be $embeddedHex
         $built['writtenCostEstimate']['sutEstimateDigest'] | Should -Be $embeddedHex
+    }
+
+    It 'Regression: Get-RunnerBatchDigests handles missing or null groups without throwing' {
+        $embeddedHex = 'b2c3d4e5' * 8
+        $sutCfg = [ordered]@{ schema = 'deploy-config/v2'; path = 'poc'; labRunId = 'lab-empty-groups-01' }
+        $sutEst = [ordered]@{
+            schema          = 'written-cost-estimate/v2'
+            totalCeilingUsd = 12.34
+            estimateDigest  = $embeddedHex
+            pricedAtUtc     = '2026-12-29T00:00:00Z'
+        }
+
+        $dEmpty = Get-RunnerBatchDigests -BatchObject @{} -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst -PreferEmbeddedSutEstimateDigest
+        $dEmpty.BatchEstimateDigest | Should -Match '^[0-9a-f]{64}$'
+        $dEmpty.SutEstimateDigest | Should -Be $embeddedHex
+
+        $dNull = Get-RunnerBatchDigests -BatchObject @{ groups = $null } -SutConfigObject $sutCfg -SutWrittenCostEstimate $sutEst -PreferEmbeddedSutEstimateDigest
+        $dNull.BatchEstimateDigest | Should -Be $dEmpty.BatchEstimateDigest
+        $dNull.SutEstimateDigest | Should -Be $embeddedHex
     }
 
     It 'Regression: Invoke-AvdBenchmarkBatch Step A forwards -UseKeyVaultLookup/-ApprovedKeyVaults and fails closed on missing or unapproved vaults' {
