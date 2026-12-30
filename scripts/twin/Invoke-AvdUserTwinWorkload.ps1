@@ -1044,6 +1044,12 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
             $durations.Add([Math]::Round([Math]::Max(0.0, $rawDur), 1))
 
             $stepOk = ($exitCode -eq 0)
+            if ($stepOk -and $null -ne $stepResult -and $stepResult.PSObject.Properties['Stderr']) {
+                $stderrStr = [string]$stepResult.Stderr
+                if ($stderrStr -match 'HandlerCrashed|"Code"\s*:\s*"HandlerCrashed"') {
+                    $stepOk = $false
+                }
+            }
             if ($stepOk -and $null -ne $stepResult -and $stepResult.PSObject.Properties['Stdout']) {
                 $stdoutStr = [string]$stepResult.Stdout
                 if (-not [string]::IsNullOrWhiteSpace($stdoutStr)) {
@@ -1053,6 +1059,12 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
                             $parsedOut = $trimmedOut | ConvertFrom-Json -ErrorAction Stop
                             if ($parsedOut.PSObject.Properties['success'] -and ($parsedOut.success -is [bool]) -and (-not $parsedOut.success)) {
                                 $stepOk = $false
+                            }
+                            if ($stepOk -and ($browserHandlerNames -contains $handlerName) -and ($null -ne $parsedOut.PSObject.Properties['results'])) {
+                                $resVal = $parsedOut.PSObject.Properties['results'].Value
+                                if ($null -eq $resVal -or @($resVal).Count -eq 0) {
+                                    $stepOk = $false
+                                }
                             }
                         } catch {
                             # Ignore non-JSON stdout lines; exit code governs.
