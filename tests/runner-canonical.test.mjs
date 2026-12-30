@@ -447,3 +447,213 @@ test('Track A contracts are strict UTF-8 without BOM, leak-free, and valid again
     'runner-target.bicep must not single-quote GUID literals in ABAC condition'
   );
 });
+
+function computeQueueBatchDigestsJs(queueBatchObj) {
+  const cleanQueue = structuredClone(queueBatchObj);
+  for (const key of ['batchHash', 'batchEstimateDigest', 'approval', 'signature', 'createdAtUtc']) {
+    delete cleanQueue[key];
+  }
+  const batchHash = sha256Hex(canonicalize(cleanQueue));
+
+  const estGroups = (queueBatchObj.orderedGroups || []).map((g) => ({
+    groupId: g.groupId,
+    deploymentKey: g.deploymentKey,
+    region: g.region,
+    pricingSource: g.pricingSource,
+    groupEstimatedHours: g.groupEstimatedHours,
+    deadlineHours: g.deadlineHours,
+    plannedCeilingHours: g.plannedCeilingHours,
+    estimateUsd: g.estimateUsd,
+    runnerMaxUsd: g.runnerMaxUsd,
+    approvedCeilingUsd: g.approvedCeilingUsd,
+  }));
+
+  const estInput = {
+    schema: queueBatchObj.schema,
+    batchId: queueBatchObj.batchId,
+    targetSandbox: queueBatchObj.targetSandbox,
+    executionSurface: queueBatchObj.executionSurface,
+    guardBackend: queueBatchObj.guardBackend,
+    cloudProfile: queueBatchObj.cloudProfile,
+    caps: structuredClone(queueBatchObj.caps),
+    orderedGroups: estGroups,
+    totalEstimateUsd: queueBatchObj.totalEstimateUsd,
+    totalCeilingUsd: queueBatchObj.totalCeilingUsd,
+  };
+  const batchEstimateDigest = sha256Hex(canonicalize(estInput));
+  return { batchHash, batchEstimateDigest };
+}
+
+function makeSampleQueueBatch(surface = 'ci-unattended') {
+  const isCi = surface === 'ci-unattended';
+  const batch = {
+    schema: 'sandbox-queue-batch/v1',
+    batchId: 'b20261230-190000-ab12',
+    targetSandbox: 'avd-sandbox-01',
+    executionSurface: surface,
+    guardBackend: isCi ? 'avdbm' : 'avdlz',
+    cloudProfile: 'commercial',
+    guardTopology: 'two-sub',
+    tenantId: '33333333-3333-3333-3333-333333333333',
+    guardSubscriptionId: GUARD_SUB,
+    targetSubscriptionId: TARGET_SUB,
+    runnerCommit: SAMPLE_COMMIT,
+    allowedRepoOwners: ['avd-ops'],
+    maxSessionHours: isCi ? 4 : 24,
+    maxGroups: isCi ? 6 : 50,
+    caps: {
+      runCapUsd: 10,
+      sessionCapUsd: 25,
+      monthlyCapUsd: 100,
+      settledMonthToDateUsd: 20,
+      unbilledLast72hUsd: 5,
+      monthlyRemainingUsd: 75,
+    },
+    orderedGroups: [
+      {
+        groupId: 'G1',
+        items: [
+          {
+            number: 101,
+            source: { repo: 'avd-ops/avd-benchmark', sha: SAMPLE_COMMIT, entrypoint: 'scripts/runner/Invoke-AvdBenchmarkBatch.ps1' },
+            codeHashes: {
+              sourceRepo: 'avd-ops/avd-benchmark',
+              sourceSha: SAMPLE_COMMIT,
+              runnerScriptSha256: SAMPLE_SHA256_A,
+              entrypointSha256: SAMPLE_SHA256_B,
+            },
+            estimatedHours: 1.5,
+            keep: ['results/summary.json'],
+            probeType: 'standard',
+          },
+        ],
+        deploymentKey: 'lab-density-a',
+        region: 'eastus2',
+        unattended: true,
+        sequentialMode: 'auto',
+        pricingSource: 'snapshot',
+        dependsOnItems: [],
+        dependsOnGroups: [],
+        groupEstimatedHours: 1.5,
+        deadlineHours: 2.33,
+        plannedCeilingHours: 4.16,
+        estimateUsd: 2.25,
+        runnerMaxUsd: isCi ? 0.36 : 0,
+        approvedCeilingUsd: isCi ? 6.84 : 6.24,
+      },
+    ],
+    excludedGroups: [],
+    totalEstimateUsd: 2.25,
+    totalCeilingUsd: isCi ? 6.84 : 6.24,
+    batchEstimateDigest: '0'.repeat(64),
+    batchHash: '0'.repeat(64),
+  };
+  if (isCi) {
+    batch.containerImageDigest = `mcr.microsoft.com/azure-powershell:17.1.0-ubuntu-24.04@sha256:${SAMPLE_SHA256_A}`;
+  }
+  return batch;
+}
+
+test('Get-RunnerQueueBatchDigests matches JS golden vectors for local and ci-unattended and excludes derived/volatile fields', () => {
+  for (const surface of ['ci-unattended', 'local']) {
+    const base = makeSampleQueueBatch(surface);
+    const mutated = structuredClone(base);
+    mutated.batchHash = 'a'.repeat(64);
+    mutated.batchEstimateDigest = 'b'.repeat(64);
+    mutated.approval = { nonce: 'c'.repeat(64) };
+    mutated.signature = 'sig-ignored';
+    mutated.createdAtUtc = '2026-12-30T19:00:00Z';
+
+    const jsBase = computeQueueBatchDigestsJs(base);
+    const jsMut = computeQueueBatchDigestsJs(mutated);
+    assert.equal(jsMut.batchHash, jsBase.batchHash, `${surface}: batchHash invariant under derived/volatile fields`);
+    assert.equal(jsMut.batchEstimateDigest, jsBase.batchEstimateDigest, `${surface}: batchEstimateDigest invariant under derived/volatile fields`);
+    assert.notEqual(jsBase.batchHash, jsBase.batchEstimateDigest);
+
+    const b64 = Buffer.from(JSON.stringify(mutated), 'utf8').toString('base64');
+    const psRes = runPwshJson(`
+      $ErrorActionPreference = 'Stop'
+      Import-Module './scripts/runner/AvdBenchmarkRunner.psm1' -Force
+      $q = Read-RunnerJsonSafe -RawText ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')))
+      $d = Get-RunnerQueueBatchDigests -QueueBatchObject $q
+      [ordered]@{
+        batchHash = $d.BatchHash
+        batchEstimateDigest = $d.BatchEstimateDigest
+      } | ConvertTo-Json -Compress
+    `);
+
+    assert.equal(psRes.batchHash, jsBase.batchHash, `${surface}: PowerShell BatchHash must equal JS`);
+    assert.equal(psRes.batchEstimateDigest, jsBase.batchEstimateDigest, `${surface}: PowerShell BatchEstimateDigest must equal JS`);
+  }
+});
+
+test('Wave 1b Track A contracts are strict UTF-8 without BOM, LF-only, leak-free, compile all patterns, and enforce additionalProperties: false', () => {
+  const supportedKeywords = new Set([
+    '$schema', '$id', 'title', 'description', 'default', '$comment',
+    'type', 'const', 'enum', 'required', 'properties', 'propertyNames',
+    'items', 'uniqueItems', 'minItems', 'maxItems', 'maxProperties',
+    'minLength', 'maxLength', 'minimum', 'exclusiveMinimum', 'maximum',
+    'pattern', 'format', 'additionalProperties', 'not', '$defs', '$ref',
+    'allOf', 'if', 'then', 'else',
+  ]);
+
+  const wave1bContracts = [
+    'contracts/sandbox-run.schema.json',
+    'contracts/sandbox-queue-batch.schema.json',
+    'contracts/closeout-manifest.schema.json',
+    'contracts/approval.schema.json',
+  ];
+
+  const guidRe = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+
+  const checkSchemaNode = (node, path) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    for (const k of Object.keys(node)) {
+      assert.ok(supportedKeywords.has(k), `Unsupported schema keyword '${k}' at ${path}`);
+    }
+    if (node.type === 'object') {
+      assert.equal(node.additionalProperties, false, `Object schema at ${path} must enforce additionalProperties: false`);
+    }
+    if (typeof node.pattern === 'string') {
+      assert.doesNotThrow(() => new RegExp(node.pattern), `Pattern at ${path} must compile as valid JS RegExp`);
+    }
+    if (node.$defs) {
+      for (const [dk, dv] of Object.entries(node.$defs)) checkSchemaNode(dv, `${path}.$defs.${dk}`);
+    }
+    if (node.properties) {
+      for (const [pk, pv] of Object.entries(node.properties)) checkSchemaNode(pv, `${path}.properties.${pk}`);
+    }
+    for (const sub of ['items', 'propertyNames', 'not', 'if', 'then', 'else']) {
+      if (node[sub]) checkSchemaNode(node[sub], `${path}.${sub}`);
+    }
+    if (Array.isArray(node.allOf)) {
+      node.allOf.forEach((s, idx) => checkSchemaNode(s, `${path}.allOf[${idx}]`));
+    }
+  };
+
+  for (const rel of wave1bContracts) {
+    const rawBytes = readFileSync(join(root, rel));
+    assert.equal(rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf, false, `${rel} must not have UTF-8 BOM`);
+    assert.equal(rawBytes.includes(0x0d), false, `${rel} must use strictly LF line endings`);
+    const text = rawBytes.toString('utf8');
+    const parsed = JSON.parse(text);
+    assert.equal(parsed.$schema, 'https://json-schema.org/draft/2020-12/schema', `${rel} must declare Draft 2020-12`);
+    assert.equal(parsed.type, 'object', `${rel} root type must be object`);
+    assert.doesNotMatch(text, /\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b/, `${rel} has zero IPv4 addresses`);
+    assert.doesNotMatch(text, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/, `${rel} has zero emails/UPNs`);
+    assert.doesNotMatch(text, /[A-Za-z]:\\Users\\|\/Users\/|\/home\//, `${rel} has zero workstation home paths`);
+    assert.deepEqual(text.match(guidRe) || [], [], `${rel} must not contain GUIDs`);
+    checkSchemaNode(parsed, rel);
+  }
+
+  const approvalSchema = JSON.parse(readFileSync(join(root, 'contracts/approval.schema.json'), 'utf8'));
+  assert.deepEqual(approvalSchema.properties.manifestSchema.enum, ['benchmark-batch/v1', 'sandbox-queue-batch/v1']);
+  assert.ok(approvalSchema.$defs && approvalSchema.$defs.batchClaim, 'approval.schema.json must define $defs.batchClaim');
+  assert.equal(approvalSchema.$defs.batchClaim.properties.schema.const, 'avd-batch-claim/v1');
+  const batchIdRe = new RegExp(approvalSchema.properties.batchId.pattern);
+  assert.ok(batchIdRe.test('b20261226-0900'), 'Wave 1 batchId pattern preserved');
+  assert.ok(batchIdRe.test('b20261230-190000-ab12'), 'Wave 1b batchId pattern accepted');
+  const consumedRe = new RegExp(approvalSchema.properties.consumedByGroupId.pattern);
+  assert.ok(consumedRe.test('grp-01'), 'Wave 1 consumedByGroupId pattern preserved');
+  assert.ok(consumedRe.test('G12'), 'Wave 1b consumedByGroupId pattern accepted');
+});

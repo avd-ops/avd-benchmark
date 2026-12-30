@@ -1,0 +1,550 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/sandbox-queue-batch/v1.json",
+  "title": "sandbox-queue-batch/v1: sequential sandbox queue-batch manifest",
+  "description": "Strict Draft 2020-12 contract for Wave 1b sequential sandbox-run/v1 queue-batch manifests across local and ci-unattended execution surfaces.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "batchId",
+    "targetSandbox",
+    "executionSurface",
+    "guardBackend",
+    "cloudProfile",
+    "guardTopology",
+    "tenantId",
+    "guardSubscriptionId",
+    "targetSubscriptionId",
+    "runnerCommit",
+    "maxSessionHours",
+    "maxGroups",
+    "caps",
+    "orderedGroups",
+    "excludedGroups",
+    "totalEstimateUsd",
+    "totalCeilingUsd",
+    "batchEstimateDigest",
+    "batchHash"
+  ],
+  "$defs": {
+    "airGapProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "armEndpoint",
+        "storageSuffix",
+        "keyVaultSuffix",
+        "mcrMirror",
+        "authAuthority",
+        "graphEndpoint"
+      ],
+      "properties": {
+        "armEndpoint": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 256,
+          "pattern": "^https://[A-Za-z0-9.-]+\\.[A-Za-z]{2,24}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._/-]*)?$"
+        },
+        "storageSuffix": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9.-]+\\.[A-Za-z]{2,24}$"
+        },
+        "keyVaultSuffix": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9.-]+\\.[A-Za-z]{2,24}$"
+        },
+        "mcrMirror": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._/-]*)?$"
+        },
+        "authAuthority": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 256,
+          "pattern": "^https://[A-Za-z0-9.-]+\\.[A-Za-z]{2,24}(?:/[A-Za-z0-9._/-]*)?$"
+        },
+        "graphEndpoint": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 256,
+          "pattern": "^https://[A-Za-z0-9.-]+\\.[A-Za-z]{2,24}(?:/[A-Za-z0-9._/-]*)?$"
+        }
+      }
+    },
+    "runSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "sha"],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "entrypoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,255}$",
+          "not": {
+            "pattern": "\\.\\."
+          }
+        }
+      }
+    },
+    "codeHashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceRepo",
+        "sourceSha",
+        "runnerScriptSha256",
+        "entrypointSha256"
+      ],
+      "properties": {
+        "sourceRepo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "sourceSha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "runnerScriptSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "entrypointSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "moduleSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "queueCaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runCapUsd",
+        "sessionCapUsd",
+        "monthlyCapUsd",
+        "settledMonthToDateUsd",
+        "unbilledLast72hUsd",
+        "monthlyRemainingUsd"
+      ],
+      "properties": {
+        "runCapUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "sessionCapUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "monthlyCapUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "settledMonthToDateUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "unbilledLast72hUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "monthlyRemainingUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      }
+    },
+    "groupItemRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "source", "codeHashes", "estimatedHours"],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 999999
+        },
+        "source": {
+          "$ref": "#/$defs/runSource"
+        },
+        "codeHashes": {
+          "$ref": "#/$defs/codeHashes"
+        },
+        "estimatedHours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 168
+        },
+        "keep": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,255}$",
+            "not": {
+              "pattern": "\\.\\."
+            }
+          }
+        },
+        "probeType": {
+          "type": "string",
+          "enum": ["standard", "G2"]
+        }
+      }
+    },
+    "orderedGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "groupId",
+        "items",
+        "deploymentKey",
+        "region",
+        "unattended",
+        "sequentialMode",
+        "pricingSource",
+        "dependsOnItems",
+        "dependsOnGroups",
+        "groupEstimatedHours",
+        "deadlineHours",
+        "plannedCeilingHours",
+        "estimateUsd",
+        "runnerMaxUsd",
+        "approvedCeilingUsd"
+      ],
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "pattern": "^G[0-9]{1,4}$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/groupItemRef"
+          }
+        },
+        "deploymentKey": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "region": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{2,32}$"
+        },
+        "unattended": {
+          "type": "boolean"
+        },
+        "sequentialMode": {
+          "type": "string",
+          "enum": ["auto", "interactive", "soak"]
+        },
+        "pricingSource": {
+          "type": "string",
+          "enum": ["snapshot", "live", "override", "manual"]
+        },
+        "dependsOnItems": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 999999
+          }
+        },
+        "dependsOnGroups": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^G[0-9]{1,4}$"
+          }
+        },
+        "dependsOnPrs": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]{0,7}$"
+          }
+        },
+        "intraGroupSequential": {
+          "type": "boolean"
+        },
+        "groupEstimatedHours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 500
+        },
+        "deadlineHours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 500
+        },
+        "plannedCeilingHours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 500
+        },
+        "estimateUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "runnerMaxUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "approvedCeilingUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      }
+    },
+    "excludedGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["groupId", "items", "approvedCeilingUsd", "reasons"],
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "pattern": "^G[0-9]{1,4}$"
+        },
+        "deploymentKey": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/groupItemRef"
+          }
+        },
+        "approvedCeilingUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "reasons": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "schema": {
+      "type": "string",
+      "const": "sandbox-queue-batch/v1"
+    },
+    "batchId": {
+      "type": "string",
+      "pattern": "^b[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$"
+    },
+    "targetSandbox": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
+    },
+    "executionSurface": {
+      "type": "string",
+      "enum": ["local", "ci-unattended"]
+    },
+    "guardBackend": {
+      "type": "string",
+      "enum": ["avdbm", "avdlz"]
+    },
+    "cloudProfile": {
+      "type": "string",
+      "enum": ["commercial", "usgov", "ussec", "usnat"]
+    },
+    "guardTopology": {
+      "type": "string",
+      "enum": ["single-sub", "two-sub"]
+    },
+    "tenantId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "guardSubscriptionId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "targetSubscriptionId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "runnerCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "containerImageDigest": {
+      "type": "string",
+      "pattern": "^[a-z0-9._/-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
+    },
+    "allowedRepoOwners": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
+      }
+    },
+    "airGapProfile": {
+      "$ref": "#/$defs/airGapProfile"
+    },
+    "maxSessionHours": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 168
+    },
+    "maxGroups": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "caps": {
+      "$ref": "#/$defs/queueCaps"
+    },
+    "orderedGroups": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/orderedGroup"
+      }
+    },
+    "excludedGroups": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 200,
+      "items": {
+        "$ref": "#/$defs/excludedGroup"
+      }
+    },
+    "totalEstimateUsd": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "totalCeilingUsd": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "batchEstimateDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "batchHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "createdAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["executionSurface"],
+        "properties": {
+          "executionSurface": {
+            "const": "ci-unattended"
+          }
+        }
+      },
+      "then": {
+        "required": ["containerImageDigest"],
+        "properties": {
+          "orderedGroups": {
+            "items": {
+              "properties": {
+                "unattended": {
+                  "const": true
+                },
+                "sequentialMode": {
+                  "const": "auto"
+                },
+                "pricingSource": {
+                  "not": {
+                    "const": "manual"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["cloudProfile"],
+        "properties": {
+          "cloudProfile": {
+            "not": {
+              "enum": ["commercial", "usgov"]
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["airGapProfile"]
+      }
+    }
+  ]
+}

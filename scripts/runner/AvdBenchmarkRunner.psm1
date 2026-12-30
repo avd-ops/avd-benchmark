@@ -2357,6 +2357,9 @@ Approval validity window in hours (default 24).
 
 .PARAMETER NowUtc
 Reference UTC timestamp for issuedAtUtc and expiresAtUtc calculation.
+
+.PARAMETER ManifestSchema
+Optional manifest schema identifier (benchmark-batch/v1 or sandbox-queue-batch/v1). Defaults to BatchConfig.schema when present, or benchmark-batch/v1.
 #>
     [CmdletBinding()]
     param(
@@ -2374,7 +2377,10 @@ Reference UTC timestamp for issuedAtUtc and expiresAtUtc calculation.
 
         [int]$ExpiresInHours = 24,
 
-        [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
+        [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow,
+
+        [ValidateSet('', 'benchmark-batch/v1', 'sandbox-queue-batch/v1')]
+        [string]$ManifestSchema = ''
     )
 
     $guidRx = [regex]::new('\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
@@ -2385,15 +2391,47 @@ Reference UTC timestamp for issuedAtUtc and expiresAtUtc calculation.
         throw "ExpiresInHours must be between 1 and 720 (got $ExpiresInHours)."
     }
 
-    if (-not $BatchConfig.Contains('writtenCostEstimate') -or $null -eq $BatchConfig['writtenCostEstimate']) {
-        throw 'BatchConfig must contain writtenCostEstimate before approval creation.'
+    $batchSchemaVal = if ($BatchConfig.Contains('schema') -and -not [string]::IsNullOrWhiteSpace([string]$BatchConfig['schema'])) {
+        [string]$BatchConfig['schema']
+    }
+    else {
+        ''
+    }
+    $effectiveManifestSchema = if (-not [string]::IsNullOrWhiteSpace($ManifestSchema)) {
+        $ManifestSchema
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($batchSchemaVal)) {
+        $batchSchemaVal
+    }
+    else {
+        'benchmark-batch/v1'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($batchSchemaVal) -and ($batchSchemaVal -cne $effectiveManifestSchema)) {
+        throw "ManifestSchema '$effectiveManifestSchema' does not match BatchConfig.schema '$batchSchemaVal'."
+    }
+    if ($effectiveManifestSchema -cnotin @('benchmark-batch/v1', 'sandbox-queue-batch/v1')) {
+        throw "Unsupported ManifestSchema '$effectiveManifestSchema'."
     }
 
     $batchId = [string]$BatchConfig['batchId']
     $approvedNorm = [Math]::Round((ConvertTo-RunnerDecimalInternal $ApprovedUsd), 2, [System.MidpointRounding]::AwayFromZero)
-    $totalCeilingUsd = [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['writtenCostEstimate']['totalCeilingUsd']), 2, [System.MidpointRounding]::AwayFromZero)
-    if ($totalCeilingUsd -le 0) {
-        throw 'BatchConfig.writtenCostEstimate.totalCeilingUsd must be > 0.'
+    if ($effectiveManifestSchema -ceq 'sandbox-queue-batch/v1') {
+        if (-not $BatchConfig.Contains('totalCeilingUsd') -or $null -eq $BatchConfig['totalCeilingUsd']) {
+            throw 'QueueBatchConfig must contain totalCeilingUsd before approval creation.'
+        }
+        $totalCeilingUsd = [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['totalCeilingUsd']), 2, [MidpointRounding]::AwayFromZero)
+        if ($totalCeilingUsd -le 0) {
+            throw 'QueueBatchConfig.totalCeilingUsd must be > 0.'
+        }
+    }
+    else {
+        if (-not $BatchConfig.Contains('writtenCostEstimate') -or $null -eq $BatchConfig['writtenCostEstimate']) {
+            throw 'BatchConfig must contain writtenCostEstimate before approval creation.'
+        }
+        $totalCeilingUsd = [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['writtenCostEstimate']['totalCeilingUsd']), 2, [MidpointRounding]::AwayFromZero)
+        if ($totalCeilingUsd -le 0) {
+            throw 'BatchConfig.writtenCostEstimate.totalCeilingUsd must be > 0.'
+        }
     }
 
     $goRx = [regex]::new('\Ago batch ([A-Za-z0-9._-]+) \$([0-9]+(?:\.[0-9]{1,2})?)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, $script:RegexTimeout)
@@ -2413,11 +2451,19 @@ Reference UTC timestamp for issuedAtUtc and expiresAtUtc calculation.
         throw "GoBatchRef amount ($refUsd USD) is below ApprovedUsd ($approvedNorm USD)."
     }
 
-    $digests = Get-RunnerBatchDigests -BatchObject $BatchConfig
+    $digests = if ($effectiveManifestSchema -ceq 'sandbox-queue-batch/v1') {
+        Get-RunnerQueueBatchDigests -QueueBatchObject $BatchConfig
+    }
+    else {
+        Get-RunnerBatchDigests -BatchObject $BatchConfig
+    }
     $nonceBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     $nonceHex = [System.Convert]::ToHexString($nonceBytes).ToLowerInvariant()
     $issued = $NowUtc.ToUniversalTime()
     $expires = $issued.AddHours($ExpiresInHours)
+
+    $schemaPath = Join-Path (Get-RunnerRepoRootInternal) 'contracts/approval.schema.json'
+    $schema = Read-RunnerJsonSafe -Path $schemaPath
 
     $approval = [ordered]@{
         schema              = 'avd-benchmark-approval/v1'
@@ -2432,9 +2478,10 @@ Reference UTC timestamp for issuedAtUtc and expiresAtUtc calculation.
         expiresAtUtc        = $expires.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
         nonce               = $nonceHex
     }
+    if ($effectiveManifestSchema -ceq 'sandbox-queue-batch/v1' -or ($schema.Contains('properties') -and $schema['properties'].Contains('manifestSchema'))) {
+        $approval['manifestSchema'] = $effectiveManifestSchema
+    }
 
-    $schemaPath = Join-Path (Get-RunnerRepoRootInternal) 'contracts/approval.schema.json'
-    $schema = Read-RunnerJsonSafe -Path $schemaPath
     [void](Test-RunnerJsonSchema -Data $approval -Schema $schema -RootSchema $schema -ThrowOnError)
 
     return $approval
@@ -2447,9 +2494,9 @@ function Test-RunnerApprovalRecord {
 Verifies an approval record against batch digests, expiry, replay nonces, and spend bounds.
 
 .DESCRIPTION
-Fails closed on schema errors, consumedAtUtc presence, replayed nonces, expired
-timestamps, invalid operator GUID, mismatched batchId/batchHash/batchEstimateDigest,
-or insufficient go batch / approvedUsd coverage.
+Fails closed on schema errors, consumedAtUtc or batchClaim presence, replayed nonces,
+expired timestamps, invalid operator GUID, mismatched manifestSchema, mismatched
+batchId/batchHash/batchEstimateDigest, or insufficient go batch / approvedUsd coverage.
 
 .PARAMETER Approval
 Approval dictionary conforming to avd-benchmark-approval/v1.
@@ -2483,6 +2530,9 @@ Reference UTC timestamp used for expiry validation.
     if ($Approval.Contains('consumedAtUtc') -and $null -ne $Approval['consumedAtUtc']) {
         throw "Approval record has already been consumed at '$($Approval['consumedAtUtc'])'."
     }
+    if ($Approval.Contains('batchClaim') -and $null -ne $Approval['batchClaim']) {
+        throw 'Approval record has already been claimed (batchClaim present).'
+    }
 
     $nonce = [string]$Approval['nonce']
     foreach ($used in @($ConsumedNonces)) {
@@ -2512,7 +2562,32 @@ Reference UTC timestamp used for expiry validation.
         throw "Approval currency must be USD (got '$($Approval['currency'])')."
     }
 
-    $digests = Get-RunnerBatchDigests -BatchObject $BatchConfig
+    $approvalManifestSchema = if ($Approval.Contains('manifestSchema') -and -not [string]::IsNullOrWhiteSpace([string]$Approval['manifestSchema'])) {
+        [string]$Approval['manifestSchema']
+    }
+    else {
+        'benchmark-batch/v1'
+    }
+    $batchSchemaVal = if ($BatchConfig.Contains('schema') -and -not [string]::IsNullOrWhiteSpace([string]$BatchConfig['schema'])) {
+        [string]$BatchConfig['schema']
+    }
+    else {
+        'benchmark-batch/v1'
+    }
+    if ($approvalManifestSchema -cne $batchSchemaVal) {
+        throw "Approval manifestSchema '$approvalManifestSchema' does not match BatchConfig.schema '$batchSchemaVal'."
+    }
+
+    $digests = if ($approvalManifestSchema -ceq 'sandbox-queue-batch/v1') {
+        Get-RunnerQueueBatchDigests -QueueBatchObject $BatchConfig
+    }
+    elseif ($approvalManifestSchema -ceq 'benchmark-batch/v1') {
+        Get-RunnerBatchDigests -BatchObject $BatchConfig
+    }
+    else {
+        throw "Unsupported approval manifestSchema '$approvalManifestSchema'."
+    }
+
     if ($BatchConfig.Contains('batchHash') -and -not [string]::IsNullOrWhiteSpace([string]$BatchConfig['batchHash']) -and ([string]$BatchConfig['batchHash'] -cne $digests.BatchHash)) {
         throw "BatchConfig embedded batchHash mismatch: expected '$($digests.BatchHash)', got '$($BatchConfig['batchHash'])'."
     }
@@ -2526,7 +2601,12 @@ Reference UTC timestamp used for expiry validation.
         throw "Approval batchEstimateDigest mismatch: expected '$($digests.BatchEstimateDigest)', got '$($Approval['batchEstimateDigest'])'."
     }
 
-    $totalCeilingUsd = [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['writtenCostEstimate']['totalCeilingUsd']), 2, [System.MidpointRounding]::AwayFromZero)
+    $totalCeilingUsd = if ($approvalManifestSchema -ceq 'sandbox-queue-batch/v1') {
+        [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['totalCeilingUsd']), 2, [System.MidpointRounding]::AwayFromZero)
+    }
+    else {
+        [Math]::Round((ConvertTo-RunnerDecimalInternal $BatchConfig['writtenCostEstimate']['totalCeilingUsd']), 2, [System.MidpointRounding]::AwayFromZero)
+    }
     $approvedUsd = [Math]::Round((ConvertTo-RunnerDecimalInternal $Approval['approvedUsd']), 2, [System.MidpointRounding]::AwayFromZero)
     if ($approvedUsd -lt $totalCeilingUsd) {
         throw "Approval approvedUsd ($approvedUsd USD) is below totalCeilingUsd ($totalCeilingUsd USD)."
@@ -2554,6 +2634,7 @@ Reference UTC timestamp used for expiry validation.
         BatchHash           = $digests.BatchHash
         BatchEstimateDigest = $digests.BatchEstimateDigest
         Nonce               = $nonce
+        ManifestSchema      = $approvalManifestSchema
     }
 }
 
@@ -3952,6 +4033,336 @@ Require a local-attach federalavd-handoff/v1 payload with real ARM IDs and fail 
     }
 }
 
+function Get-RunnerQueueBatchDigests {
+
+<#
+.SYNOPSIS
+Computes canonical BatchHash and BatchEstimateDigest values for sandbox-queue-batch/v1 manifests.
+
+.DESCRIPTION
+Computes BatchHash over the canonical JSON representation of QueueBatchObject excluding
+derived or volatile fields (batchHash, batchEstimateDigest, approval, signature, createdAtUtc),
+and computes BatchEstimateDigest over the canonical priced manifest fields (schema, batchId,
+targetSandbox, executionSurface, guardBackend, cloudProfile, caps, orderedGroups pricing/timing
+projections, totalEstimateUsd, and totalCeilingUsd).
+
+.PARAMETER QueueBatchObject
+Queue-batch manifest dictionary conforming to sandbox-queue-batch/v1.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$QueueBatchObject
+    )
+
+    $cleanQueue = Copy-RunnerJsonValueInternal -Value $QueueBatchObject
+    foreach ($derivedKey in @('batchHash', 'batchEstimateDigest', 'approval', 'signature', 'createdAtUtc')) {
+        if ($cleanQueue.Contains($derivedKey)) {
+            $cleanQueue.Remove($derivedKey)
+        }
+    }
+    $batchHash = Get-RunnerSha256Hex -Text (ConvertTo-RunnerCanonicalJson -InputObject $cleanQueue)
+
+    $estGroups = [System.Collections.Generic.List[object]]::new()
+    if ($QueueBatchObject.Contains('orderedGroups') -and $null -ne $QueueBatchObject['orderedGroups']) {
+        foreach ($g in @($QueueBatchObject['orderedGroups'])) {
+            if ($null -eq $g) { continue }
+            $gObj = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            $gObj['groupId'] = [string]$g['groupId']
+            $gObj['deploymentKey'] = [string]$g['deploymentKey']
+            $gObj['region'] = [string]$g['region']
+            $gObj['pricingSource'] = [string]$g['pricingSource']
+            $gObj['groupEstimatedHours'] = $g['groupEstimatedHours']
+            $gObj['deadlineHours'] = $g['deadlineHours']
+            $gObj['plannedCeilingHours'] = $g['plannedCeilingHours']
+            $gObj['estimateUsd'] = $g['estimateUsd']
+            $gObj['runnerMaxUsd'] = $g['runnerMaxUsd']
+            $gObj['approvedCeilingUsd'] = $g['approvedCeilingUsd']
+            $estGroups.Add($gObj)
+        }
+    }
+
+    $estInput = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $estInput['schema'] = [string]$QueueBatchObject['schema']
+    $estInput['batchId'] = [string]$QueueBatchObject['batchId']
+    $estInput['targetSandbox'] = [string]$QueueBatchObject['targetSandbox']
+    $estInput['executionSurface'] = [string]$QueueBatchObject['executionSurface']
+    $estInput['guardBackend'] = [string]$QueueBatchObject['guardBackend']
+    $estInput['cloudProfile'] = [string]$QueueBatchObject['cloudProfile']
+    $estInput['caps'] = Copy-RunnerJsonValueInternal -Value $QueueBatchObject['caps']
+    $estInput['orderedGroups'] = $estGroups.ToArray()
+    $estInput['totalEstimateUsd'] = $QueueBatchObject['totalEstimateUsd']
+    $estInput['totalCeilingUsd'] = $QueueBatchObject['totalCeilingUsd']
+
+    $batchEstimateDigest = Get-RunnerSha256Hex -Text (ConvertTo-RunnerCanonicalJson -InputObject $estInput)
+
+    return [pscustomobject]@{
+        BatchHash           = $batchHash
+        BatchEstimateDigest = $batchEstimateDigest
+    }
+}
+
+function New-RunnerQueueBatchClaim {
+
+<#
+.SYNOPSIS
+Creates an immutable avd-batch-claim/v1 claim record from an approved sandbox-queue-batch/v1 manifest.
+
+.DESCRIPTION
+Validates the single-use approval record via Test-RunnerApprovalRecord, confirms
+QueueBatchConfig uses sandbox-queue-batch/v1, verifies Approval.expiresAtUtc covers
+NowUtc plus the sum of remaining orderedGroups[].plannedCeilingHours without double-counting
+LaunchGraceHours on top of NowUtc, and validates the emitted claim against
+contracts/approval.schema.json#/$defs/batchClaim.
+
+.PARAMETER Approval
+Approval dictionary conforming to avd-benchmark-approval/v1 with manifestSchema sandbox-queue-batch/v1.
+
+.PARAMETER QueueBatchConfig
+Queue-batch configuration dictionary conforming to sandbox-queue-batch/v1.
+
+.PARAMETER LaunchGraceHours
+Launch grace period in hours recorded as metadata on the claim (default 2.0). Not added to NowUtc execution ceiling check.
+
+.PARAMETER NowUtc
+Reference UTC timestamp anchoring claimedAtUtc and remaining TTL validation.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Approval,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$QueueBatchConfig,
+
+        [ValidateRange(0.0, 24.0)]
+        [double]$LaunchGraceHours = 2.0,
+
+        [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
+    )
+
+    if (-not $QueueBatchConfig.Contains('schema') -or [string]$QueueBatchConfig['schema'] -cne 'sandbox-queue-batch/v1') {
+        throw "QueueBatchConfig.schema must be 'sandbox-queue-batch/v1' (got '$($QueueBatchConfig['schema'])')."
+    }
+
+    [void](Test-RunnerApprovalRecord -Approval $Approval -BatchConfig $QueueBatchConfig -NowUtc $NowUtc)
+
+    $remainingExecutionHours = 0.0
+    $unclosedGroupIds = [System.Collections.Generic.List[string]]::new()
+    if ($QueueBatchConfig.Contains('orderedGroups') -and $null -ne $QueueBatchConfig['orderedGroups']) {
+        foreach ($g in @($QueueBatchConfig['orderedGroups'])) {
+            if ($null -eq $g) { continue }
+            $unclosedGroupIds.Add([string]$g['groupId'])
+            $remainingExecutionHours += [double]$g['plannedCeilingHours']
+        }
+    }
+
+    $now = $NowUtc.ToUniversalTime()
+    $expiresTs = Test-RunnerIsoUtcTimestampInternal -Value ([string]$Approval['expiresAtUtc'])
+    if (-not $expiresTs.Valid) {
+        throw 'Approval expiresAtUtc timestamp is invalid.'
+    }
+
+    $requiredMinExpiry = $now.AddHours($remainingExecutionHours)
+    if ($expiresTs.ParsedUtc -lt $requiredMinExpiry) {
+        $reqStr = $requiredMinExpiry.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        throw "Approval expiresAtUtc '$($Approval['expiresAtUtc'])' is earlier than required remaining execution ceiling '$reqStr' ($remainingExecutionHours h) (BATCH_CLAIM_EXPIRED)."
+    }
+
+    $claim = [ordered]@{
+        schema           = 'avd-batch-claim/v1'
+        batchId          = [string]$QueueBatchConfig['batchId']
+        batchHash        = [string]$Approval['batchHash']
+        nonce            = [string]$Approval['nonce']
+        claimedAtUtc     = $now.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        expiresAtUtc     = $expiresTs.ParsedUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        launchGraceHours = [double]$LaunchGraceHours
+        unclosedGroupIds = @($unclosedGroupIds.ToArray())
+    }
+
+    $schemaPath = Join-Path (Get-RunnerRepoRootInternal) 'contracts/approval.schema.json'
+    $approvalSchema = Read-RunnerJsonSafe -Path $schemaPath
+    if (-not $approvalSchema.Contains('$defs') -or -not $approvalSchema['$defs'].Contains('batchClaim')) {
+        throw 'contracts/approval.schema.json is missing $defs.batchClaim (fail-closed).'
+    }
+    [void](Test-RunnerJsonSchema -Data $claim -Schema $approvalSchema['$defs']['batchClaim'] -RootSchema $approvalSchema -ThrowOnError)
+
+    return $claim
+}
+
+function Test-RunnerQueueBatchClaim {
+
+<#
+.SYNOPSIS
+Validates an immutable avd-batch-claim/v1 record against a sandbox-queue-batch/v1 manifest and expiry time.
+
+.DESCRIPTION
+Validates BatchClaim against contracts/approval.schema.json#/$defs/batchClaim, confirms
+QueueBatchConfig uses sandbox-queue-batch/v1, checks batchId and recomputed BatchHash
+parity, and fails closed with an expiry marker when NowUtc >= BatchClaim.expiresAtUtc.
+
+.PARAMETER BatchClaim
+Batch claim dictionary conforming to avd-batch-claim/v1.
+
+.PARAMETER QueueBatchConfig
+Queue-batch configuration dictionary conforming to sandbox-queue-batch/v1.
+
+.PARAMETER NowUtc
+Reference UTC timestamp used to verify the claim has not expired.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$BatchClaim,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$QueueBatchConfig,
+
+        [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
+    )
+
+    $schemaPath = Join-Path (Get-RunnerRepoRootInternal) 'contracts/approval.schema.json'
+    $approvalSchema = Read-RunnerJsonSafe -Path $schemaPath
+    if (-not $approvalSchema.Contains('$defs') -or -not $approvalSchema['$defs'].Contains('batchClaim')) {
+        throw 'contracts/approval.schema.json is missing $defs.batchClaim (fail-closed).'
+    }
+    [void](Test-RunnerJsonSchema -Data $BatchClaim -Schema $approvalSchema['$defs']['batchClaim'] -RootSchema $approvalSchema -ThrowOnError)
+
+    if (-not $QueueBatchConfig.Contains('schema') -or [string]$QueueBatchConfig['schema'] -cne 'sandbox-queue-batch/v1') {
+        throw "QueueBatchConfig.schema must be 'sandbox-queue-batch/v1' (got '$($QueueBatchConfig['schema'])')."
+    }
+
+    $batchId = [string]$QueueBatchConfig['batchId']
+    if ([string]$BatchClaim['batchId'] -cne $batchId) {
+        throw "BatchClaim batchId '$($BatchClaim['batchId'])' does not match QueueBatchConfig.batchId '$batchId'."
+    }
+
+    $digests = Get-RunnerQueueBatchDigests -QueueBatchObject $QueueBatchConfig
+    if ($QueueBatchConfig.Contains('batchHash') -and -not [string]::IsNullOrWhiteSpace([string]$QueueBatchConfig['batchHash']) -and ([string]$QueueBatchConfig['batchHash'] -cne $digests.BatchHash)) {
+        throw "QueueBatchConfig embedded batchHash mismatch: expected '$($digests.BatchHash)', got '$($QueueBatchConfig['batchHash'])'."
+    }
+    if ([string]$BatchClaim['batchHash'] -cne $digests.BatchHash) {
+        throw "BatchClaim batchHash mismatch: expected '$($digests.BatchHash)', got '$($BatchClaim['batchHash'])'."
+    }
+
+    $claimedTs = Test-RunnerIsoUtcTimestampInternal -Value ([string]$BatchClaim['claimedAtUtc'])
+    $expiresTs = Test-RunnerIsoUtcTimestampInternal -Value ([string]$BatchClaim['expiresAtUtc'])
+    if (-not $claimedTs.Valid -or -not $expiresTs.Valid) {
+        throw 'BatchClaim claimedAtUtc or expiresAtUtc timestamp is invalid.'
+    }
+
+    $now = $NowUtc.ToUniversalTime()
+    if ($now -ge $expiresTs.ParsedUtc) {
+        throw "BatchClaim expired at '$($BatchClaim['expiresAtUtc'])' (BATCH_CLAIM_EXPIRED)."
+    }
+    if ($claimedTs.ParsedUtc -ge $expiresTs.ParsedUtc) {
+        throw 'BatchClaim claimedAtUtc must precede expiresAtUtc.'
+    }
+
+    return [pscustomobject]@{
+        Valid            = $true
+        BatchId          = $batchId
+        BatchHash        = $digests.BatchHash
+        Nonce            = [string]$BatchClaim['nonce']
+        ClaimedAtUtc     = $claimedTs.ParsedUtc
+        ExpiresAtUtc     = $expiresTs.ParsedUtc
+        UnclosedGroupIds = @($BatchClaim['unclosedGroupIds'] | ForEach-Object { [string]$_ })
+    }
+}
+
+function Format-RunnerCloseoutResultLine {
+
+<#
+.SYNOPSIS
+Redacts and sanitizes a closeout resultLine string into safe single-line printable ASCII.
+
+.DESCRIPTION
+Runs Protect-RunnerRedactedText and Test-RunnerRedactedBytes (failing closed if any
+secret, PII, FQDN, or GUID survives), strips Markdown links, raw http(s) URLs, and HTML
+tags (preserving redaction placeholders), replaces pipes and backticks, collapses
+whitespace/control characters to single spaces, strips non-ASCII, truncates to MaxLength
+(16..240), and verifies final UTF-8 bytes and closeout-manifest/v1 resultLine compliance.
+
+.PARAMETER Text
+Raw status or closeout summary text to sanitize.
+
+.PARAMETER ExtraKnownValues
+Optional extra literal sensitive identifiers passed to Protect-RunnerRedactedText and Test-RunnerRedactedBytes.
+
+.PARAMETER PreserveHexTokens
+Optional 64-character hex digest tokens to preserve across hex scrubbing.
+
+.PARAMETER RepoRoot
+Optional repository root directory passed to Protect-RunnerRedactedText.
+
+.PARAMETER MaxLength
+Maximum permitted character length for the formatted result line (16..240, default 240).
+#>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string]$Text = '',
+
+        [string[]]$ExtraKnownValues = @(),
+
+        [string[]]$PreserveHexTokens = @(),
+
+        [string]$RepoRoot = '',
+
+        [ValidateRange(16, 240)]
+        [int]$MaxLength = 240
+    )
+
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false, $true)
+    $rxCulture = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $rxIgnoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor $rxCulture
+
+    $redacted = Protect-RunnerRedactedText `
+        -Text $Text `
+        -ExtraKnownValues $ExtraKnownValues `
+        -PreserveHexTokens $PreserveHexTokens `
+        -RepoRoot $RepoRoot
+
+    $redactedBytes = $utf8NoBom.GetBytes($redacted)
+    [void](Test-RunnerRedactedBytes -Bytes $redactedBytes -KnownValues $ExtraKnownValues -ContextLabel 'closeout-result-line-pre')
+
+    $clean = $redacted
+    $clean = [regex]::Replace($clean, '\[([^\]]*)\]\([^)]*\)', '$1', $rxCulture, $script:RegexTimeout)
+    $clean = [regex]::Replace($clean, 'https?://\S*', '<url-removed>', $rxIgnoreCase, $script:RegexTimeout)
+    $clean = [regex]::Replace($clean, '<(?!(?:secret|token|url-removed|(?:mount|tenant|email|domain|host|user|name|sid|guid|ip)-[0-9]+)>)[ \t]*/?[ \t]*[A-Za-z][^>]*>', '', $rxIgnoreCase, $script:RegexTimeout)
+    $clean = [regex]::Replace($clean, '<[ \t]*/?[ \t]*(?:a|img|script|iframe|svg|object|embed|link|meta|style)\b[^>]*', '', $rxIgnoreCase, $script:RegexTimeout)
+
+    $clean = $clean.Replace('|', '/').Replace('`', "'")
+    $clean = [regex]::Replace($clean, '[\x00-\x1F\x7F]+', ' ', $rxCulture, $script:RegexTimeout)
+    $clean = [regex]::Replace($clean, '[^\x20-\x7E]+', '', $rxCulture, $script:RegexTimeout)
+    $clean = [regex]::Replace($clean, ' {2,}', ' ', $rxCulture, $script:RegexTimeout).Trim()
+
+    if ([string]::IsNullOrWhiteSpace($clean)) {
+        $clean = 'completed'
+    }
+    if ($clean.Length -gt $MaxLength) {
+        $clean = $clean.Substring(0, $MaxLength).TrimEnd()
+    }
+    if ([string]::IsNullOrWhiteSpace($clean)) {
+        $clean = 'completed'
+    }
+
+    $finalBytes = $utf8NoBom.GetBytes($clean)
+    [void](Test-RunnerRedactedBytes -Bytes $finalBytes -KnownValues $ExtraKnownValues -ContextLabel 'closeout-result-line-final')
+
+    $safeRx = [regex]::new('\A[\x20-\x5F\x61-\x7B\x7D-\x7E]{1,240}\z', $rxCulture, $script:RegexTimeout)
+    if (-not $safeRx.IsMatch($clean)) {
+        throw "Formatted closeout resultLine failed printable-ASCII/pipe/backtick check: '$clean'."
+    }
+    if ([regex]::IsMatch($clean, '\[[^\]]*\]\([^)]*\)', $rxCulture, $script:RegexTimeout) -or
+        [regex]::IsMatch($clean, '<[ \t]*/?[ \t]*(?:a|img|script|iframe|svg|object|embed|link|meta|style)\b', $rxIgnoreCase, $script:RegexTimeout) -or
+        [regex]::IsMatch($clean, 'https?://', $rxIgnoreCase, $script:RegexTimeout)) {
+        throw "Formatted closeout resultLine failed link/tag/URL sanitization check: '$clean'."
+    }
+
+    return $clean
+}
+
 #endregion
 
 Export-ModuleMember -Function @(
@@ -3973,5 +4384,9 @@ Export-ModuleMember -Function @(
     'Test-RunnerAssignableRolePolicy',
     'New-RunnerEucBenchmarkRunBundle',
     'Test-RunnerC25PinGate',
-    'Resolve-RunnerHandoffMetadata'
+    'Resolve-RunnerHandoffMetadata',
+    'Get-RunnerQueueBatchDigests',
+    'New-RunnerQueueBatchClaim',
+    'Test-RunnerQueueBatchClaim',
+    'Format-RunnerCloseoutResultLine'
 )
