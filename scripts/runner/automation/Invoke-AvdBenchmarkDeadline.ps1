@@ -96,7 +96,7 @@ param(
     [string]$GroupId,
 
     [Parameter(Mandatory)]
-    [string[]]$RegisteredResourceGroupIds,
+    [object]$RegisteredResourceGroupIds,
 
     [Parameter(Mandatory)]
     [string]$GuardStorageAccountName,
@@ -120,16 +120,16 @@ param(
     [string]$AllowedSutRgPrefix = '',
 
     [Parameter()]
-    [string[]]$ExcludedResourceGroupIds = @(),
+    [object]$ExcludedResourceGroupIds = @(),
 
     [Parameter()]
-    [string[]]$PreRunResourceGroupIds = @(),
+    [object]$PreRunResourceGroupIds = @(),
 
     [Parameter()]
     [string]$SourceExportPath = '',
 
     [Parameter()]
-    [switch]$IncludeChainedFederalAvdTeardown,
+    [bool]$IncludeChainedFederalAvdTeardown = $false,
 
     [Parameter()]
     [ValidateSet('commercial', 'usgov', 'ussec', 'usnat')]
@@ -167,11 +167,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Import shared runner module when executing inside a repository checkout; standalone Azure Automation falls back to built-in helpers.
-$runnerModulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'AvdBenchmarkRunner.psm1'
 $script:HasRunnerModule = $false
-if (Test-Path -LiteralPath $runnerModulePath -PathType Leaf) {
-    Import-Module -Name $runnerModulePath -Force
-    $script:HasRunnerModule = $true
+if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    $parentDir = Split-Path -Parent $PSScriptRoot
+    if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
+        $runnerModulePath = Join-Path $parentDir 'AvdBenchmarkRunner.psm1'
+        if (Test-Path -LiteralPath $runnerModulePath -PathType Leaf) {
+            Import-Module -Name $runnerModulePath -Force
+            $script:HasRunnerModule = $true
+        }
+    }
 }
 
 $script:MaxUntrustedBlobBytes = 65536
@@ -263,7 +268,7 @@ function Read-DeadlineJsonStrict {
         [int]$MaxDepth = 12
     )
     if ($script:HasRunnerModule -and (Get-Command -Name 'Read-RunnerJsonSafe' -ErrorAction SilentlyContinue)) {
-        return (Read-RunnerJsonSafe -RawText $RawText -MaxBytes $MaxBytes -MaxDepth $MaxDepth)
+        return ,(Read-RunnerJsonSafe -RawText $RawText -MaxBytes $MaxBytes -MaxDepth $MaxDepth)
     }
     $bytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($RawText)
     if ($bytes.Length -eq 0 -or $bytes.Length -gt $MaxBytes) {
@@ -278,7 +283,7 @@ function Read-DeadlineJsonStrict {
     $opts.MaxDepth = $MaxDepth
     $doc = [System.Text.Json.JsonDocument]::Parse($RawText, $opts)
     try {
-        return (ConvertFrom-DeadlineJsonElement -Element $doc.RootElement -Depth 1 -MaxDepth $MaxDepth)
+        return ,(ConvertFrom-DeadlineJsonElement -Element $doc.RootElement -Depth 1 -MaxDepth $MaxDepth)
     } finally {
         $doc.Dispose()
     }
@@ -330,9 +335,9 @@ function Read-DeadlineBoundedBlob {
             [byte[]]$dlRes
         } elseif ($dlRes -is [string]) {
             [System.Text.UTF8Encoding]::new($false).GetBytes($dlRes)
-        } elseif ($dlRes -is [System.Collections.IDictionary] -and $dlRes.Contains('Bytes')) {
+        } elseif ($dlRes -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$dlRes).Contains('Bytes')) {
             [byte[]]$dlRes['Bytes']
-        } elseif ($dlRes -is [System.Collections.IDictionary] -and $dlRes.Contains('Content')) {
+        } elseif ($dlRes -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$dlRes).Contains('Content')) {
             [System.Text.UTF8Encoding]::new($false).GetBytes([string]$dlRes['Content'])
         } else {
             [System.Text.UTF8Encoding]::new($false).GetBytes(($dlRes | ConvertTo-Json -Depth 12 -Compress))
@@ -660,7 +665,7 @@ function Get-ObjectField {
         return [pscustomobject]@{ Found = $false; Value = $null }
     }
     if ($InputObject -is [System.Collections.IDictionary]) {
-        if ($InputObject.Contains($Name)) {
+        if (([System.Collections.IDictionary]$InputObject).Contains($Name)) {
             return [pscustomobject]@{ Found = $true; Value = $InputObject[$Name] }
         }
         foreach ($k in $InputObject.Keys) {

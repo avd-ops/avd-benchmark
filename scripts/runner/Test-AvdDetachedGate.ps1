@@ -135,7 +135,7 @@ function Get-MapValue {
     )
     if ($null -eq $Object) { return $Default }
     if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Key)) { return $Object[$Key] }
+        if (([System.Collections.IDictionary]$Object).Contains($Key)) { return $Object[$Key] }
         return $Default
     }
     $prop = $Object.PSObject.Properties[$Key]

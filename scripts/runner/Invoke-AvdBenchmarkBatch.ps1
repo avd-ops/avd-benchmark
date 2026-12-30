@@ -198,7 +198,7 @@ function Get-MapValue {
     )
     if ($null -eq $Object) { return $Default }
     if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Key)) { return $Object[$Key] }
+        if (([System.Collections.IDictionary]$Object).Contains($Key)) { return $Object[$Key] }
         return $Default
     }
     $prop = $Object.PSObject.Properties[$Key]
@@ -984,7 +984,7 @@ finally {
             $inventoryOutcome = $diffRes
         }
         elseif ($null -ne $diffRes) {
-            $hasLeftoversProp = (($diffRes -is [System.Collections.IDictionary] -and $diffRes.Contains('leftovers')) -or
+            $hasLeftoversProp = (($diffRes -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$diffRes).Contains('leftovers')) -or
                 ($null -ne $diffRes.PSObject.Properties['leftovers']))
             $leftoverItems = @(Get-MapValue $diffRes 'leftovers' @())
             $softDelItems = @(Get-MapValue $diffRes 'softDeletedLeftovers' @())

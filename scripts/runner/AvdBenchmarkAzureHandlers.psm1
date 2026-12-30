@@ -30,7 +30,7 @@ function Get-AvdHandlerFieldInternal {
         return $Default
     }
     if ($InputObject -is [System.Collections.IDictionary]) {
-        if ($InputObject.Contains($Name)) {
+        if (([System.Collections.IDictionary]$InputObject).Contains($Name)) {
             return $InputObject[$Name]
         }
         foreach ($k in $InputObject.Keys) {
@@ -1553,8 +1553,8 @@ Optional scriptblock overriding Start-Sleep during polling in offline tests.
                 if ($qRes -is [System.Collections.IList]) {
                     $rows = @($qRes)
                 } elseif ($null -ne $qRes) {
-                    $hasRowsProp = ($qRes -is [System.Collections.IDictionary] -and $qRes.Contains('rows')) -or ($null -ne $qRes.PSObject.Properties['rows'])
-                    $hasTablesProp = ($qRes -is [System.Collections.IDictionary] -and $qRes.Contains('tables')) -or ($null -ne $qRes.PSObject.Properties['tables'])
+                    $hasRowsProp = ($qRes -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$qRes).Contains('rows')) -or ($null -ne $qRes.PSObject.Properties['rows'])
+                    $hasTablesProp = ($qRes -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$qRes).Contains('tables')) -or ($null -ne $qRes.PSObject.Properties['tables'])
                     if ($hasRowsProp) {
                         $rows = @(Get-AvdHandlerFieldInternal -InputObject $qRes -Name 'rows' @())
                     } elseif ($hasTablesProp) {

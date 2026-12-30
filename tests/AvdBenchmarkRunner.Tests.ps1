@@ -3352,4 +3352,72 @@ exit `$rc
             $dl['events'] | Should -Contain "removerg:avd-bm-batch-$batchId"
         }
     }
+
+    It 'Regression: Resolve-AvdCloudEndpoints supports ConcurrentDictionary and Dictionary ExtendedProperties' {
+        foreach ($dictKind in @('ConcurrentDictionary', 'Dictionary')) {
+            $extProps = if ($dictKind -eq 'ConcurrentDictionary') {
+                [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            } else {
+                [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            }
+            $extProps['OperationalInsightsEndpoint'] = 'https://api.loganalytics.io'
+            $extProps['OperationalInsightsEndpointResourceId'] = 'https://api.loganalytics.io'
+
+            $fakeCtx = [pscustomobject]@{
+                Environment = [pscustomobject]@{
+                    Name                   = 'AzureCloud'
+                    ResourceManagerUrl     = 'https://management.azure.com/'
+                    StorageEndpointSuffix  = 'core.windows.net'
+                    AzureKeyVaultDnsSuffix = 'vault.azure.net'
+                    ExtendedProperties     = $extProps
+                }
+            }
+
+            $eps = Resolve-AvdCloudEndpoints -CloudProfile 'commercial' -Context $fakeCtx
+            $eps.LogAnalyticsApiEndpoint | Should -Be 'https://api.loganalytics.io' -Because "dictKind=$dictKind"
+            $eps.LogAnalyticsAudience | Should -Be 'https://api.loganalytics.io' -Because "dictKind=$dictKind"
+        }
+    }
+
+    It 'Regression: Invoke-AvdBenchmarkDeadline declares Automation-safe parameter types and accepts JSON/CSV/bool inputs' {
+        $deadlineScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkDeadline.ps1'
+        $cmd = Get-Command -Name $deadlineScript
+        $cmd.Parameters['IncludeChainedFederalAvdTeardown'].ParameterType | Should -Be ([bool])
+        foreach ($arrParam in @('RegisteredResourceGroupIds', 'ExcludedResourceGroupIds', 'PreRunResourceGroupIds')) {
+            $cmd.Parameters[$arrParam].ParameterType | Should -Be ([object])
+        }
+
+        $targetSub = '22222222-2222-2222-2222-222222222222'
+        $guardSub = '11111111-1111-1111-1111-111111111111'
+        $batchId = 'b20261230-0536'
+        $batchRgId = "/subscriptions/$targetSub/resourceGroups/avd-bm-batch-$batchId"
+        $exclRgId = "/subscriptions/$targetSub/resourceGroups/rg-bm80-kv"
+        $preRgId = "/subscriptions/$targetSub/resourceGroups/rg-existing"
+        $regJson = ConvertTo-Json -InputObject @($batchRgId) -Compress
+        $exclCsv = "$exclRgId,$preRgId"
+        $preJson = '[]'
+
+        $rDl = Invoke-RunnerPwsh -ScriptBody @"
+`$ErrorActionPreference = 'Stop'
+`$out = & '$($deadlineScript.Replace("'", "''"))' ``
+    -BatchId '$batchId' ``
+    -GroupId 'g4-reaper' ``
+    -RegisteredResourceGroupIds '$regJson' ``
+    -ExcludedResourceGroupIds '$exclCsv' ``
+    -PreRunResourceGroupIds '$preJson' ``
+    -GuardStorageAccountName 'stavdbmguard' ``
+    -GuardSubscriptionId '$guardSub' ``
+    -TargetSubscriptionId '$targetSub' ``
+    -IncludeChainedFederalAvdTeardown `$true ``
+    -DryRun
+`$rc = `$LASTEXITCODE
+if (`$rc -ne 0) { Write-Output (`$out -join "`n") }
+`$out -join "`n"
+exit `$rc
+"@
+        $rDl.ExitCode | Should -Be 0 -Because $rDl.Output
+        $parsed = $rDl.Output | ConvertFrom-Json
+        $parsed.outcome | Should -Be 'dry-run'
+        $parsed.batchId | Should -Be $batchId
+    }
 }
