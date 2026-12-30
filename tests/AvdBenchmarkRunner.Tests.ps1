@@ -3426,4 +3426,285 @@ exit `$rc
         $parsed.outcome | Should -Be 'dry-run'
         $parsed.batchId | Should -Be $batchId
     }
+
+    It 'Regression: child-pwsh splats preserve exact decimal precision for ApproveEstimate (152.54)' {
+        $outDir = Join-Path $TestDrive 'dec-splat'
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+        $mockDeployPath = Join-Path $outDir 'mock-deploy-dec.ps1'
+        $captureFile = Join-Path $outDir 'capture-dec.json'
+        $commCtx = [pscustomobject]@{
+            Environment = [pscustomobject]@{
+                Name                             = 'AzureCloud'
+                ResourceManagerUrl               = 'https://management.azure.com/'
+                StorageEndpointSuffix            = 'core.windows.net'
+                AzureKeyVaultDnsSuffix           = 'vault.azure.net'
+                AzureOperationalInsightsEndpoint = 'https://api.loganalytics.io/v1'
+            }
+        }
+
+        Write-Utf8NoBomFile -Path $mockDeployPath -Content @"
+param(
+    [decimal]`$ApproveEstimate,
+    [string]`$ConfigFile,
+    [switch]`$Unattended,
+    [string]`$ApproveEstimateDigest,
+    [string]`$GoBatchRef,
+    [string]`$OutputPath
+)
+`$exact = 152.54d
+[ordered]@{
+    approveEstimateText = `$ApproveEstimate.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    equalsExpected      = (`$ApproveEstimate -eq `$exact)
+    computedExceeds     = (`$exact -gt `$ApproveEstimate)
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '$($captureFile.Replace("'", "''"))' -Encoding utf8
+exit 0
+"@
+
+        # 1. AvdBenchmarkAzureHandlers.psm1 (RunStepAWithWatcher) child splat
+        $res = Register-AvdAzureStageRgs -Mode 'RunStepAWithWatcher' -BatchId 'b20261230-1938' -GroupId 'g-dec' `
+            -StorageAccountName 'stavdbmguard' -ContainerName 'detached-logs' -DeployScriptPath $mockDeployPath `
+            -DeployCommandParams ([ordered]@{
+                ApproveEstimate = 152.54d
+                GoBatchRef      = 'go batch b20261230-1938 $152.54'
+                OutputPath      = $outDir
+            }) `
+            -CheckpointPath (Join-Path $outDir 'deploy-checkpoint.json') `
+            -Context $commCtx -RepoRoot $script:RepoRoot `
+            -BlobWriter { param($b) } -PollIntervalSeconds 1 -SleepFn { param($s) Start-Sleep -Milliseconds 50 }
+
+        $res.ExitCode | Should -Be 0
+        $cap = Read-RunnerJsonSafe -Path $captureFile
+        $cap['approveEstimateText'] | Should -Be '152.54'
+        $cap['equalsExpected'] | Should -BeTrue
+        $cap['computedExceeds'] | Should -BeFalse
+
+        # 2. Invoke-AvdBenchmarkBatch.ps1 (chained Step A offline child splat)
+        $batchDir = Join-Path $TestDrive 'dec-batch'
+        New-Item -ItemType Directory -Path $batchDir -Force | Out-Null
+        $sutCfgPath = Join-Path $batchDir 'sut-config.json'
+        $sutEstPath = Join-Path $batchDir 'sut-est.json'
+        $groupsPath = Join-Path $batchDir 'groups.json'
+        $chainPath = Join-Path $batchDir 'chain.json'
+        $batchPath = Join-Path $batchDir 'batch.json'
+        $approvalPath = Join-Path $batchDir 'approval.json'
+        $captureBatchFile = Join-Path $batchDir 'capture-batch-dec.json'
+        $mockBatchDeploy = Join-Path $batchDir 'mock-batch-deploy.ps1'
+        $tenantId = '33333333-3333-3333-3333-333333333333'
+        $targetSub = '22222222-2222-2222-2222-222222222222'
+        $guardSub = '11111111-1111-1111-1111-111111111111'
+        $opOid = '44444444-4444-4444-4444-444444444444'
+        $commitSha = 'a' * 40
+        $runnerSha = Get-RunnerSha256Hex -Path (Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1')
+        $epSha = Get-RunnerSha256Hex -Path (Join-Path $script:RunnerDir 'entrypoint.sh')
+
+        Write-Utf8NoBomFile -Path $mockBatchDeploy -Content @"
+param(
+    [string]`$ConfigFile,
+    [switch]`$Unattended,
+    [decimal]`$ApproveEstimate,
+    [string]`$ApproveEstimateDigest,
+    [string]`$GoBatchRef,
+    [string]`$OutputPath
+)
+`$exact = 152.54d
+[ordered]@{
+    approveEstimateText = `$ApproveEstimate.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    equalsExpected      = (`$ApproveEstimate -eq `$exact)
+    computedExceeds     = (`$exact -gt `$ApproveEstimate)
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '$($captureBatchFile.Replace("'", "''"))' -Encoding utf8
+if (-not (Test-Path -LiteralPath `$OutputPath)) { New-Item -ItemType Directory -Path `$OutputPath -Force | Out-Null }
+exit 0
+"@
+
+        Write-Utf8NoBomFile -Path $sutCfgPath -Content (@{
+            schema                = 'deploy-config/v2'
+            labRunId              = 'bm80-dec-test'
+            tenantId              = $tenantId
+            targetSubscriptionId  = $targetSub
+            approvedSubscriptions = @($targetSub)
+            isLab                 = $true
+        } | ConvertTo-Json -Depth 4)
+        $cfgDigest = Get-RunnerSha256Hex -Path $sutCfgPath
+        $sutEstObj = [ordered]@{ totalCeilingUsd = 152.54d; estimateDigest = ('b' * 64) }
+        Write-Utf8NoBomFile -Path $sutEstPath -Content ($sutEstObj | ConvertTo-Json -Depth 4)
+        Write-Utf8NoBomFile -Path $groupsPath -Content (ConvertTo-Json -Depth 8 -InputObject @(@{
+            groupId        = 'g-dec'
+            executionClass = 'attended'
+            region         = 'centralus'
+            estimatedHours = 1.0
+            codeHashes     = @{
+                sourceRepo         = 'avd-ops/avd-benchmark'
+                sourceSha          = $commitSha
+                runnerScriptSha256 = $runnerSha
+                entrypointSha256   = $epSha
+            }
+            trialParams    = @{
+                experimentMode  = 'PreFlight'
+                trialsPerArm    = 1
+                driverVmSku     = 'Standard_D4as_v6'
+                driverCount     = 1
+                requiresSidecar = $false
+            }
+            steps          = @(@{
+                stepId     = 'chained-sut'
+                scriptPath = 'scripts/runner/Invoke-AvdBenchmarkBatch.ps1'
+                sha256     = $runnerSha
+            })
+        }))
+        Write-Utf8NoBomFile -Path $chainPath -Content (@{
+            deployConfigDigest = $cfgDigest
+            sutEstimateDigest  = ('b' * 64)
+            avdOpsCommit       = $commitSha
+            labRunId           = 'bm80-dec-test'
+            optInLabRgTeardown = $true
+        } | ConvertTo-Json -Depth 4)
+
+        $newBatchScript = Join-Path $script:RunnerDir 'New-AvdBenchmarkBatch.ps1'
+        $approveScript = Join-Path $script:RunnerDir 'Approve-AvdBenchmarkBatch.ps1'
+        $invokeScript = Join-Path $script:RunnerDir 'Invoke-AvdBenchmarkBatch.ps1'
+        & $newBatchScript -BatchId 'b20261230-1938' -ExecutionMode 'local' -GuardTopology 'two-sub' -CloudProfile 'commercial' `
+            -MaxDriverVms 1 -RunnerCommit $commitSha -GuardSubscriptionId $guardSub -TargetSubscriptionId $targetSub `
+            -GroupsJsonPath $groupsPath -SutConfigPath $sutCfgPath -SutWrittenCostEstimatePath $sutEstPath `
+            -LifecycleChainPath $chainPath -OutputPath $batchPath
+        $bObj = Read-RunnerJsonSafe -Path $batchPath
+        $ceilUsd = [decimal]$bObj['writtenCostEstimate']['totalCeilingUsd']
+        $goRef = "go batch b20261230-1938 `$$($ceilUsd.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture))"
+        & $approveScript -BatchFile $batchPath -GoBatchRef $goRef -ApprovedUsd $ceilUsd -OperatorObjectId $opOid -ApprovalOutputPath $approvalPath
+
+        $batchOutDir = Join-Path $batchDir 'out'
+        New-Item -ItemType Directory -Path $batchOutDir -Force | Out-Null
+        $null = & $invokeScript -BatchFile $batchPath -ApprovalFile $approvalPath -GroupId 'g-dec' `
+            -SutConfigPath $sutCfgPath -FederalAvdDeployScript $mockBatchDeploy `
+            -TenantId $tenantId -ApprovedSubscriptions @($targetSub) -OutputPath $batchOutDir `
+            -TeardownExecutor { $true } -ResourceGraphDiffer { @{ leftovers = @() } } 2>&1
+
+        Test-Path -LiteralPath $captureBatchFile -PathType Leaf | Should -BeTrue
+        $capBatch = Read-RunnerJsonSafe -Path $captureBatchFile
+        $capBatch['approveEstimateText'] | Should -Be '152.54'
+        $capBatch['equalsExpected'] | Should -BeTrue
+        $capBatch['computedExceeds'] | Should -BeFalse
+    }
+
+    It 'Regression: live-mode Invoke-AvdBenchmarkDeadline tolerates already-absent RG (404) and fails closed on non-404 errors' {
+        $deadlineScript = Join-Path $script:AutomationDir 'Invoke-AvdBenchmarkDeadline.ps1'
+        $guardSub = '11111111-1111-1111-1111-111111111111'
+        $targetSub = '22222222-2222-2222-2222-222222222222'
+        $batchId = 'b20261230-1938'
+        $groupId = 'g4-absent'
+        $absentRgId = "/subscriptions/$targetSub/resourceGroups/avd-bm-batch-$batchId"
+        $presentRgId = "/subscriptions/$targetSub/resourceGroups/rg-avd-bm80g4-live"
+        $dlCapture = Join-Path $TestDrive 'dl-absent.json'
+
+        $rOk = Invoke-RunnerPwsh -ScriptBody @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$global:uploaded = @{}
+`$global:removed = [System.Collections.Generic.List[string]]::new()
+function Get-AzContext {
+    param([string]`$ErrorAction)
+    return [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'msi-runs' } }
+}
+function Set-AzContext { param([string]`$SubscriptionId, [string]`$ErrorAction) }
+function New-AzStorageContext {
+    param([string]`$StorageAccountName, [switch]`$UseConnectedAccount, [string]`$ErrorAction)
+    return [pscustomobject]@{ StorageAccountName = `$StorageAccountName }
+}
+function Get-AzStorageBlob {
+    param([string]`$Container, [string]`$Blob, `$Context, [string]`$ErrorAction)
+    `$payload = if (`$Blob -eq '$batchId/$groupId/rg-registry/rg-0.json') {
+        (@{ schema = 'avd-rg-registry/v1'; candidate = `$false; resourceGroupIds = @('$absentRgId', '$presentRgId') } | ConvertTo-Json -Compress)
+    } elseif (`$Blob -eq '$batchId/$groupId/pre-run-rg-snapshot.json') {
+        (@{ resourceGroupIds = @() } | ConvertTo-Json -Compress)
+    } else {
+        return `$null
+    }
+    `$bytes = [System.Text.UTF8Encoding]::new(`$false).GetBytes(`$payload)
+    `$client = [pscustomobject]@{ PayloadBytes = `$bytes }
+    `$client | Add-Member -MemberType ScriptMethod -Name 'DownloadToAsync' -Value {
+        param([string]`$Destination, [System.Threading.CancellationToken]`$Token)
+        [System.IO.File]::WriteAllBytes(`$Destination, `$this.PayloadBytes)
+        return [System.Threading.Tasks.Task]::CompletedTask
+    }
+    return [pscustomobject]@{ Length = `$bytes.Length; BlobBaseClient = `$client }
+}
+function Set-AzStorageBlobContent {
+    param([string]`$Container, [string]`$File, [string]`$Blob, `$Context, [switch]`$Force, [string]`$ErrorAction)
+    `$global:uploaded["`$Container/`$Blob"] = [System.IO.File]::ReadAllBytes(`$File)
+    return [pscustomobject]@{ Name = `$Blob }
+}
+function Get-AzStorageBlobContent {
+    param([string]`$Container, [string]`$Blob, [string]`$Destination, `$Context, [switch]`$Force, [string]`$ErrorAction)
+    [System.IO.File]::WriteAllBytes(`$Destination, `$global:uploaded["`$Container/`$Blob"])
+}
+function Get-AzResourceGroup {
+    param([string]`$Name, [string]`$ErrorAction)
+    if (`$Name -eq 'avd-bm-batch-$batchId') {
+        throw 'Provided resource group does not exist.'
+    }
+    return [pscustomobject]@{ ResourceGroupName = `$Name; Tags = @{ 'avdbm-batch-id' = '$batchId' } }
+}
+function Get-AzVM { param([string]`$ResourceGroupName, [string]`$ErrorAction) return @() }
+function Get-AzResource { param([string]`$ResourceGroupName, [string]`$ErrorAction) return @() }
+function Remove-AzResourceGroup {
+    param([string]`$Name, [switch]`$Force, [string]`$ErrorAction)
+    `$global:removed.Add(`$Name)
+}
+`$out = & '$($deadlineScript.Replace("'", "''"))' -BatchId '$batchId' -GroupId '$groupId' -RegisteredResourceGroupIds @('$absentRgId', '$presentRgId') -AllowedSutRgPrefix 'rg-avd-bm80g4' -GuardStorageAccountName 'stavdbmguard' -GuardSubscriptionId '$guardSub' -TargetSubscriptionId '$targetSub'
+`$rc = `$LASTEXITCODE
+if (`$rc -ne 0) { Write-Output (`$out -join "`n") }
+[ordered]@{
+    exitCode = `$rc
+    removed  = @(`$global:removed.ToArray())
+    result   = ((`$out -join "`n") | ConvertFrom-Json)
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath '$($dlCapture.Replace("'", "''"))' -Encoding utf8
+exit `$rc
+"@
+        $rOk.ExitCode | Should -Be 0 -Because "absent RG should be skipped idempotently: $($rOk.Output)"
+        $cap = Read-RunnerJsonSafe -Path $dlCapture
+        $cap['result']['outcome'] | Should -Be 'reaped'
+        $cap['result']['alreadyAbsentResourceGroups'] | Should -Contain $absentRgId
+        $cap['result']['deletedResourceGroups'] | Should -Contain $presentRgId
+        $cap['result']['deletedResourceGroups'] | Should -Not -Contain $absentRgId
+        $cap['removed'] | Should -Contain 'rg-avd-bm80g4-live'
+
+        $rFail = Invoke-RunnerPwsh -ScriptBody @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+function Get-AzContext {
+    param([string]`$ErrorAction)
+    return [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'msi-runs' } }
+}
+function Set-AzContext { param([string]`$SubscriptionId, [string]`$ErrorAction) }
+function New-AzStorageContext {
+    param([string]`$StorageAccountName, [switch]`$UseConnectedAccount, [string]`$ErrorAction)
+    return [pscustomobject]@{ StorageAccountName = `$StorageAccountName }
+}
+function Get-AzStorageBlob {
+    param([string]`$Container, [string]`$Blob, `$Context, [string]`$ErrorAction)
+    `$payload = if (`$Blob -eq '$batchId/$groupId/rg-registry/rg-0.json') {
+        (@{ schema = 'avd-rg-registry/v1'; candidate = `$false; resourceGroupIds = @('$absentRgId') } | ConvertTo-Json -Compress)
+    } elseif (`$Blob -eq '$batchId/$groupId/pre-run-rg-snapshot.json') {
+        (@{ resourceGroupIds = @() } | ConvertTo-Json -Compress)
+    } else {
+        return `$null
+    }
+    `$bytes = [System.Text.UTF8Encoding]::new(`$false).GetBytes(`$payload)
+    `$client = [pscustomobject]@{ PayloadBytes = `$bytes }
+    `$client | Add-Member -MemberType ScriptMethod -Name 'DownloadToAsync' -Value {
+        param([string]`$Destination, [System.Threading.CancellationToken]`$Token)
+        [System.IO.File]::WriteAllBytes(`$Destination, `$this.PayloadBytes)
+        return [System.Threading.Tasks.Task]::CompletedTask
+    }
+    return [pscustomobject]@{ Length = `$bytes.Length; BlobBaseClient = `$client }
+}
+function Get-AzResourceGroup {
+    param([string]`$Name, [string]`$ErrorAction)
+    throw 'AuthorizationFailed: caller lacks permission to read resource group.'
+}
+& '$($deadlineScript.Replace("'", "''"))' -BatchId '$batchId' -GroupId '$groupId' -RegisteredResourceGroupIds @('$absentRgId') -GuardStorageAccountName 'stavdbmguard' -GuardSubscriptionId '$guardSub' -TargetSubscriptionId '$targetSub'
+exit `$LASTEXITCODE
+"@
+        $rFail.ExitCode | Should -Not -Be 0
+        $rFail.Output | Should -Match 'AuthorizationFailed'
+    }
 }
