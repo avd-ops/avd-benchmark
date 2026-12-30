@@ -87,7 +87,7 @@ function Get-GuardStopField {
         return [pscustomobject]@{ Found = $false; Value = $null }
     }
     if ($InputObject -is [System.Collections.IDictionary]) {
-        if ($InputObject.Contains($Name)) {
+        if (([System.Collections.IDictionary]$InputObject).Contains($Name)) {
             return [pscustomobject]@{ Found = $true; Value = $InputObject[$Name] }
         }
         return [pscustomobject]@{ Found = $false; Value = $null }
