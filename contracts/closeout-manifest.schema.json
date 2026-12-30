@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assess.avd-ops.dev/schemas/closeout-manifest/v1.json",
+  "title": "closeout-manifest/v1: consolidated sequential sandbox batch closeout manifest",
+  "description": "Strict Draft 2020-12 contract for consolidated sequential sandbox queue-batch closeout manifests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "batchId",
+    "completedAtUtc",
+    "summaryOutcome",
+    "leftoverResourceIds",
+    "reaperArmedUntilUtc",
+    "items"
+  ],
+  "$defs": {
+    "closeoutItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "groupId",
+        "outcome",
+        "exitCode",
+        "spendRunId",
+        "recordRef",
+        "groupActualHours",
+        "estimatedAccruedUsd",
+        "approvedCeilingUsd",
+        "teardownVerified",
+        "redactedArtifactSha256",
+        "resultLine"
+      ],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 999999
+        },
+        "groupId": {
+          "type": "string",
+          "pattern": "^G[0-9]{1,4}$"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed-clean",
+            "skipped-dependency",
+            "skipped-cap",
+            "halted-dirty",
+            "not-run"
+          ]
+        },
+        "exitCode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "spendRunId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"
+        },
+        "recordRef": {
+          "type": "string",
+          "maxLength": 256,
+          "not": {
+            "pattern": "(?:\\?|&|%3[Ff]|%253[Ff]|%26|%2526)(?:[Ss][Ii][Gg]|[Ss][Ee]|[Ss][Vv])(?:=|%3[Dd]|%253[Dd])|://"
+          }
+        },
+        "groupActualHours": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "estimatedAccruedUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "approvedCeilingUsd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "teardownVerified": {
+          "type": "boolean"
+        },
+        "redactedArtifactSha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "resultLine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "pattern": "^[\\x20-\\x5F\\x61-\\x7B\\x7D-\\x7E]{1,240}$",
+          "allOf": [
+            {
+              "not": {
+                "pattern": "\\[[^\\]]*\\]\\([^)]*\\)"
+              }
+            },
+            {
+              "not": {
+                "pattern": "<[ \\t]*/?[ \\t]*(?:[Aa]|[Ii][Mm][Gg]|[Ss][Cc][Rr][Ii][Pp][Tt]|[Ii][Ff][Rr][Aa][Mm][Ee]|[Ss][Vv][Gg]|[Oo][Bb][Jj][Ee][Cc][Tt]|[Ee][Mm][Bb][Ee][Dd]|[Ll][Ii][Nn][Kk]|[Mm][Ee][Tt][Aa]|[Ss][Tt][Yy][Ll][Ee])\\b"
+              }
+            },
+            {
+              "not": {
+                "pattern": "[Hh][Tt][Tt][Pp][Ss]?://"
+              }
+            }
+          ]
+        }
+      },
+      "if": {
+        "required": ["outcome"],
+        "properties": {
+          "outcome": {
+            "const": "passed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "teardownVerified": {
+            "const": true
+          },
+          "spendRunId": {
+            "minLength": 1
+          },
+          "exitCode": {
+            "const": 0
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "schema": {
+      "type": "string",
+      "const": "closeout-manifest/v1"
+    },
+    "batchId": {
+      "type": "string",
+      "pattern": "^b[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$"
+    },
+    "completedAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "summaryOutcome": {
+      "type": "string",
+      "enum": ["all-passed", "partial-clean", "halted-dirty"]
+    },
+    "leftoverResourceIds": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 500,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    },
+    "reaperArmedUntilUtc": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "targetSandbox": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
+    },
+    "guardBackend": {
+      "type": "string",
+      "enum": ["avdbm", "avdlz"]
+    },
+    "exitCode": {
+      "type": "integer",
+      "enum": [0, 2, 3, 4]
+    },
+    "items": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 500,
+      "items": {
+        "$ref": "#/$defs/closeoutItem"
+      }
+    }
+  }
+}

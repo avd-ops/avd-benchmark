@@ -18,6 +18,62 @@
     "expiresAtUtc",
     "nonce"
   ],
+  "$defs": {
+    "batchClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "batchId",
+        "batchHash",
+        "nonce",
+        "claimedAtUtc",
+        "expiresAtUtc",
+        "unclosedGroupIds"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "avd-batch-claim/v1"
+        },
+        "batchId": {
+          "type": "string",
+          "pattern": "^b[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$"
+        },
+        "batchHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32,64}$"
+        },
+        "claimedAtUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expiresAtUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "launchGraceHours": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "unclosedGroupIds": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^G[0-9]{1,4}$"
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "$schema": {
       "type": "string",
@@ -27,9 +83,13 @@
       "type": "string",
       "const": "avd-benchmark-approval/v1"
     },
+    "manifestSchema": {
+      "type": "string",
+      "enum": ["benchmark-batch/v1", "sandbox-queue-batch/v1"]
+    },
     "batchId": {
       "type": "string",
-      "pattern": "^b[0-9]{8}-[0-9]{4}(?:-[a-z0-9._-]{1,24})?$"
+      "pattern": "^b[0-9]{8}-(?:[0-9]{4}(?:-[a-z0-9._-]{1,24})?|[0-9]{6}-[0-9a-f]{4})$"
     },
     "operatorObjectId": {
       "type": "string",
@@ -74,7 +134,10 @@
     },
     "consumedByGroupId": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$"
+      "pattern": "^(?:[a-z0-9][a-z0-9._-]{1,47}|G[0-9]{1,4})$"
+    },
+    "batchClaim": {
+      "$ref": "#/$defs/batchClaim"
     }
   }
 }

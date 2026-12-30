@@ -1538,7 +1538,8 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
     }
 
     It 'Enforces strict ASCII and UTF-8 no BOM across all scripts/runner files and tests/AvdBenchmarkRunner.Tests.ps1' {
-        $psFiles = @(Get-ChildItem -Path $script:RunnerDir -Recurse -File -Include '*.ps1', '*.psm1') + @(Get-Item -LiteralPath $script:SelfTestPath)
+        $queueTestPath = Join-Path $script:RepoRoot 'tests' 'AvdSandboxQueueBatch.Tests.ps1'
+        $psFiles = @(Get-ChildItem -Path $script:RunnerDir -Recurse -File -Include '*.ps1', '*.psm1') + @(Get-Item -LiteralPath $script:SelfTestPath) + @(Get-Item -LiteralPath $queueTestPath)
         $psFiles.Count | Should -BeGreaterOrEqual 11
         foreach ($f in $psFiles) {
             $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
@@ -1551,7 +1552,7 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
 
     It 'Enforces AST validity and Check-PsHelpParity rules on all scripts/runner/*.ps1 and exported AvdBenchmarkRunner.psm1 functions' {
         $runnerScripts = @(Get-ChildItem -Path $script:RunnerDir -Recurse -File -Filter '*.ps1' | Sort-Object FullName)
-        $runnerScripts.Count | Should -Be 9
+        $runnerScripts.Count | Should -Be 12
 
         foreach ($s in $runnerScripts) {
             $tokens = $null
@@ -1581,7 +1582,7 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
             }
         }
 
-        foreach ($modPath in @($script:RunnerModulePath, (Join-Path $script:RunnerDir 'AvdBenchmarkAzureHandlers.psm1'))) {
+        foreach ($modPath in @($script:RunnerModulePath, (Join-Path $script:RunnerDir 'AvdBenchmarkAzureHandlers.psm1'), (Join-Path $script:RunnerDir 'GuardBackendAdapter.psm1'))) {
             $modTokens = $null
             $modErrors = $null
             $modAst = [System.Management.Automation.Language.Parser]::ParseFile($modPath, [ref]$modTokens, [ref]$modErrors)
@@ -1589,7 +1590,12 @@ Describe '13. Portable Toolchain, Help Parity, Encoding & Untouched-File Hygiene
             Import-Module -Name $modPath -Global -Force -ErrorAction Stop
             $modBaseName = [System.IO.Path]::GetFileNameWithoutExtension($modPath)
             $exportedNames = @((Get-Module -Name $modBaseName).ExportedFunctions.Keys)
-            $exportedNames.Count | Should -BeGreaterOrEqual 11
+            if ($modBaseName -in @('AvdBenchmarkRunner', 'AvdBenchmarkAzureHandlers')) {
+                $exportedNames.Count | Should -BeGreaterOrEqual 11
+            }
+            else {
+                $exportedNames.Count | Should -BeGreaterOrEqual 1
+            }
 
             $fnAsts = $modAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
             $fnByName = @{}
