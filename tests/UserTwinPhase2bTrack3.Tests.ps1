@@ -698,7 +698,7 @@ $json = $rep | ConvertTo-Json -Depth 6
         $expectedSize = if ([IntPtr]::Size -eq 8) { 40 } else { 28 }
         ([type]"$uniqueNs.InputSizeHelper")::SizeOfInput() | Should -Be $expectedSize
 
-        $pathEnvMatches = [regex]::Matches($workloadText, '-EnvironmentVariables\s+@\{\s*PATH\s*=\s*"\$twinDir;\$\(\$env:PATH\)"\s*\}')
+        $pathEnvMatches = [regex]::Matches($workloadText, '-EnvironmentVariables\s+@\{\s*SE_OFFLINE\s*=\s*''true'';\s*SE_AVOID_STATS\s*=\s*''true'';\s*PATH\s*=\s*"\$twinDir;\$\(\$env:PATH\)"\s*\}')
         $pathEnvMatches.Count | Should -Be 2
     }
 
@@ -984,5 +984,55 @@ $json = $rep | ConvertTo-Json -Depth 6
         $res.metrics.stepSuccessRatePct | Should -Be 100
         Test-Path -LiteralPath (Join-Path (Join-Path $scrRoot $sessTok) 'win32-probe.dll') -PathType Leaf | Should -BeTrue
         Test-Path -LiteralPath (Join-Path (Join-Path $scrRoot $sessTok) 'win32-probe.ps1') -PathType Leaf | Should -BeTrue
+    }
+
+    It 'guards Win32 probe click fallback with strict hit-test ownership, safe class diagnostics, and concise single-line stderr' {
+        $workloadText = Get-Content -LiteralPath $script:WorkloadScript -Raw
+        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\n\s*Add-Type")
+        $csMatch.Success | Should -BeTrue
+        $probeCs = $csMatch.Groups[1].Value
+
+        $probeCs | Should -Match 'WindowFromPoint'
+        $probeCs | Should -Match 'hit == hwnd && hitPid == curPid'
+        $probeCs | Should -Match 'if \(hitMatch\)'
+        $probeCs | Should -Match 'GetSafeWindowClass'
+        $probeCs | Should -Not -Match 'GetWindowText'
+
+        $psMatch = [regex]::Match($workloadText, "(?s)\`$probeScriptContent\s*=\s*@'\r?\n(.*?)\r?\n'@")
+        $psMatch.Success | Should -BeTrue
+        $probeScript = $psMatch.Groups[1].Value
+        $probeScript | Should -Match '\$ProgressPreference\s*=\s*''SilentlyContinue'''
+        $probeScript | Should -Match 'WIN32_PROBE_ERR:'
+
+        $tmpScript = Join-Path $TestDrive 'win32-probe-err-test.ps1'
+        [System.IO.File]::WriteAllText($tmpScript, $probeScript, [System.Text.UTF8Encoding]::new($false))
+        $pwshExe = (Get-Process -Id $PID).Path
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $pwshExe
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        [void]$psi.ArgumentList.Add('-NoLogo')
+        [void]$psi.ArgumentList.Add('-NoProfile')
+        [void]$psi.ArgumentList.Add('-NonInteractive')
+        [void]$psi.ArgumentList.Add('-File')
+        [void]$psi.ArgumentList.Add($tmpScript)
+        [void]$psi.ArgumentList.Add('-DllPath')
+        [void]$psi.ArgumentList.Add((Join-Path $TestDrive 'does-not-exist.dll'))
+        [void]$psi.ArgumentList.Add('-Text')
+        [void]$psi.ArgumentList.Add("bad`ntext")
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $errText = $proc.StandardError.ReadToEnd().Trim()
+            $null = $proc.StandardOutput.ReadToEnd()
+            [void]$proc.WaitForExit(10000)
+            $proc.ExitCode | Should -Be 1
+            $errText | Should -Match '^WIN32_PROBE_ERR: '
+            $errText | Should -Not -Match '[\r\n]'
+            $errText | Should -Not -Match 'ParentContainsErrorRecordException'
+        } finally {
+            $proc.Dispose()
+        }
     }
 }
