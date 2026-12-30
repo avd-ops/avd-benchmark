@@ -539,12 +539,16 @@ function Invoke-TwinWin32InputProbe {
         $probeCs = '
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace AvdBenchmark {
     public static class TwinWin32Probe {
         private const uint KEYEVENTF_UNICODE = 0x0004;
         private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const int INPUT_MOUSE = 0;
         private const int INPUT_KEYBOARD = 1;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
         private const int SW_SHOW = 5;
         private const uint WS_EX_TOPMOST = 0x00000008;
         private const uint SWP_NOMOVE = 0x0002;
@@ -552,6 +556,20 @@ namespace AvdBenchmark {
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint PM_REMOVE = 0x0001;
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MOUSEINPUT {
@@ -661,6 +679,24 @@ namespace AvdBenchmark {
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT Point);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
@@ -688,6 +724,36 @@ namespace AvdBenchmark {
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
 
+        private static string GetSafeWindowClass(IntPtr hWnd) {
+            if (hWnd == IntPtr.Zero) return "none";
+            var sb = new StringBuilder(128);
+            int len = GetClassNameW(hWnd, sb, sb.Capacity);
+            if (len <= 0) return "none";
+            var safe = new StringBuilder(48);
+            for (int i = 0; i < sb.Length && safe.Length < 48; i++) {
+                char c = sb[i];
+                int code = (int)c;
+                bool ok = (code >= 65 && code <= 90)
+                    || (code >= 97 && code <= 122)
+                    || (code >= 48 && code <= 57)
+                    || code == 95 || code == 46 || code == 58 || code == 45;
+                if (ok) safe.Append(c);
+            }
+            return (safe.Length > 0) ? safe.ToString() : "none";
+        }
+
+        private static void PumpMessages(IntPtr hwnd, int rounds, int sleepMs) {
+            MSG msg;
+            for (int p = 0; p < rounds; p++) {
+                while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+                if (GetForegroundWindow() == hwnd) break;
+                if (sleepMs > 0) System.Threading.Thread.Sleep(sleepMs);
+            }
+        }
+
         public static int RunProbe(string text) {
             _wndProc = (h, m, w, l) => DefWindowProcW(h, m, w, l);
             string clsName = "AvdBmProbe_" + GetCurrentProcessId();
@@ -699,7 +765,14 @@ namespace AvdBenchmark {
             };
             RegisterClassExW(ref wc);
             IntPtr hwnd = CreateWindowExW(WS_EX_TOPMOST, clsName, "AvdBmWin32Probe", 0x10CF0000, 10, 10, 200, 100, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
-            if (hwnd == IntPtr.Zero) throw new InvalidOperationException("CreateWindowExW failed.");
+            if (hwnd == IntPtr.Zero) {
+                throw new InvalidOperationException("CreateWindowExW failed (win32Err=" + Marshal.GetLastWin32Error() + ").");
+            }
+            bool attachOk = false;
+            bool hitMatch = false;
+            bool clicked = false;
+            string hitClass = "none";
+            uint curPid = GetCurrentProcessId();
             try {
                 // STARTF_USESHOWWINDOW (SW_HIDE) from Invoke-AvdUserTwinWatchdog overrides the first ShowWindow call per Win32 spec.
                 ShowWindow(hwnd, SW_SHOW);
@@ -717,6 +790,7 @@ namespace AvdBenchmark {
                     bool attached = false;
                     if (fgTid != 0 && fgTid != curTid) {
                         attached = AttachThreadInput(curTid, fgTid, true);
+                        attachOk = attached;
                     }
                     try {
                         SwitchToThisWindow(hwnd, true);
@@ -731,23 +805,63 @@ namespace AvdBenchmark {
                         }
                     }
                 }
-                MSG msg;
-                for (int p = 0; p < 25; p++) {
-                    while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
-                        TranslateMessage(ref msg);
-                        DispatchMessageW(ref msg);
+                PumpMessages(hwnd, 25, 20);
+                if (GetForegroundWindow() != hwnd) {
+                    int[][] positions = new int[][] { new int[] { 10, 10 }, new int[] { 260, 260 } };
+                    foreach (int[] pos in positions) {
+                        SetWindowPos(hwnd, HWND_TOPMOST, pos[0], pos[1], 200, 100, SWP_SHOWWINDOW);
+                        PumpMessages(hwnd, 5, 15);
+                        RECT rc;
+                        if (!GetWindowRect(hwnd, out rc)) continue;
+                        int cx = (rc.Left + rc.Right) / 2;
+                        int cy = (rc.Top + rc.Bottom) / 2;
+                        POINT oldPt;
+                        bool haveOldPt = GetCursorPos(out oldPt);
+                        try {
+                            SetCursorPos(cx, cy);
+                            POINT curPt;
+                            if (!GetCursorPos(out curPt)) continue;
+                            IntPtr hit = WindowFromPoint(curPt);
+                            uint hitPid = 0;
+                            if (hit != IntPtr.Zero) {
+                                GetWindowThreadProcessId(hit, out hitPid);
+                            }
+                            hitClass = GetSafeWindowClass(hit);
+                            hitMatch = (hit == hwnd && hitPid == curPid);
+                            if (hitMatch) {
+                                var mouseInputs = new INPUT[2];
+                                mouseInputs[0].type = INPUT_MOUSE;
+                                mouseInputs[0].u.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                                mouseInputs[1].type = INPUT_MOUSE;
+                                mouseInputs[1].u.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                                uint mouseSent = SendInput(2, mouseInputs, Marshal.SizeOf(typeof(INPUT)));
+                                clicked = (mouseSent == 2);
+                                PumpMessages(hwnd, 25, 20);
+                            }
+                        } finally {
+                            if (haveOldPt) {
+                                SetCursorPos(oldPt.X, oldPt.Y);
+                            }
+                        }
+                        if (GetForegroundWindow() == hwnd) break;
                     }
-                    if (GetForegroundWindow() == hwnd) break;
-                    System.Threading.Thread.Sleep(20);
                 }
                 IntPtr fg = GetForegroundWindow();
                 uint fgPid = 0;
                 if (fg != IntPtr.Zero) {
                     GetWindowThreadProcessId(fg, out fgPid);
                 }
-                uint curPid = GetCurrentProcessId();
                 if (fg != hwnd || fgPid != curPid) {
-                    throw new InvalidOperationException("Refusing SendInput: owned probe window is not foreground (fg=" + fg + ", fgPid=" + fgPid + ", curPid=" + curPid + ").");
+                    throw new InvalidOperationException(
+                        "Refusing SendInput: owned probe window is not foreground (fg=" + fg
+                        + ", fgPid=" + fgPid
+                        + ", curPid=" + curPid
+                        + ", fgClass=" + GetSafeWindowClass(fg)
+                        + ", attachOk=" + attachOk
+                        + ", hitMatch=" + hitMatch
+                        + ", hitClass=" + hitClass
+                        + ", clicked=" + clicked
+                        + ").");
                 }
                 int sent = 0;
                 foreach (char ch in text) {
@@ -765,6 +879,7 @@ namespace AvdBenchmark {
                     }
                     sent++;
                 }
+                MSG msg;
                 for (int p = 0; p < 5; p++) {
                     while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
                         TranslateMessage(ref msg);
@@ -788,13 +903,24 @@ namespace AvdBenchmark {
 param([string]$DllPath, [string]$Text = 'avdbm')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-foreach ($ch in $Text.ToCharArray()) {
-    $c = [int]$ch
-    if ($c -lt 0x20 -or $c -gt 0x7E) { throw 'Only inert printable ASCII allowed.' }
+$ProgressPreference = 'SilentlyContinue'
+try {
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if ($c -lt 0x20 -or $c -gt 0x7E) { throw 'Only inert printable ASCII allowed.' }
+    }
+    Add-Type -Path $DllPath
+    $sentCount = [AvdBenchmark.TwinWin32Probe]::RunProbe($Text)
+    Write-Output "WIN32_PROBE_OK:$sentCount"
+} catch {
+    $ex = $_.Exception
+    while ($null -ne $ex.InnerException) {
+        $ex = $ex.InnerException
+    }
+    $msg = ([string]$ex.Message) -replace '[\r\n]+', ' '
+    [Console]::Error.WriteLine("WIN32_PROBE_ERR: $msg")
+    exit 1
 }
-Add-Type -Path $DllPath
-$sentCount = [AvdBenchmark.TwinWin32Probe]::RunProbe($Text)
-Write-Output "WIN32_PROBE_OK:$sentCount"
 '@
         [System.IO.File]::WriteAllText($probeScriptPath, $probeScriptContent, [System.Text.UTF8Encoding]::new($false))
     }
@@ -817,7 +943,8 @@ Write-Output "WIN32_PROBE_OK:$sentCount"
             $null = [AvdBenchmark.TwinDesktopGuard]::AllowAnyForeground()
             continue
         }
-        throw "Win32 input probe failed (ExitCode=$($probeRes.ExitCode), TimedOut=$($probeRes.TimedOut)): $($probeRes.Stderr)"
+        $errSummary = ([string]$probeRes.Stderr).Trim()
+        throw "Win32 input probe failed (ExitCode=$($probeRes.ExitCode), TimedOut=$($probeRes.TimedOut)): $errSummary"
     }
 }
 
@@ -1130,7 +1257,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
                     -ArgumentList $argList `
                     -TimeoutSeconds $StepTimeoutSec `
                     -WorkingDirectory $paths.HarnessDir `
-                    -EnvironmentVariables @{ PATH = "$twinDir;$($env:PATH)" }
+                    -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true'; PATH = "$twinDir;$($env:PATH)" }
             }
 
             if ($EnableWin32InputProbe) {
@@ -1235,7 +1362,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
                 -TimeoutSeconds $RunDurationSec `
                 -WorkingDirectory $paths.HarnessDir `
                 -StopFilePath $paths.StopFilePath `
-                -EnvironmentVariables @{ PATH = "$twinDir;$($env:PATH)" }
+                -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true'; PATH = "$twinDir;$($env:PATH)" }
         }
 
         if ($EnableWin32InputProbe) {
