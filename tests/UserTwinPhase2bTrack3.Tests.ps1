@@ -714,4 +714,123 @@ $json = $rep | ConvertTo-Json -Depth 6
         $showMatches = [regex]::Matches($beforeFg, 'ShowWindow\(hwnd,\s*SW_SHOW\);')
         $showMatches.Count | Should -BeGreaterOrEqual 2
     }
+
+    It 'fails closed in Session 1 Start preflight when ghosts.exe exits 0 with empty results or HandlerCrashed stderr' {
+        $cscPath = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path -LiteralPath $cscPath -PathType Leaf)) {
+            Set-ItResult -Skipped -Because 'csc.exe is required to compile stub ghosts.exe on Windows'
+            return
+        }
+
+        $instEmpty = Join-Path $TestDrive 'pf-empty-inst'
+        New-Item -ItemType Directory -Path (Join-Path $instEmpty 'scripts\twin'), (Join-Path $instEmpty 'twin') -Force | Out-Null
+        Copy-Item -LiteralPath $script:TwinModule -Destination (Join-Path $instEmpty 'scripts\twin\AvdUserTwin.psm1') -Force
+        $csEmpty = Join-Path $TestDrive 'stub_empty.cs'
+        $exeEmpty = Join-Path $instEmpty 'twin\ghosts.exe'
+        Set-Content -LiteralPath $csEmpty -Value 'class P { static int Main() { System.Console.WriteLine("{\"handler\":\"BrowserEdge\",\"success\":true,\"results\":[]}"); return 0; } }' -Encoding ascii
+        & $cscPath /nologo /target:exe "/out:$exeEmpty" $csEmpty | Out-Null
+        $LASTEXITCODE | Should -Be 0
+
+        {
+            & $script:Session1Script `
+                -Action Start `
+                -BatchId 'b-pf-empty' `
+                -InstallRoot $instEmpty `
+                -SessionValidator { param($u) return @{ SessionId = 2; InputDesktopName = 'Default'; Username = $u } } `
+                -TaskOperator { param($op, $spec) }
+        } | Should -Throw '*empty results array*'
+
+        $instCrash = Join-Path $TestDrive 'pf-crash-inst'
+        New-Item -ItemType Directory -Path (Join-Path $instCrash 'scripts\twin'), (Join-Path $instCrash 'twin') -Force | Out-Null
+        Copy-Item -LiteralPath $script:TwinModule -Destination (Join-Path $instCrash 'scripts\twin\AvdUserTwin.psm1') -Force
+        $csCrash = Join-Path $TestDrive 'stub_crash.cs'
+        $exeCrash = Join-Path $instCrash 'twin\ghosts.exe'
+        Set-Content -LiteralPath $csCrash -Value 'class P { static int Main() { System.Console.WriteLine("{\"handler\":\"BrowserEdge\",\"success\":true,\"results\":[{\"Command\":\"browse\"}]}"); System.Console.Error.WriteLine("{\"Handler\":\"BrowserEdge\",\"Code\":\"HandlerCrashed\",\"Message\":\"Edge could not start\"}"); return 0; } }' -Encoding ascii
+        & $cscPath /nologo /target:exe "/out:$exeCrash" $csCrash | Out-Null
+        $LASTEXITCODE | Should -Be 0
+
+        {
+            & $script:Session1Script `
+                -Action Start `
+                -BatchId 'b-pf-crash' `
+                -InstallRoot $instCrash `
+                -SessionValidator { param($u) return @{ SessionId = 2; InputDesktopName = 'Default'; Username = $u } } `
+                -TaskOperator { param($op, $spec) }
+        } | Should -Throw '*HandlerCrashed*'
+    }
+
+    It 'dispatches Session 0 BrowserEdge preflight via interactive limited Session 1 scheduled task with <60s timeout and finally cleanup' {
+        $sess1Text = Get-Content -LiteralPath $script:Session1Script -Raw
+        $sess1Text | Should -Match 'AvdBm-UserTwin-Preflight-\$BatchId'
+        $sess1Text | Should -Match '-LogonType Interactive -RunLevel Limited'
+        $sess1Text | Should -Match '-TimeoutSeconds 45'
+        $sess1Text | Should -Not -Match '-TimeoutSeconds 60'
+        $sess1Text | Should -Match "Read-UntrustedUserFileSafe -Path \`$preOutPath -Label 'PreflightResultJson'"
+        $sess1Text | Should -Match 'Assert-BrowserPreflightResultValid -WdRes \$wdRes -RequireSession1'
+        $sess1Text | Should -Match 'Unregister-ScheduledTask -TaskName \$preTaskName'
+    }
+
+    It 'marks BrowserEdge OneShot step failed when exit code is 0 with empty results or HandlerCrashed stderr' {
+        $tlPath = Join-Path $TestDrive 'edge-only-tl.json'
+        $tlObj = @{
+            schema                = 'avd-user-twin-timeline/v1'
+            persona               = 'medium'
+            buildProfile          = 'mit-only'
+            requiresEphemeralTwin = $true
+            fslogixSoakEnabled    = $false
+            workingHours          = @{ start = '08:00'; end = '17:00'; ignoredInOneShotMode = $true }
+            cadence               = @{ minIntervalSec = 10; maxIntervalSec = 20; jitterPct = 10 }
+            handlers              = @(
+                @{
+                    handler                  = 'BrowserEdge'
+                    weightPct                = 100
+                    requiresBrowserPreflight = $true
+                    commands                 = @('browse')
+                    mockUrls                 = @('https://mock.internal.example.com/')
+                }
+            )
+        }
+        Set-Content -LiteralPath $tlPath -Value ($tlObj | ConvertTo-Json -Depth 6) -Encoding ascii
+
+        $mockPerf = {
+            return @(
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = 20.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 20.0 }
+            )
+        }
+
+        $emptyStep = {
+            param($a, $b, $c, $d, $e)
+            [pscustomobject]@{ ExitCode = 0; TimedOut = $false; DurationMs = 50.0; Stdout = '{"handler":"BrowserEdge","success":true,"results":[]}'; Stderr = '' }
+        }
+        $mEmpty = & $script:WorkloadScript `
+            -Persona 'medium' `
+            -TimelinePath $tlPath `
+            -AllowBrowserHandlers `
+            -BrowserPreflightPassed `
+            -StepCount 1 `
+            -ScratchRoot (Join-Path $TestDrive 'edge-empty-scr') `
+            -OutputPath (Join-Path $TestDrive 'edge-empty.json') `
+            -StepExecutor $emptyStep `
+            -PerfMonSampler $mockPerf `
+            -CleanupScratch
+        $mEmpty.metrics.stepSuccessRatePct | Should -Be 0
+
+        $crashStep = {
+            param($a, $b, $c, $d, $e)
+            [pscustomobject]@{ ExitCode = 0; TimedOut = $false; DurationMs = 50.0; Stdout = '{"handler":"BrowserEdge","success":true,"results":[{"Command":"browse"}]}'; Stderr = '{"Handler":"BrowserEdge","Code":"HandlerCrashed","Message":"crashed"}' }
+        }
+        $mCrash = & $script:WorkloadScript `
+            -Persona 'medium' `
+            -TimelinePath $tlPath `
+            -AllowBrowserHandlers `
+            -BrowserPreflightPassed `
+            -StepCount 1 `
+            -ScratchRoot (Join-Path $TestDrive 'edge-crash-scr') `
+            -OutputPath (Join-Path $TestDrive 'edge-crash.json') `
+            -StepExecutor $crashStep `
+            -PerfMonSampler $mockPerf `
+            -CleanupScratch
+        $mCrash.metrics.stepSuccessRatePct | Should -Be 0
+    }
 }
