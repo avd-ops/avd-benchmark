@@ -1026,7 +1026,7 @@ foreach ($k in $rawP.Keys) {
         $bound[$k] = [bool]$v
     }
     elseif ($k -eq 'ApproveEstimate') {
-        $bound[$k] = [decimal]$v
+        $bound[$k] = [Math]::Round([decimal]::Parse([System.Convert]::ToString($v, [System.Globalization.CultureInfo]::InvariantCulture), [System.Globalization.CultureInfo]::InvariantCulture), 2, [System.MidpointRounding]::AwayFromZero)
     }
     else {
         $bound[$k] = $v

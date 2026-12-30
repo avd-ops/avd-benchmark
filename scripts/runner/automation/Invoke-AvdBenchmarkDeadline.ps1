@@ -875,6 +875,7 @@ if ($isLiveAzureMode -and -not $hasPreRunSnapshot) {
 
 $rgIdPattern = '^/subscriptions/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/resourceGroups/([A-Za-z0-9._()-]{1,90})$'
 $parsedRgs = [System.Collections.Generic.List[object]]::new()
+$alreadyAbsentRgs = [System.Collections.Generic.List[string]]::new()
 $seenRgIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
 foreach ($rgId in $allCandidateRgIds) {
@@ -931,7 +932,32 @@ foreach ($rgId in $allCandidateRgIds) {
         }
     } elseif ($isLiveAzureMode) {
         Set-AzContext -SubscriptionId $subId -ErrorAction Stop | Out-Null
-        $rgObj = Get-AzResourceGroup -Name $rgName -ErrorAction Stop
+        $rgObj = $null
+        try {
+            $rgObj = Get-AzResourceGroup -Name $rgName -ErrorAction Stop
+        } catch {
+            $statusCode = $null
+            $respProp = $_.Exception.PSObject.Properties['Response']
+            if ($null -ne $respProp -and $null -ne $respProp.Value) {
+                $scProp = $respProp.Value.PSObject.Properties['StatusCode']
+                if ($null -ne $scProp -and $null -ne $scProp.Value) {
+                    $statusCode = [int]$scProp.Value
+                }
+            }
+            if ($statusCode -eq 404 -or $_.Exception.Message -imatch 'ResourceGroupNotFound|Provided resource group does not exist') {
+                if ($seenRgIds.Add($rgId)) {
+                    $alreadyAbsentRgs.Add($rgId)
+                }
+                continue
+            }
+            throw
+        }
+        if ($null -eq $rgObj) {
+            if ($seenRgIds.Add($rgId)) {
+                $alreadyAbsentRgs.Add($rgId)
+            }
+            continue
+        }
         $tags = $rgObj.Tags
         $hasOwnershipTag = ($null -ne $tags -and (
             ($tags.ContainsKey('avdops-batch-id') -and $tags['avdops-batch-id'] -ceq $BatchId) -or
@@ -1203,9 +1229,10 @@ if (-not $keepCopyVerified) {
         computeDeallocated      = $true
         keepCopyVerified        = $false
         redactedArtifactSha256  = $null
-        preservedResourceGroups = @($preservedRgs)
-        deletedResourceGroups   = @()
-        standingDiskBurnAlert   = $true
+        preservedResourceGroups     = @($preservedRgs)
+        deletedResourceGroups       = @()
+        alreadyAbsentResourceGroups = @($alreadyAbsentRgs)
+        standingDiskBurnAlert       = $true
         operatorActionRequired  = $true
         reason                  = $exportFailureReason
         timestampUtc            = [DateTimeOffset]::UtcNow.ToString('o')
@@ -1384,9 +1411,10 @@ try {
         computeDeallocated      = $true
         keepCopyVerified        = $true
         redactedArtifactSha256  = $redactedArtifactSha256
-        preservedResourceGroups = @($preservedRgs)
-        deletedResourceGroups   = @($deletedRgs)
-        completedSteps          = @($progressState['completedSteps'])
+        preservedResourceGroups     = @($preservedRgs)
+        deletedResourceGroups       = @($deletedRgs)
+        alreadyAbsentResourceGroups = @($alreadyAbsentRgs)
+        completedSteps              = @($progressState['completedSteps'])
         standingDiskBurnAlert   = $false
         operatorActionRequired  = $false
         timestampUtc            = [DateTimeOffset]::UtcNow.ToString('o')
