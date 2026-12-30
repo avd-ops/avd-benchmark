@@ -489,7 +489,7 @@ function makeSampleQueueBatch(surface = 'ci-unattended') {
   const batch = {
     schema: 'sandbox-queue-batch/v1',
     batchId: 'b20261230-190000-ab12',
-    targetSandbox: 'avd-sandbox-01',
+    targetSandbox: 'contoso-sandbox-01',
     executionSurface: surface,
     guardBackend: isCi ? 'avdbm' : 'avdlz',
     cloudProfile: 'commercial',

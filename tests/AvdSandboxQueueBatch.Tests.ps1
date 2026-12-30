@@ -124,7 +124,7 @@ BeforeAll {
     function script:New-SyntheticQueueBatch {
         param(
             [string]$BatchId = 'b20261230-190000-ab12',
-            [string]$TargetSandbox = 'avd-sandbox-01',
+            [string]$TargetSandbox = 'contoso-sandbox-01',
             [ValidateSet('local', 'ci-unattended')][string]$ExecutionSurface = 'ci-unattended',
             [ValidateSet('avdbm', 'avdlz')][string]$GuardBackend = 'avdbm',
             [string]$CloudProfile = 'commercial',
@@ -403,7 +403,7 @@ Describe '1. Wave 1b Draft 2020-12 Contracts & Positive/Negative Schema Vectors'
             summaryOutcome      = 'partial-clean'
             leftoverResourceIds = @()
             reaperArmedUntilUtc = $null
-            targetSandbox       = 'avd-sandbox-01'
+            targetSandbox       = 'contoso-sandbox-01'
             guardBackend        = 'avdbm'
             exitCode            = 4
             items               = @(
@@ -558,13 +558,13 @@ Describe '2. GuardBackendAdapter.psm1 (avdbm vs avdlz, Parity, Reaper & Cutover)
         $cleanAvdbm = { param($c) return @{ proven = $true; openRunCount = 0 } }
         $cleanAvdlz = { param($c) return @{ proven = $true; openRunCount = 0 } }
 
-        $res = Assert-GuardBackendZeroOpenRuns -TargetSandbox 'avd-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm -AvdlzOpenRunsChecker $cleanAvdlz
+        $res = Assert-GuardBackendZeroOpenRuns -TargetSandbox 'contoso-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm -AvdlzOpenRunsChecker $cleanAvdlz
         $res.ZeroOpenRuns | Should -BeTrue
         $res.CheckedBackends | Should -Be @('avdbm', 'avdlz')
 
-        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'avd-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm } | Should -Throw '*Cannot prove zero open runs*'
-        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'avd-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm -AvdlzOpenRunsChecker { param($c) return @{ openRunCount = 1 } } } | Should -Throw '*open run*'
-        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'avd-sandbox-01' -GuardBackend 'avdlz' -AvdbmOpenRunsChecker { param($c) return @{ openRuns = @(@{ targetSandbox = 'avd-sandbox-01'; status = 'preserving' }) } } -AvdlzOpenRunsChecker $cleanAvdlz } | Should -Throw '*open*'
+        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'contoso-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm } | Should -Throw '*Cannot prove zero open runs*'
+        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'contoso-sandbox-01' -GuardBackend 'avdbm' -AvdbmOpenRunsChecker $cleanAvdbm -AvdlzOpenRunsChecker { param($c) return @{ openRunCount = 1 } } } | Should -Throw '*open run*'
+        { Assert-GuardBackendZeroOpenRuns -TargetSandbox 'contoso-sandbox-01' -GuardBackend 'avdlz' -AvdbmOpenRunsChecker { param($c) return @{ openRuns = @(@{ targetSandbox = 'contoso-sandbox-01'; status = 'preserving' }) } } -AvdlzOpenRunsChecker $cleanAvdlz } | Should -Throw '*open*'
     }
 
     It 'Enforces immutable ARM RG IDs on ArmReaper/CleanClose, checks ReaperMutex, and evaluates G1/G2/G4/G5/G7 cutover readiness' {
@@ -643,23 +643,23 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
         Write-QueueRunFile -Directory $qDir -RunItem (New-SyntheticSandboxRun -Number 1 -SequentialMode 'auto') | Out-Null
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'ci-unattended' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out1.json')
+            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'ci-unattended' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out1.json')
         } | Should -Throw
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdlz' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out2.json')
+            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdlz' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out2.json')
         } | Should -Throw '*blocked*'
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -IncludeInteractive -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out3.json')
+            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -IncludeInteractive -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out3.json')
         } | Should -Throw
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -IncludeSoak -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out4.json')
+            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -IncludeSoak -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -ContainerImageDigest $script:SampleImageDigest -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out4.json')
         } | Should -Throw
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out5.json')
+            & $script:NewQueueScript -QueueItemsPath $qDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'ci-unattended' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'out5.json')
         } | Should -Throw '*ContainerImageDigest*'
     }
 
@@ -681,7 +681,7 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
         $outJson = Join-Path $dir 'batch.json'
         $m = & $script:NewQueueScript `
             -QueueItemsPath $qDir `
-            -TargetSandbox 'avd-sandbox-01' `
+            -TargetSandbox 'contoso-sandbox-01' `
             -ExecutionSurface 'ci-unattended' `
             -GuardBackend 'avdbm' `
             -CloudProfile 'commercial' `
@@ -716,7 +716,7 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
         New-Item -ItemType Directory -Path $qLocDir -Force | Out-Null
         Write-QueueRunFile -Directory $qLocDir -RunItem (New-SyntheticSandboxRun -Number 20 -DeploymentKey 'k-loc' -SequentialMode 'interactive' -EstimatedHours 2.0 -HourlyRateUsd 1.0 -FixedCostUsd 0.50 -OverrunUsd 0.25 -RunnerMaxUsd $null) | Out-Null
         $mLoc = & $script:NewQueueScript `
-            -QueueItemsPath $qLocDir -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' `
+            -QueueItemsPath $qLocDir -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' `
             -IncludeInteractive -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid `
             -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') `
             -RunCapUsd 50 -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'batch-local.json') -PassThru
@@ -741,24 +741,24 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
         Write-QueueRunFile -Directory $qCycle -RunItem (New-SyntheticSandboxRun -Number 2 -DeploymentKey 'g-two' -DependsOn @(1)) | Out-Null
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qCycle -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'cycle.json')
+            & $script:NewQueueScript -QueueItemsPath $qCycle -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'cycle.json')
         } | Should -Throw '*cycle*'
 
         Write-QueueRunFile -Directory $qPr -RunItem (New-SyntheticSandboxRun -Number 5 -DeploymentKey 'g-pr' -DependsOn @('avd-ops/avd-benchmark#99')) | Out-Null
         {
-            & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-nocheck.json')
+            & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-nocheck.json')
         } | Should -Throw '*PrStatusChecker*'
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('other-owner') -PrStatusChecker { return @{ merged = $true } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-owner.json')
+            & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('other-owner') -PrStatusChecker { return @{ merged = $true } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-owner.json')
         } | Should -Throw '*AllowedRepoOwners*'
 
         # Unmerged PR excludes group with unmerged-pr-dependency; -Items cannot force-bypass unmerged PR or unmet dependsOn
-        $mPr = & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -PrStatusChecker { return @{ merged = $false } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-unmerged.json') -PassThru
+        $mPr = & $script:NewQueueScript -QueueItemsPath $qPr -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -PrStatusChecker { return @{ merged = $false } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-unmerged.json') -PassThru
         ($mPr.excludedGroups | Where-Object { $_.deploymentKey -eq 'g-pr' }).reasons | Should -Contain 'unmerged-pr-dependency'
 
         {
-            & $script:NewQueueScript -QueueItemsPath $qPr -Items @(5) -TargetSandbox 'avd-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -PrStatusChecker { return @{ merged = $false } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-bypass.json')
+            & $script:NewQueueScript -QueueItemsPath $qPr -Items @(5) -TargetSandbox 'contoso-sandbox-01' -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -PrStatusChecker { return @{ merged = $false } } -MonthlyCapUsd 100 -SnapshotPath $script:SnapshotPath -OutputPath (Join-Path $dir 'pr-bypass.json')
         } | Should -Throw
     }
 
@@ -781,7 +781,7 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
         $m = & $script:NewQueueScript `
             -QueueItemsPath $qDir `
             -DoneItemsPath $doneDir `
-            -TargetSandbox 'avd-sandbox-01' `
+            -TargetSandbox 'contoso-sandbox-01' `
             -ExecutionSurface 'local' `
             -GuardBackend 'avdbm' `
             -CloudProfile 'commercial' `
@@ -807,7 +807,7 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
 
         # MaxGroups = 1 packs only first group and excludes others with exceeds-max-groups / excluded-dependency
         $mMax = & $script:NewQueueScript `
-            -QueueItemsPath $qDir -DoneItemsPath $doneDir -TargetSandbox 'avd-sandbox-01' `
+            -QueueItemsPath $qDir -DoneItemsPath $doneDir -TargetSandbox 'contoso-sandbox-01' `
             -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' `
             -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid `
             -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -RunCapUsd 10 -MonthlyCapUsd 50 `
@@ -817,7 +817,7 @@ Describe '4. New-AvdSandboxQueueBatch.ps1 Planning, Lattice, Caps, Pricing & DAG
 
         # Exhausted monthly cap (monthlyRemainingUsd == 0) with omitted -SessionCapUsd emits schema-valid empty orderedGroups
         $mZero = & $script:NewQueueScript `
-            -QueueItemsPath $qDir -DoneItemsPath $doneDir -TargetSandbox 'avd-sandbox-01' `
+            -QueueItemsPath $qDir -DoneItemsPath $doneDir -TargetSandbox 'contoso-sandbox-01' `
             -ExecutionSurface 'local' -GuardBackend 'avdbm' -CloudProfile 'commercial' `
             -TenantId $script:TenantGuid -GuardSubscriptionId $script:GuardSubGuid -TargetSubscriptionId $script:TargetSubGuid `
             -RunnerCommit $script:SampleCommit -AllowedRepoOwners @('avd-ops') -RunCapUsd 10 -MonthlyCapUsd 50 `
