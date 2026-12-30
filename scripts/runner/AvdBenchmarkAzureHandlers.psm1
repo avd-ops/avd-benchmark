@@ -144,6 +144,65 @@ function Get-AvdAccessTokenInternal {
     throw "Failed to acquire Entra OAuth token for resource '$ResourceUrl' (fail-closed)."
 }
 
+function Resolve-AvdArmRequestPathInternal {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowNull()]$Context = $null
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw 'ARM request path cannot be empty (fail-closed).'
+    }
+    if ($Path.StartsWith('/')) {
+        return $Path
+    }
+    if ($Path -match '^[a-zA-Z][a-zA-Z0-9+\-.]*://') {
+        [System.Uri]$parsedUri = $null
+        if (-not [System.Uri]::TryCreate($Path, [System.UriKind]::Absolute, [ref]$parsedUri)) {
+            throw "ARM request URI '$Path' is invalid (fail-closed)."
+        }
+        if ($parsedUri.Scheme -cne 'https') {
+            throw "ARM request URI '$Path' must use HTTPS (fail-closed)."
+        }
+
+        $expectedBase = $null
+        if ($null -ne $Context) {
+            $ctxEnv = Get-AvdHandlerFieldInternal -InputObject $Context -Name 'Environment' $null
+            if ($null -ne $ctxEnv) {
+                $expectedBase = [string](Get-AvdHandlerFieldInternal -InputObject $ctxEnv -Name 'ResourceManagerUrl' '')
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($expectedBase)) {
+            $getCtxCmd = Get-Command -Name 'Get-AzContext' -ErrorAction SilentlyContinue
+            if ($null -ne $getCtxCmd) {
+                $activeCtx = & $getCtxCmd -ErrorAction SilentlyContinue
+                if ($null -ne $activeCtx -and $null -ne $activeCtx.Environment) {
+                    $expectedBase = [string]$activeCtx.Environment.ResourceManagerUrl
+                }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($expectedBase)) {
+            throw "ARM request URI '$Path' cannot be validated without ResourceManagerUrl in Azure context (fail-closed)."
+        }
+
+        [System.Uri]$expectedUri = $null
+        if (-not [System.Uri]::TryCreate($expectedBase, [System.UriKind]::Absolute, [ref]$expectedUri)) {
+            throw "Expected ARM ResourceManagerUrl '$expectedBase' is invalid (fail-closed)."
+        }
+        if ($parsedUri.Host -ine $expectedUri.Host -or $parsedUri.Port -ne $expectedUri.Port) {
+            throw "ARM request URI host '$($parsedUri.Host):$($parsedUri.Port)' does not match expected ARM host '$($expectedUri.Host):$($expectedUri.Port)' (fail-closed)."
+        }
+
+        $rel = $parsedUri.GetComponents([System.UriComponents]::PathAndQuery, [System.UriFormat]::UriEscaped)
+        if (-not $rel.StartsWith('/')) {
+            $rel = '/' + $rel
+        }
+        return $rel
+    }
+
+    return "/$($Path.TrimStart('/'))"
+}
+
 function Invoke-AvdArmRequestInternal {
     param(
         [Parameter(Mandatory)][ValidateSet('GET', 'POST', 'PUT', 'PATCH', 'DELETE')][string]$Method,
@@ -153,10 +212,12 @@ function Invoke-AvdArmRequestInternal {
         [AllowNull()][scriptblock]$ArmInvoker = $null
     )
 
+    $resolvedPath = Resolve-AvdArmRequestPathInternal -Path $Path -Context $Context
+
     if ($null -ne $ArmInvoker) {
         return (& $ArmInvoker ([ordered]@{
             Method  = $Method
-            Path    = $Path
+            Path    = $resolvedPath
             Payload = $Payload
         }))
     }
@@ -168,7 +229,7 @@ function Invoke-AvdArmRequestInternal {
 
     $restArgs = @{
         Method      = $Method
-        Path        = $Path
+        Path        = $resolvedPath
         ErrorAction = 'Stop'
     }
     if ($null -ne $Context -and $Context.GetType().FullName -like '*AzureContext*') {
@@ -181,7 +242,7 @@ function Invoke-AvdArmRequestInternal {
     $status = [int](Get-AvdHandlerFieldInternal -InputObject $resp -Name 'StatusCode' 0)
     $content = [string](Get-AvdHandlerFieldInternal -InputObject $resp -Name 'Content' '')
     if ($status -lt 200 -or $status -ge 300) {
-        throw "ARM $Method $Path failed with HTTP ${status}: $content"
+        throw "ARM $Method $resolvedPath failed with HTTP ${status}: $content"
     }
     if ([string]::IsNullOrWhiteSpace($content)) {
         return $null
@@ -1683,8 +1744,21 @@ Optional scriptblock receiving ARM REST calls (Method, Path, Payload) for offlin
     $purgedVaults = [System.Collections.Generic.List[string]]::new()
     $skippedPurgeProtected = [System.Collections.Generic.List[string]]::new()
 
-    $deletedListResp = Invoke-AvdArmRequestInternal -Method GET -Path "/subscriptions/$SubscriptionId/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01" -Context $Context -ArmInvoker $ArmInvoker
-    $deletedEntries = @(Get-AvdHandlerFieldInternal -InputObject $deletedListResp -Name 'value' @())
+    $deletedEntries = [System.Collections.Generic.List[object]]::new()
+    $nextDeletedUri = "/subscriptions/$SubscriptionId/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01"
+    $deletedPageCount = 0
+    $maxDeletedPages = 200
+    while (-not [string]::IsNullOrWhiteSpace($nextDeletedUri)) {
+        $deletedPageCount++
+        if ($deletedPageCount -gt $maxDeletedPages) {
+            throw "Soft-deleted deletedVaults nextLink pagination exceeded maxDeletedPages ($maxDeletedPages)."
+        }
+        $deletedListResp = Invoke-AvdArmRequestInternal -Method GET -Path $nextDeletedUri -Context $Context -ArmInvoker $ArmInvoker
+        foreach ($entry in @(Get-AvdHandlerFieldInternal -InputObject $deletedListResp -Name 'value' @())) {
+            $deletedEntries.Add($entry)
+        }
+        $nextDeletedUri = [string](Get-AvdHandlerFieldInternal -InputObject $deletedListResp -Name 'nextLink' '')
+    }
     foreach ($dv in $deletedEntries) {
         $dvName = [string](Get-AvdHandlerFieldInternal -InputObject $dv -Name 'name' '')
         $dvProps = Get-AvdHandlerFieldInternal -InputObject $dv -Name 'properties' $null

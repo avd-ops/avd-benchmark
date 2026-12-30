@@ -2399,6 +2399,80 @@ exit 0
         $tdRes.PurgedKeyVaults | Should -Contain 'kv-batch-1'
     }
 
+    It 'Normalizes absolute ARM nextLink URLs (preserving percent-encoding), paginates deletedVaults purge, enforces sovereign host, and rejects foreign/non-HTTPS URIs' {
+        $sub = '22222222-2222-2222-2222-222222222222'
+        $commCtx = @{ Environment = @{ Name = 'AzureCloud'; ResourceManagerUrl = 'https://management.azure.com/' } }
+        $govCtx = @{ Environment = @{ Name = 'AzureUSGovernment'; ResourceManagerUrl = 'https://management.usgovcloudapi.net/' } }
+        $expectedRelP2 = "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01&%24skiptoken=abc%2Fdef%2B123%3D"
+        $absP2 = "https://management.azure.com$expectedRelP2"
+        $seenPaths = [System.Collections.Generic.List[string]]::new()
+
+        $tdPaged = Invoke-AvdAzureBatchRgTeardown -BatchId 'b20261228-0900' -SubscriptionId $sub -Context $commCtx -ArmInvoker {
+            param($a)
+            $seenPaths.Add([string]$a['Path'])
+            if ($a['Path'] -like '*/locks*') { return @{ value = @() } }
+            if ($a['Path'] -like '*/vaults*') { return @{ value = @(@{ name = 'kv-batch-p2'; location = 'centralus'; id = 'id2'; properties = @{ enablePurgeProtection = $false } }) } }
+            if ($a['Method'] -eq 'GET' -and $a['Path'] -ceq "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01") {
+                return @{ value = @(); nextLink = $absP2 }
+            }
+            if ($a['Method'] -eq 'GET' -and $a['Path'] -ceq $expectedRelP2) {
+                return @{ value = @(@{ name = 'kv-batch-p2'; properties = @{ vaultId = "/subscriptions/$sub/resourceGroups/avd-bm-batch-b20261228-0900/providers/Microsoft.KeyVault/vaults/kv-batch-p2"; location = 'centralus'; purgeProtectionEnabled = $false } }) }
+            }
+            return @{}
+        }
+        $tdPaged.DeletedRg | Should -BeTrue
+        $tdPaged.PurgedKeyVaults | Should -Contain 'kv-batch-p2'
+        ($seenPaths -ccontains $expectedRelP2) | Should -BeTrue
+
+        # Sovereign cloud accepts matching sovereign host and rejects commercial host fail-closed
+        $govSeen = [System.Collections.Generic.List[string]]::new()
+        $govP2 = "https://management.usgovcloudapi.net$expectedRelP2"
+        $tdGov = Invoke-AvdAzureBatchRgTeardown -BatchId 'b20261228-0900' -SubscriptionId $sub -Context $govCtx -ArmInvoker {
+            param($a)
+            $govSeen.Add([string]$a['Path'])
+            if ($a['Path'] -like '*/locks*') { return @{ value = @() } }
+            if ($a['Path'] -like '*/vaults*') { return @{ value = @() } }
+            if ($a['Method'] -eq 'GET' -and $a['Path'] -ceq "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01") {
+                return @{ value = @(); nextLink = $govP2 }
+            }
+            return @{ value = @() }
+        }
+        $tdGov.DeletedRg | Should -BeTrue
+        ($govSeen -ccontains $expectedRelP2) | Should -BeTrue
+
+        {
+            Invoke-AvdAzureBatchRgTeardown -BatchId 'b20261228-0900' -SubscriptionId $sub -Context $govCtx -ArmInvoker {
+                param($a)
+                if ($a['Path'] -like '*/locks*') { return @{ value = @() } }
+                if ($a['Path'] -like '*/vaults*') { return @{ value = @() } }
+                if ($a['Method'] -eq 'DELETE') { return @{} }
+                if ($a['Method'] -eq 'GET' -and $a['Path'] -ceq "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01") {
+                    return @{ value = @(); nextLink = $absP2 }
+                }
+                throw "Unexpected page-2 ARM call: $($a['Path'])"
+            }
+        } | Should -Throw '*does not match expected ARM host*'
+
+        # Reject foreign host and non-HTTPS URIs before invoking page 2
+        foreach ($badNext in @("https://evil.example$expectedRelP2", "http://management.azure.com$expectedRelP2")) {
+            $badPage2Called = $false
+            {
+                Invoke-AvdAzureBatchRgTeardown -BatchId 'b20261228-0900' -SubscriptionId $sub -Context $commCtx -ArmInvoker {
+                    param($a)
+                    if ($a['Path'] -like '*/locks*') { return @{ value = @() } }
+                    if ($a['Path'] -like '*/vaults*') { return @{ value = @() } }
+                    if ($a['Method'] -eq 'DELETE') { return @{} }
+                    if ($a['Method'] -eq 'GET' -and $a['Path'] -ceq "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01") {
+                        return @{ value = @(); nextLink = $badNext }
+                    }
+                    $badPage2Called = $true
+                    return @{ value = @() }
+                }
+            } | Should -Throw '*fail-closed*'
+            $badPage2Called | Should -BeFalse
+        }
+    }
+
     It 'Validates entrypoint.sh 8 AVDBM_* env vars, zero bash->pwsh interpolation, and timeout digest preservation (124/137/143)' {
         $entryPath = Join-Path $script:RunnerDir 'entrypoint.sh'
         $entryText = Get-Content -LiteralPath $entryPath -Raw
