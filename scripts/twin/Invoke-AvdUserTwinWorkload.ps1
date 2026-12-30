@@ -66,6 +66,8 @@
     40-character lowercase hex SHA of the upstream twin reference commit stamped into profile.manifestCommit.
 .PARAMETER OutputPath
     Destination file path for the redacted avd-benchmark-measured/v1 JSON artifact.
+.PARAMETER StatusOutputPath
+    Optional JSON file path where startup, phase, and failure diagnostics are recorded for Session 1 polling.
 .PARAMETER CleanupScratch
     Removes the per-session scratch directory (and opt-in FSLogix work directory) in a finally block.
 .PARAMETER WarmupSeconds
@@ -189,6 +191,9 @@ param(
 
     [Parameter(Mandatory)]
     [string]$OutputPath,
+
+    [Parameter()]
+    [string]$StatusOutputPath = '',
 
     [Parameter()]
     [switch]$CleanupScratch,
@@ -363,6 +368,10 @@ namespace AvdBenchmark {
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CloseDesktop(IntPtr hDesktop);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
         [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
@@ -385,6 +394,10 @@ namespace AvdBenchmark {
             } finally {
                 CloseDesktop(hDesk);
             }
+        }
+
+        public static bool AllowAnyForeground() {
+            return AllowSetForegroundWindow(0xFFFFFFFFu);
         }
 
         public static bool IsCurrentSessionLocked() {
@@ -453,6 +466,49 @@ function Assert-TwinUnlockedDesktop {
     }
 }
 
+function Write-TwinStatusFile {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ok', 'error')][string]$Status,
+        [Parameter()][AllowNull()]$ErrorRecord = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($StatusOutputPath)) { return }
+    try {
+        $parentDir = Split-Path -Parent $StatusOutputPath
+        if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
+            if (-not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+            }
+            Assert-NoReparsePoint -Path $parentDir
+        }
+        Assert-NoReparsePoint -Path $StatusOutputPath
+        $errMsg = ''
+        $stackTxt = ''
+        if ($null -ne $ErrorRecord) {
+            $rawMsg = if ($null -ne $ErrorRecord.Exception) { [string]$ErrorRecord.Exception.Message } else { [string]$ErrorRecord }
+            $errMsg = if ($rawMsg.Length -gt 2048) { $rawMsg.Substring(0, 2048) } else { $rawMsg }
+            $rawStack = [string]$ErrorRecord.ScriptStackTrace
+            $stackTxt = if ($rawStack.Length -gt 2048) { $rawStack.Substring(0, 2048) } else { $rawStack }
+        }
+        $sidVal = if ($IsWindows) { [int][System.Diagnostics.Process]::GetCurrentProcess().SessionId } else { [int]$SessionId }
+        $payload = [ordered]@{
+            schema           = 'avdbm-session1-status/v1'
+            status           = $Status
+            phase            = [string]$script:CurrentPhase
+            sessionId        = $sidVal
+            attempted        = [int]$script:attempted
+            succeeded        = [int]$script:succeeded
+            timedOutCount    = [int]$script:timedOutCount
+            errorMessage     = $errMsg
+            scriptStackTrace = $stackTxt
+            updatedAtUtc     = [DateTimeOffset]::UtcNow.ToString('o')
+        }
+        $enc = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($StatusOutputPath, ($payload | ConvertTo-Json -Depth 4 -Compress), $enc)
+    } catch {
+        # Best-effort diagnostic status write must never mask the primary error.
+    }
+}
+
 function Invoke-TwinWin32InputProbe {
     param(
         [Parameter(Mandatory)][string]$HarnessDir,
@@ -476,18 +532,11 @@ function Invoke-TwinWin32InputProbe {
     if (-not $IsWindows) {
         throw 'EnableWin32InputProbe requires Windows or an injected -Win32InputProbeRunner.'
     }
+    $probeDllPath = Join-Path $HarnessDir 'win32-probe.dll'
     $probeScriptPath = Join-Path $HarnessDir 'win32-probe.ps1'
-    if (-not (Test-Path -LiteralPath $probeScriptPath -PathType Leaf)) {
-        [System.Text.StringBuilder]::new() | Out-Null
-        $probeScriptContent = @'
-param([string]$Text = 'avdbm')
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-foreach ($ch in $Text.ToCharArray()) {
-    $c = [int]$ch
-    if ($c -lt 0x20 -or $c -gt 0x7E) { throw 'Only inert printable ASCII allowed.' }
-}
-$probeCs = '
+    Assert-NoReparsePoint -Path $probeDllPath
+    if (-not (Test-Path -LiteralPath $probeDllPath -PathType Leaf)) {
+        $probeCs = '
 using System;
 using System.Runtime.InteropServices;
 
@@ -497,7 +546,12 @@ namespace AvdBenchmark {
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const int INPUT_KEYBOARD = 1;
         private const int SW_SHOW = 5;
+        private const uint WS_EX_TOPMOST = 0x00000008;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint PM_REMOVE = 0x0001;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MOUSEINPUT {
@@ -575,7 +629,17 @@ namespace AvdBenchmark {
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetActiveWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern void SwitchToThisWindow(IntPtr hWnd, [MarshalAs(UnmanagedType.Bool)] bool fAltTab);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -590,6 +654,9 @@ namespace AvdBenchmark {
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetShellWindow();
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -631,15 +698,19 @@ namespace AvdBenchmark {
                 lpszClassName = clsName
             };
             RegisterClassExW(ref wc);
-            IntPtr hwnd = CreateWindowExW(0, clsName, "AvdBmWin32Probe", 0x10CF0000, 10, 10, 200, 100, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            IntPtr hwnd = CreateWindowExW(WS_EX_TOPMOST, clsName, "AvdBmWin32Probe", 0x10CF0000, 10, 10, 200, 100, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero) throw new InvalidOperationException("CreateWindowExW failed.");
             try {
                 // STARTF_USESHOWWINDOW (SW_HIDE) from Invoke-AvdUserTwinWatchdog overrides the first ShowWindow call per Win32 spec.
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_SHOW);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetForegroundWindow(hwnd);
                 if (GetForegroundWindow() != hwnd) {
                     IntPtr curFg = GetForegroundWindow();
+                    if (curFg == IntPtr.Zero) {
+                        curFg = GetShellWindow();
+                    }
                     uint unusedPid = 0;
                     uint fgTid = (curFg != IntPtr.Zero) ? GetWindowThreadProcessId(curFg, out unusedPid) : 0;
                     uint curTid = GetCurrentThreadId();
@@ -648,8 +719,10 @@ namespace AvdBenchmark {
                         attached = AttachThreadInput(curTid, fgTid, true);
                     }
                     try {
+                        SwitchToThisWindow(hwnd, true);
                         ShowWindow(hwnd, SW_SHOW);
                         BringWindowToTop(hwnd);
+                        SetActiveWindow(hwnd);
                         SetForegroundWindow(hwnd);
                         SetFocus(hwnd);
                     } finally {
@@ -659,7 +732,7 @@ namespace AvdBenchmark {
                     }
                 }
                 MSG msg;
-                for (int p = 0; p < 10; p++) {
+                for (int p = 0; p < 25; p++) {
                     while (PeekMessageW(out msg, hwnd, 0, 0, PM_REMOVE)) {
                         TranslateMessage(ref msg);
                         DispatchMessageW(ref msg);
@@ -669,9 +742,12 @@ namespace AvdBenchmark {
                 }
                 IntPtr fg = GetForegroundWindow();
                 uint fgPid = 0;
-                GetWindowThreadProcessId(fg, out fgPid);
-                if (fg != hwnd || fgPid != GetCurrentProcessId()) {
-                    throw new InvalidOperationException("Refusing SendInput: owned probe window is not foreground.");
+                if (fg != IntPtr.Zero) {
+                    GetWindowThreadProcessId(fg, out fgPid);
+                }
+                uint curPid = GetCurrentProcessId();
+                if (fg != hwnd || fgPid != curPid) {
+                    throw new InvalidOperationException("Refusing SendInput: owned probe window is not foreground (fg=" + fg + ", fgPid=" + fgPid + ", curPid=" + curPid + ").");
                 }
                 int sent = 0;
                 foreach (char ch in text) {
@@ -704,22 +780,53 @@ namespace AvdBenchmark {
     }
 }
 '
-Add-Type -Language CSharp -TypeDefinition $probeCs
+        Add-Type -Language CSharp -TypeDefinition $probeCs -OutputAssembly $probeDllPath -ErrorAction Stop
+    }
+    Assert-NoReparsePoint -Path $probeScriptPath
+    if (-not (Test-Path -LiteralPath $probeScriptPath -PathType Leaf)) {
+        $probeScriptContent = @'
+param([string]$DllPath, [string]$Text = 'avdbm')
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+foreach ($ch in $Text.ToCharArray()) {
+    $c = [int]$ch
+    if ($c -lt 0x20 -or $c -gt 0x7E) { throw 'Only inert printable ASCII allowed.' }
+}
+Add-Type -Path $DllPath
 $sentCount = [AvdBenchmark.TwinWin32Probe]::RunProbe($Text)
 Write-Output "WIN32_PROBE_OK:$sentCount"
 '@
         [System.IO.File]::WriteAllText($probeScriptPath, $probeScriptContent, [System.Text.UTF8Encoding]::new($false))
     }
+    $null = Initialize-TwinDesktopInterop
+    $null = [AvdBenchmark.TwinDesktopGuard]::AllowAnyForeground()
     $pwshExe = (Get-Process -Id $PID).Path
-    $probeRes = Invoke-AvdUserTwinWatchdog `
-        -FilePath $pwshExe `
-        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $probeScriptPath, '-Text', $probeText) `
-        -TimeoutSeconds 10 `
-        -WorkingDirectory $HarnessDir
-    if ($probeRes.TimedOut -or $probeRes.ExitCode -ne 0) {
+    $maxAttempts = 2
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $probeRes = Invoke-AvdUserTwinWatchdog `
+            -FilePath $pwshExe `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $probeScriptPath, '-DllPath', $probeDllPath, '-Text', $probeText) `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $HarnessDir
+        if ((-not $probeRes.TimedOut) -and ($probeRes.ExitCode -eq 0)) {
+            return
+        }
+        $isNotFg = ([string]$probeRes.Stderr) -match 'owned probe window is not foreground'
+        if ($isNotFg -and $attempt -lt $maxAttempts) {
+            Start-Sleep -Milliseconds 500
+            $null = [AvdBenchmark.TwinDesktopGuard]::AllowAnyForeground()
+            continue
+        }
         throw "Win32 input probe failed (ExitCode=$($probeRes.ExitCode), TimedOut=$($probeRes.TimedOut)): $($probeRes.Stderr)"
     }
 }
+
+$script:CurrentPhase = 'startup'
+$script:attempted = 0
+$script:succeeded = 0
+$script:timedOutCount = 0
+
+try {
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $twinModulePath = Join-Path $PSScriptRoot 'AvdUserTwin.psm1'
@@ -783,6 +890,7 @@ $paths = Resolve-AvdUserTwinPaths `
     -EnableFslogixSoak:$EnableFslogixSoak
 
 # Verify binary and MIT-only manifest before executing a real process.
+$script:CurrentPhase = 'manifest'
 if ($null -eq $StepExecutor) {
     if (-not (Test-Path -LiteralPath $TwinBinaryPath -PathType Leaf)) {
         throw "Twin binary not found: $TwinBinaryPath"
@@ -1078,6 +1186,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
         }
 
         if ($WarmupSeconds -gt 0) {
+            $script:CurrentPhase = 'warmup'
             $warmupSw = [System.Diagnostics.Stopwatch]::StartNew()
             while ($warmupSw.Elapsed.TotalSeconds -lt $WarmupSeconds) {
                 & $invokeOneShotStep $false
@@ -1089,6 +1198,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
             $warmupSw.Stop()
         }
 
+        $script:CurrentPhase = 'steady-state'
         $steadySw = [System.Diagnostics.Stopwatch]::StartNew()
         & $startConcurrentPerfMon 0
 
@@ -1110,6 +1220,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
         if ($RequireUnlockedDesktop) {
             Assert-TwinUnlockedDesktop -Checker $DesktopStateChecker
         }
+        $script:CurrentPhase = 'steady-state'
         $steadySw = [System.Diagnostics.Stopwatch]::StartNew()
         & $startConcurrentPerfMon $WarmupSeconds
 
@@ -1182,6 +1293,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
     $nonTimeoutFailedCount = $attempted - $succeeded - $timedOutCount
     $successRatePct = [Math]::Round(([double]$succeeded / [double]$attempted) * 100.0, 1)
 
+    $script:CurrentPhase = 'perfmon'
     $perf = $null
     if ($null -ne $PerfMonSampler) {
         $perfParams = @{
@@ -1300,6 +1412,7 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
         claims              = @($defaultClaims)
     }
 
+    $script:CurrentPhase = 'emit'
     $jsonText = $measured | ConvertTo-Json -Depth 10
     Assert-TwinTextNoLeaks -Text $jsonText -Label 'user-twin measured output'
 
@@ -1309,6 +1422,8 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
     }
     Set-Content -LiteralPath $OutputPath -Value $jsonText -Encoding utf8NoBOM
 
+    $script:CurrentPhase = 'complete'
+    Write-TwinStatusFile -Status 'ok'
     return $measured
 } finally {
     if ($null -ne $perfProc) {
@@ -1327,4 +1442,8 @@ if ($AllowEmpty -eq 1) { $p['AllowEmptySampleForTest'] = $true }
             Remove-AvdUserTwinSafeDirectory -DirectoryPath $paths.FslogixWorkDir
         }
     }
+}
+} catch {
+    Write-TwinStatusFile -Status 'error' -ErrorRecord $_
+    throw
 }

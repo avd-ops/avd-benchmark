@@ -886,6 +886,26 @@ function Write-Utf8NoBomText {
     [System.IO.File]::WriteAllText($Path, $Content, $enc)
 }
 
+function Format-Session1DiagText {
+    param(
+        [AllowNull()][string]$Text,
+        [Parameter()][int]$MaxLength = 600
+    )
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $s = $Text -replace '[\r\n]+', ' '
+    $s = [regex]::Replace($s, '/subscriptions/[0-9a-fA-F-]{36}', '/subscriptions/<redacted>')
+    $s = [regex]::Replace($s, '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b', '<guid>')
+    $s = [regex]::Replace($s, '\bS-1-5-(?:\d+-){2,}\d+\b', '<sid>')
+    $s = [regex]::Replace($s, '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', '<email>')
+    $s = [regex]::Replace($s, '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b', '<ipv4>')
+    $s = [regex]::Replace($s, '(?i)\b[A-Za-z]:\\[^\s"'']+', '<path>')
+    $s = $s.Trim()
+    if ($s.Length -gt $MaxLength) {
+        $s = $s.Substring(0, $MaxLength)
+    }
+    return $s
+}
+
 function Assert-Session1TextNoLeaks {
     param(
         [Parameter(Mandatory)][string]$Text,
@@ -1342,6 +1362,7 @@ switch ($Action) {
             Set-ProtectedDirectoryAcl -DirectoryPath $perSidDir -ExtraFullControlSid $userSid
 
             $measuredDest = Join-Path $perSidDir 'measured.json'
+            $statusDest = Join-Path $perSidDir 'session1-status.json'
             $taskArgParts = @(
                 '-NoLogo',
                 '-NoProfile',
@@ -1364,7 +1385,8 @@ switch ($Action) {
                 '-PerfMonSampleCount', [string]$PerfMonSampleCount,
                 '-PerfMonSampleIntervalMs', [string]$PerfMonSampleIntervalMs,
                 '-ExpectedBrowserMajorVersion', [string]$ExpectedBrowserMajorVersion,
-                '-OutputPath', "`"$measuredDest`""
+                '-OutputPath', "`"$measuredDest`"",
+                '-StatusOutputPath', "`"$statusDest`""
             )
             $taskArgString = $taskArgParts -join ' '
 
@@ -1658,6 +1680,21 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
         if ($null -ne $TaskOperator) {
             $null = & $TaskOperator 'Start' @{ taskName = $script:TaskName; sessionId = $verifiedSessionId }
         } else {
+            if (Test-Path -LiteralPath $stateFilePath -PathType Leaf) {
+                $stRawClean = Read-UntrustedUserFileSafe -Path $stateFilePath -Label 'Session1StateFile' -MaxBytes $script:MaxUntrustedReadBytes
+                $stObjClean = $stRawClean | ConvertFrom-Json
+                $sidClean = [string](Get-ObjProp -Obj $stObjClean -Name 'userSid')
+                if ($sidClean -match '^S-1-5-(?:\d+-){2,}\d+$') {
+                    $safeScratchClean = Assert-SafeDirectoryChain -Path $ScratchRoot -Label 'ScratchRoot'
+                    $staleStatus = Assert-SafeDirectoryChain -Path (Join-Path (Join-Path $safeScratchClean $sidClean) 'session1-status.json') -Label 'Session1StatusJson'
+                    if (Test-Path -LiteralPath $staleStatus -PathType Leaf) {
+                        $staleItem = Get-Item -LiteralPath $staleStatus -Force -ErrorAction SilentlyContinue
+                        if ($null -ne $staleItem -and (($staleItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                            Remove-Item -LiteralPath $staleStatus -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
+            }
             Start-ScheduledTask -TaskName $script:TaskName
         }
 
@@ -1721,7 +1758,21 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
         }
 
         if ($lastTaskResult -ne 0) {
-            throw "Scheduled task '$($script:TaskName)' exited with non-zero LastTaskResult $lastTaskResult."
+            if ($null -ne $statusPayload) {
+                $diagPhase = Format-Session1DiagText -Text ([string](Get-ObjProp -Obj $statusPayload -Name 'phase')) -MaxLength 64
+                $diagSid = Get-ObjProp -Obj $statusPayload -Name 'sessionId'
+                $diagErr = Format-Session1DiagText -Text ([string](Get-ObjProp -Obj $statusPayload -Name 'errorMessage')) -MaxLength 600
+                $rawStackLines = ([string](Get-ObjProp -Obj $statusPayload -Name 'scriptStackTrace')) -split '[\r\n]+'
+                $firstStack = if ($rawStackLines.Count -gt 0) { Format-Session1DiagText -Text $rawStackLines[0] -MaxLength 240 } else { '' }
+                $diagParts = New-Object System.Collections.Generic.List[string]
+                if (-not [string]::IsNullOrWhiteSpace($diagPhase)) { $diagParts.Add("phase=$diagPhase") }
+                if ($null -ne $diagSid) { $diagParts.Add("sessionId=$diagSid") }
+                if (-not [string]::IsNullOrWhiteSpace($diagErr)) { $diagParts.Add("error=$diagErr") }
+                if (-not [string]::IsNullOrWhiteSpace($firstStack)) { $diagParts.Add("at=$firstStack") }
+                $diagDetail = if ($diagParts.Count -gt 0) { $diagParts -join '; ' } else { 'statusFilePresent=true' }
+                throw "Scheduled task '$($script:TaskName)' exited with non-zero LastTaskResult $lastTaskResult ($diagDetail)."
+            }
+            throw "Scheduled task '$($script:TaskName)' exited with non-zero LastTaskResult $lastTaskResult (statusFilePresent=false)."
         }
 
         return [pscustomobject]@{

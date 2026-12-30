@@ -684,7 +684,7 @@ $json = $rep | ConvertTo-Json -Depth 6
         $sess1Text | Should -Match "Refusing administrative privileges on ephemeral session user"
 
         $workloadText = Get-Content -LiteralPath $script:WorkloadScript -Raw
-        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\nAdd-Type")
+        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\n\s*Add-Type")
         $csMatch.Success | Should -BeTrue
         $probeCs = $csMatch.Groups[1].Value
         $probeCs | Should -Match 'public MOUSEINPUT mi;'
@@ -704,7 +704,7 @@ $json = $rep | ConvertTo-Json -Depth 6
 
     It 'Calls ShowWindow(hwnd, SW_SHOW) at least twice before SetForegroundWindow in TwinWin32Probe.RunProbe' {
         $workloadText = Get-Content -LiteralPath $script:WorkloadScript -Raw
-        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\nAdd-Type")
+        $csMatch = [regex]::Match($workloadText, "(?s)\`$probeCs\s*=\s*'\s*(using System;.*?)\r?\n'\s*\r?\n\s*Add-Type")
         $csMatch.Success | Should -BeTrue
         $probeCs = $csMatch.Groups[1].Value
 
@@ -832,5 +832,157 @@ $json = $rep | ConvertTo-Json -Depth 6
             -PerfMonSampler $mockPerf `
             -CleanupScratch
         $mCrash.metrics.stepSuccessRatePct | Should -Be 0
+    }
+
+    It 'passes -StatusOutputPath in Prepare and surfaces sanitized session1-status.json diagnostics on non-zero Poll' {
+        $rootDir = Join-Path $TestDrive 'status-diag'
+        $instDir = Join-Path $rootDir 'inst'
+        $scrDir = Join-Path $rootDir 'scr'
+        $secDir = Join-Path $rootDir 'sec'
+        New-Item -ItemType Directory -Path (Join-Path $instDir 'scripts\twin'), (Join-Path $instDir 'twin'), (Join-Path $instDir 'templates\user-twin'), $scrDir, $secDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $instDir 'manifest.sha256.json') -Value '{"schema":"avd-benchmark-manifest/v1","files":[]}' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $instDir 'scripts\twin\Invoke-AvdUserTwinWorkload.ps1') -Value '# stub' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $instDir 'twin\ghosts.exe') -Value 'stub' -Encoding ascii
+        Copy-Item -LiteralPath $script:Phase2bTimeline -Destination (Join-Path $instDir 'templates\user-twin\timeline.phase2b.json') -Force
+        $envDirs = [pscustomobject]@{ Root = $rootDir; Install = $instDir; Scratch = $scrDir; Secrets = $secDir }
+        $testSid = 'S-1-5-21-1000-2000-3000-1099'
+        $captured = @{ TaskSpec = $null }
+
+        $null = & $script:Session1Script `
+            -Action Prepare `
+            -BatchId 'b2b-stat' `
+            -InstallRoot $envDirs.Install `
+            -ScratchRoot $envDirs.Scratch `
+            -SecretsRoot $envDirs.Secrets `
+            -PwshVersionProber { param($p) @{ Path = 'C:\Program Files\PowerShell\7\pwsh.exe'; Version = '7.4.5' } } `
+            -LocalAccountProvisioner { param($u, $op, $pw) return @{ Sid = $testSid; IsAdmin = $false } } `
+            -LsaSecretWriter { param($k, $sec) } `
+            -RegistryOperator { param($op, $path, $vals) if ($op -eq 'Get') { return @{} } } `
+            -TaskOperator { param($op, $spec) if ($op -eq 'Register') { $captured.TaskSpec = $spec } }
+
+        $captured.TaskSpec.arguments | Should -Match '-StatusOutputPath'
+        $captured.TaskSpec.arguments | Should -Match 'session1-status\.json'
+
+        # Case 1: status file absent -> explicit statusFilePresent=false
+        $perSid = Join-Path $envDirs.Scratch $testSid
+        $statusFile = Join-Path $perSid 'session1-status.json'
+        if (Test-Path -LiteralPath $statusFile) { Remove-Item -LiteralPath $statusFile -Force }
+        {
+            & $script:Session1Script `
+                -Action Poll `
+                -BatchId 'b2b-stat' `
+                -ScratchRoot $envDirs.Scratch `
+                -SecretsRoot $envDirs.Secrets `
+                -TaskOperator { param($op, $spec) return @{ State = 'Ready'; LastTaskResult = 1 } }
+        } | Should -Throw '*statusFilePresent=false*'
+
+        # Case 2: status file present -> sanitized phase and errorMessage surfaced (SID/GUID redacted)
+        $statusObj = @{
+            schema           = 'avdbm-session1-status/v1'
+            status           = 'error'
+            phase            = 'steady-state'
+            sessionId        = 1
+            attempted        = 1
+            succeeded        = 0
+            timedOutCount    = 0
+            errorMessage     = 'Probe failed for ' + $testSid + ' id 11111111-2222-3333-4444-555555555555'
+            scriptStackTrace = "at Invoke-TwinWin32InputProbe, line 500`nat <ScriptBlock>, line 10"
+            updatedAtUtc     = '2026-12-30T01:30:00Z'
+        }
+        Set-Content -LiteralPath $statusFile -Value ($statusObj | ConvertTo-Json -Compress) -Encoding ascii
+
+        $thrownMsg = ''
+        try {
+            $null = & $script:Session1Script `
+                -Action Poll `
+                -BatchId 'b2b-stat' `
+                -ScratchRoot $envDirs.Scratch `
+                -SecretsRoot $envDirs.Secrets `
+                -TaskOperator { param($op, $spec) return @{ State = 'Ready'; LastTaskResult = 1 } }
+        } catch {
+            $thrownMsg = $_.Exception.Message
+        }
+        $thrownMsg | Should -Match 'phase=steady-state'
+        $thrownMsg | Should -Match 'sessionId=1'
+        $thrownMsg | Should -Match '<sid>'
+        $thrownMsg | Should -Match '<guid>'
+        $thrownMsg | Should -Not -Match [regex]::Escape($testSid)
+        $thrownMsg | Should -Not -Match '11111111-2222-3333-4444-555555555555'
+    }
+
+    It 'writes status=ok and status=error diagnostics to -StatusOutputPath in Invoke-AvdUserTwinWorkload.ps1' {
+        $mockPerf = {
+            return @(
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = 15.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 15.0 }
+            )
+        }
+        $okStep = { param($a, $b, $c, $d, $e) [pscustomobject]@{ ExitCode = 0; TimedOut = $false; DurationMs = 10.0; Stdout = '{"success":true}'; Stderr = '' } }
+
+        $okStatusPath = Join-Path $TestDrive 'wl-ok-status.json'
+        $null = & $script:WorkloadScript `
+            -Persona 'light' `
+            -StepCount 1 `
+            -ScratchRoot (Join-Path $TestDrive 'wl-ok-scr') `
+            -OutputPath (Join-Path $TestDrive 'wl-ok-out.json') `
+            -StatusOutputPath $okStatusPath `
+            -StepExecutor $okStep `
+            -PerfMonSampler $mockPerf `
+            -CleanupScratch
+        Test-Path -LiteralPath $okStatusPath -PathType Leaf | Should -BeTrue
+        $okStat = Get-Content -LiteralPath $okStatusPath -Raw | ConvertFrom-Json
+        $okStat.schema | Should -Be 'avdbm-session1-status/v1'
+        $okStat.status | Should -Be 'ok'
+        $okStat.phase | Should -Be 'complete'
+
+        $errStatusPath = Join-Path $TestDrive 'wl-err-status.json'
+        {
+            & $script:WorkloadScript `
+                -Persona 'light' `
+                -StepCount 1 `
+                -ScratchRoot (Join-Path $TestDrive 'wl-err-scr') `
+                -OutputPath (Join-Path $TestDrive 'wl-err-out.json') `
+                -StatusOutputPath $errStatusPath `
+                -RequireUnlockedDesktop `
+                -DesktopStateChecker { @{ SessionId = 1; InputDesktopName = 'Default'; Locked = $false } } `
+                -EnableWin32InputProbe `
+                -Win32InputProbeRunner { param($t, $s) throw 'simulated-probe-boom' } `
+                -StepExecutor $okStep `
+                -PerfMonSampler $mockPerf `
+                -CleanupScratch
+        } | Should -Throw '*simulated-probe-boom*'
+        Test-Path -LiteralPath $errStatusPath -PathType Leaf | Should -BeTrue
+        $errStat = Get-Content -LiteralPath $errStatusPath -Raw | ConvertFrom-Json
+        $errStat.status | Should -Be 'error'
+        $errStat.phase | Should -Be 'steady-state'
+        $errStat.errorMessage | Should -Match 'simulated-probe-boom'
+    }
+
+    It 'precompiles win32-probe.dll once and reuses it across multiple -EnableWin32InputProbe steps on Windows' {
+        if (-not $IsWindows) {
+            Set-ItResult -Skipped -Because 'Win32 SendInput probe requires Windows'
+            return
+        }
+        $scrRoot = Join-Path $TestDrive 'dll-reuse-scr'
+        $sessTok = 'sess-dll-reuse'
+        $mockPerf = {
+            return @(
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Session(1)\Max Input Delay'; InstanceName = '1'; CookedValue = 12.0 },
+                [pscustomobject]@{ CounterPath = '\User Input Delay per Process(1:100)\Max Input Delay'; InstanceName = '1:100'; CookedValue = 12.0 }
+            )
+        }
+        $okStep = { param($a, $b, $c, $d, $e) [pscustomobject]@{ ExitCode = 0; TimedOut = $false; DurationMs = 15.0; Stdout = '{"success":true}'; Stderr = '' } }
+        $res = & $script:WorkloadScript `
+            -Persona 'light' `
+            -SessionSid $sessTok `
+            -ScratchRoot $scrRoot `
+            -OutputPath (Join-Path $TestDrive 'dll-reuse-out.json') `
+            -EnableWin32InputProbe `
+            -StepCount 2 `
+            -StepExecutor $okStep `
+            -PerfMonSampler $mockPerf
+        $res.metrics.stepSuccessRatePct | Should -Be 100
+        Test-Path -LiteralPath (Join-Path (Join-Path $scrRoot $sessTok) 'win32-probe.dll') -PathType Leaf | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path (Join-Path $scrRoot $sessTok) 'win32-probe.ps1') -PathType Leaf | Should -BeTrue
     }
 }
