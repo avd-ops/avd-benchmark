@@ -1233,10 +1233,38 @@ function Assert-MeasuredArtifactValid {
     }
 }
 
+function Wait-Session1ShellReady {
+    param(
+        [Parameter(Mandatory)][int]$SessionId,
+        [int]$TimeoutSeconds = 30,
+        [int]$SettleSeconds = 5,
+        [scriptblock]$SleepHandler = $null
+    )
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $shells = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $SessionId })
+        if ($shells.Count -gt 0) {
+            if ($null -eq $SleepHandler -and $SettleSeconds -gt 0) {
+                Start-Sleep -Seconds $SettleSeconds
+            }
+            return $true
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            return $false
+        }
+        if ($null -ne $SleepHandler) {
+            & $SleepHandler 2000
+        } else {
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
 function Assert-BrowserPreflightResultValid {
     param(
         [AllowNull()]$WdRes,
-        [switch]$RequireSession1
+        [switch]$RequireSession1,
+        [int]$Attempt = 1
     )
     if ($null -eq $WdRes) {
         throw 'BrowserEdge offline preflight failed: watchdog result was null.'
@@ -1244,10 +1272,12 @@ function Assert-BrowserPreflightResultValid {
     $exitVal = Get-ObjProp -Obj $WdRes -Name 'ExitCode'
     $exitCode = if ($null -ne $exitVal) { [int]$exitVal } else { -1 }
     $timedOut = [bool](Get-ObjProp -Obj $WdRes -Name 'TimedOut')
+    $durVal = Get-ObjProp -Obj $WdRes -Name 'DurationMs'
+    $durStr = if ($null -ne $durVal) { [string][Math]::Round([double]$durVal, 1) } else { 'n/a' }
     $stdoutStr = [string](Get-ObjProp -Obj $WdRes -Name 'Stdout')
     $stderrStr = [string](Get-ObjProp -Obj $WdRes -Name 'Stderr')
     if ($timedOut -or $exitCode -ne 0) {
-        throw "BrowserEdge offline preflight failed (ExitCode=$exitCode, TimedOut=$timedOut): $stderrStr"
+        throw "BrowserEdge offline preflight failed (Attempt=$Attempt, ExitCode=$exitCode, TimedOut=$timedOut, DurationMs=$durStr): $stderrStr"
     }
     if ($stderrStr -match 'HandlerCrashed|"Code"\s*:\s*"HandlerCrashed"') {
         throw "BrowserEdge offline preflight failed closed on HandlerCrashed in stderr: $stderrStr"
@@ -1477,6 +1507,8 @@ switch ($Action) {
         $safeInstall = Assert-SafeDirectoryChain -Path $InstallRoot -Label 'InstallRoot'
         $twinExePath = Assert-SafeDirectoryChain -Path (Join-Path $safeInstall 'twin\ghosts.exe') -Label 'TwinBinaryPath'
         $preArgs = @('--handle', 'browseredge', '--command', 'browse', '--arg', $script:BrowserPreflightUrl, '--json')
+        $preflightAttempts = 1
+        $preflightDurationMs = $null
 
         if ($null -ne $PreflightRunner) {
             $preRes = & $PreflightRunner $twinExePath $preArgs $verifiedSessionId
@@ -1499,6 +1531,8 @@ switch ($Action) {
             $dispatchViaSession1 = ($null -eq $TaskOperator) -and (Test-IsWindowsPlatform) -and ($verifiedSessionId -ge 1) -and ($curProcSessionId -ne $verifiedSessionId)
 
             if ($dispatchViaSession1) {
+                $null = Wait-Session1ShellReady -SessionId $verifiedSessionId -SleepHandler $SleepHandler
+
                 $stRaw = Read-UntrustedUserFileSafe -Path $stateFilePath -Label 'Session1StateFile' -MaxBytes $script:MaxUntrustedReadBytes
                 $stObj = $stRaw | ConvertFrom-Json
                 $userSid = [string](Get-ObjProp -Obj $stObj -Name 'userSid')
@@ -1536,7 +1570,7 @@ Import-Module '$qMod' -Force -ErrorAction Stop
 `$r = Invoke-AvdUserTwinWatchdog ``
     -FilePath '$qExe' ``
     -ArgumentList @('--handle', 'browseredge', '--command', 'browse', '--arg', '$qUrl', '--json') ``
-    -TimeoutSeconds 45 ``
+    -TimeoutSeconds 90 ``
     -WorkingDirectory '$qWd' ``
     -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true'; PATH = ('$qTwinDir;' + `$env:PATH) }
 `$outText = if (`$null -ne `$r.Stdout) { [string]`$r.Stdout } else { '' }
@@ -1556,67 +1590,89 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
 }
 [System.IO.File]::WriteAllText('$qOut', (`$payload | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new(`$false))
 "@
-                try {
-                    if (Test-Path -LiteralPath $preOutPath -PathType Leaf) {
-                        Remove-Item -LiteralPath $preOutPath -Force
-                    }
-                    Write-Utf8NoBomText -Path $preRunnerPath -Content $preRunnerCode
-
-                    $preAction = New-ScheduledTaskAction -Execute $preflightPwsh.Path -Argument "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File `"$preRunnerPath`""
-                    $prePrincipal = New-ScheduledTaskPrincipal -UserId $LocalUsername -LogonType Interactive -RunLevel Limited
-                    $preSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90) -MultipleInstances IgnoreNew
-                    $null = Register-ScheduledTask -TaskName $preTaskName -Action $preAction -Principal $prePrincipal -Settings $preSettings -Force
-                    Start-ScheduledTask -TaskName $preTaskName
-
-                    $preSw = [System.Diagnostics.Stopwatch]::StartNew()
-                    $preTaskResult = -1
-                    while ($true) {
-                        $pt = Get-ScheduledTask -TaskName $preTaskName -ErrorAction Stop
-                        $pti = Get-ScheduledTaskInfo -TaskName $preTaskName -ErrorAction Stop
-                        $ptState = [string]$pt.State
-                        $preTaskResult = [int]$pti.LastTaskResult
-                        if ($ptState -ne 'Running' -and $ptState -ne 'Queued') {
-                            break
+                $maxPreflightAttempts = 2
+                for ($preAttempt = 1; $preAttempt -le $maxPreflightAttempts; $preAttempt++) {
+                    $wdRes = $null
+                    try {
+                        if (Test-Path -LiteralPath $preOutPath -PathType Leaf) {
+                            Remove-Item -LiteralPath $preOutPath -Force
                         }
-                        if ($preSw.Elapsed.TotalSeconds -ge 90) {
-                            throw "BrowserEdge offline preflight task '$preTaskName' timed out after 90s."
-                        }
-                        if ($null -ne $SleepHandler) {
-                            & $SleepHandler 1000
-                        } else {
-                            Start-Sleep -Seconds 1
-                        }
-                    }
+                        Write-Utf8NoBomText -Path $preRunnerPath -Content $preRunnerCode
 
-                    if ($preTaskResult -ne 0) {
-                        throw "BrowserEdge offline preflight task '$preTaskName' exited with LastTaskResult $preTaskResult."
-                    }
-                    $preRawJson = Read-UntrustedUserFileSafe -Path $preOutPath -Label 'PreflightResultJson' -MaxBytes $script:MaxUntrustedReadBytes
-                    $wdRes = $preRawJson | ConvertFrom-Json
-                } finally {
-                    $existingPre = Get-ScheduledTask -TaskName $preTaskName -ErrorAction SilentlyContinue
-                    if ($null -ne $existingPre) {
-                        Stop-ScheduledTask -TaskName $preTaskName -ErrorAction SilentlyContinue
-                        Unregister-ScheduledTask -TaskName $preTaskName -Confirm:$false -ErrorAction SilentlyContinue
-                    }
-                    foreach ($tmpFile in @($preRunnerPath, $preOutPath)) {
-                        if (Test-Path -LiteralPath $tmpFile -PathType Leaf) {
-                            $item = Get-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-                            if ($null -ne $item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
-                                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                        $preAction = New-ScheduledTaskAction -Execute $preflightPwsh.Path -Argument "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File `"$preRunnerPath`""
+                        $prePrincipal = New-ScheduledTaskPrincipal -UserId $LocalUsername -LogonType Interactive -RunLevel Limited
+                        $preSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 150) -MultipleInstances IgnoreNew
+                        $null = Register-ScheduledTask -TaskName $preTaskName -Action $preAction -Principal $prePrincipal -Settings $preSettings -Force
+                        Start-ScheduledTask -TaskName $preTaskName
+
+                        $preSw = [System.Diagnostics.Stopwatch]::StartNew()
+                        $preTaskResult = -1
+                        while ($true) {
+                            $pt = Get-ScheduledTask -TaskName $preTaskName -ErrorAction Stop
+                            $pti = Get-ScheduledTaskInfo -TaskName $preTaskName -ErrorAction Stop
+                            $ptState = [string]$pt.State
+                            $preTaskResult = [int]$pti.LastTaskResult
+                            if ($ptState -ne 'Running' -and $ptState -ne 'Queued') {
+                                break
+                            }
+                            if ($preSw.Elapsed.TotalSeconds -ge 150) {
+                                throw "BrowserEdge offline preflight task '$preTaskName' timed out after 150s."
+                            }
+                            if ($null -ne $SleepHandler) {
+                                & $SleepHandler 1000
+                            } else {
+                                Start-Sleep -Seconds 1
+                            }
+                        }
+
+                        if ($preTaskResult -ne 0) {
+                            throw "BrowserEdge offline preflight task '$preTaskName' exited with LastTaskResult $preTaskResult."
+                        }
+                        $preRawJson = Read-UntrustedUserFileSafe -Path $preOutPath -Label 'PreflightResultJson' -MaxBytes $script:MaxUntrustedReadBytes
+                        $wdRes = $preRawJson | ConvertFrom-Json
+                    } finally {
+                        $existingPre = Get-ScheduledTask -TaskName $preTaskName -ErrorAction SilentlyContinue
+                        if ($null -ne $existingPre) {
+                            Stop-ScheduledTask -TaskName $preTaskName -ErrorAction SilentlyContinue
+                            Unregister-ScheduledTask -TaskName $preTaskName -Confirm:$false -ErrorAction SilentlyContinue
+                        }
+                        foreach ($tmpFile in @($preRunnerPath, $preOutPath)) {
+                            if (Test-Path -LiteralPath $tmpFile -PathType Leaf) {
+                                $item = Get-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                                if ($null -ne $item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                                    Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                                }
                             }
                         }
                     }
+
+                    $attemptOrphans = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $verifiedSessionId })
+                    if ($attemptOrphans.Count -gt 0) {
+                        throw "BrowserEdge preflight left $($attemptOrphans.Count) orphan msedgedriver/msedge process(es) in SessionId $verifiedSessionId."
+                    }
+
+                    $wasTimedOut = ($null -ne $wdRes -and [bool](Get-ObjProp -Obj $wdRes -Name 'TimedOut'))
+                    $preflightAttempts = $preAttempt
+                    $preflightDurationMs = Get-ObjProp -Obj $wdRes -Name 'DurationMs'
+                    if ($wasTimedOut -and $preAttempt -lt $maxPreflightAttempts) {
+                        if ($null -ne $SleepHandler) {
+                            & $SleepHandler 5000
+                        } else {
+                            Start-Sleep -Seconds 5
+                        }
+                        continue
+                    }
+                    break
                 }
 
-                Assert-BrowserPreflightResultValid -WdRes $wdRes -RequireSession1
+                Assert-BrowserPreflightResultValid -WdRes $wdRes -RequireSession1 -Attempt $preflightAttempts
             } else {
                 if ($PSVersionTable.PSVersion.Major -ge 7) {
                     Import-Module $twinModule -Force -ErrorAction Stop
                     $wdRes = Invoke-AvdUserTwinWatchdog `
                         -FilePath $twinExePath `
                         -ArgumentList $preArgs `
-                        -TimeoutSeconds 45 `
+                        -TimeoutSeconds 90 `
                         -WorkingDirectory $twinWorkDir `
                         -EnvironmentVariables @{ SE_OFFLINE = 'true'; SE_AVOID_STATS = 'true'; PATH = "$twinWorkDir;$($env:PATH)" }
                 } else {
@@ -1643,7 +1699,7 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
                     $psi.EnvironmentVariables['AVDBM_EXE'] = $twinExePath
                     $psi.EnvironmentVariables['AVDBM_WD'] = $twinWorkDir
                     $psi.EnvironmentVariables['AVDBM_URL'] = $script:BrowserPreflightUrl
-                    $pwshCmd = '$ErrorActionPreference=''Stop''; Import-Module $env:AVDBM_MOD -Force -ErrorAction Stop; $r = Invoke-AvdUserTwinWatchdog -FilePath $env:AVDBM_EXE -ArgumentList @(''--handle'',''browseredge'',''--command'',''browse'',''--arg'',$env:AVDBM_URL,''--json'') -TimeoutSeconds 45 -WorkingDirectory $env:AVDBM_WD -EnvironmentVariables @{ SE_OFFLINE = ''true''; SE_AVOID_STATS = ''true''; PATH = ($env:AVDBM_WD + '';'' + $env:PATH) }; $r | ConvertTo-Json -Compress'
+                    $pwshCmd = '$ErrorActionPreference=''Stop''; Import-Module $env:AVDBM_MOD -Force -ErrorAction Stop; $r = Invoke-AvdUserTwinWatchdog -FilePath $env:AVDBM_EXE -ArgumentList @(''--handle'',''browseredge'',''--command'',''browse'',''--arg'',$env:AVDBM_URL,''--json'') -TimeoutSeconds 90 -WorkingDirectory $env:AVDBM_WD -EnvironmentVariables @{ SE_OFFLINE = ''true''; SE_AVOID_STATS = ''true''; PATH = ($env:AVDBM_WD + '';'' + $env:PATH) }; $r | ConvertTo-Json -Compress'
                     $psi.Arguments = "-NoLogo -NoProfile -NonInteractive -Command `"$pwshCmd`""
 
                     $proc = New-Object System.Diagnostics.Process
@@ -1653,9 +1709,9 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
                         $outTask = $proc.StandardOutput.ReadToEndAsync()
                         $errTask = $proc.StandardError.ReadToEndAsync()
                         $proc.StandardInput.Close()
-                        if (-not $proc.WaitForExit(55000)) {
+                        if (-not $proc.WaitForExit(105000)) {
                             try { $proc.Kill() } catch { }
-                            throw 'BrowserEdge offline preflight pwsh helper timed out after 55s.'
+                            throw 'BrowserEdge offline preflight pwsh helper timed out after 105s.'
                         }
                         $outStr = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
                         $errStr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
@@ -1668,7 +1724,8 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
                     }
                 }
 
-                Assert-BrowserPreflightResultValid -WdRes $wdRes
+                $preflightDurationMs = Get-ObjProp -Obj $wdRes -Name 'DurationMs'
+                Assert-BrowserPreflightResultValid -WdRes $wdRes -Attempt 1
             }
 
             $orphans = @(Get-Process -Name 'msedgedriver', 'msedge' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $verifiedSessionId })
@@ -1699,12 +1756,14 @@ if (`$errText.Length -gt 65536) { `$errText = `$errText.Substring(0, 65536) }
         }
 
         return [pscustomobject]@{
-            Action           = 'Start'
-            BatchId          = $BatchId
-            TaskName         = $script:TaskName
-            SessionId        = $verifiedSessionId
-            InputDesktopName = $verifiedDesktop
-            PreflightPassed  = $true
+            Action              = 'Start'
+            BatchId             = $BatchId
+            TaskName            = $script:TaskName
+            SessionId           = $verifiedSessionId
+            InputDesktopName    = $verifiedDesktop
+            PreflightPassed     = $true
+            PreflightAttempts   = $preflightAttempts
+            PreflightDurationMs = $preflightDurationMs
         }
     }
 

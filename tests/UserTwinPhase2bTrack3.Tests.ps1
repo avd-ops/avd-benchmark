@@ -321,6 +321,7 @@ Describe 'Invoke-AvdUserTwinSession1.ps1 Lifecycle & Security Guards' {
 
         $startRes.SessionId | Should -Be 2
         $startRes.PreflightPassed | Should -BeTrue
+        $startRes.PreflightAttempts | Should -Be 1
         $seen.TaskStarted | Should -BeTrue
         ($seen.PreflightArgs -join ' ') | Should -Match 'https://mock\.internal\.example\.com/'
     }
@@ -759,15 +760,49 @@ $json = $rep | ConvertTo-Json -Depth 6
         } | Should -Throw '*HandlerCrashed*'
     }
 
-    It 'dispatches Session 0 BrowserEdge preflight via interactive limited Session 1 scheduled task with <60s timeout and finally cleanup' {
+    It 'dispatches Session 0 BrowserEdge preflight via interactive limited Session 1 scheduled task with cold-start settle and retry' {
         $sess1Text = Get-Content -LiteralPath $script:Session1Script -Raw
+        $sess1Text | Should -Match 'Wait-Session1ShellReady'
         $sess1Text | Should -Match 'AvdBm-UserTwin-Preflight-\$BatchId'
         $sess1Text | Should -Match '-LogonType Interactive -RunLevel Limited'
-        $sess1Text | Should -Match '-TimeoutSeconds 45'
+        $sess1Text | Should -Match '-TimeoutSeconds 90'
+        $sess1Text | Should -Not -Match '-TimeoutSeconds 45'
         $sess1Text | Should -Not -Match '-TimeoutSeconds 60'
+        $sess1Text | Should -Match 'New-TimeSpan -Seconds 150'
+        $sess1Text | Should -Match '\$maxPreflightAttempts = 2'
         $sess1Text | Should -Match "Read-UntrustedUserFileSafe -Path \`$preOutPath -Label 'PreflightResultJson'"
-        $sess1Text | Should -Match 'Assert-BrowserPreflightResultValid -WdRes \$wdRes -RequireSession1'
+        $sess1Text | Should -Match 'Assert-BrowserPreflightResultValid -WdRes \$wdRes -RequireSession1 -Attempt \$preflightAttempts'
         $sess1Text | Should -Match 'Unregister-ScheduledTask -TaskName \$preTaskName'
+    }
+
+    It 'includes Attempt and DurationMs when Session 1 Start preflight fails with non-zero exit code' {
+        if (-not $IsWindows) {
+            Set-ItResult -Skipped -Because 'Windows csc.exe stub execution required'
+            return
+        }
+        $cscPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path -LiteralPath $cscPath -PathType Leaf)) {
+            Set-ItResult -Skipped -Because 'csc.exe is required to compile stub ghosts.exe on Windows'
+            return
+        }
+
+        $instFail = Join-Path $TestDrive 'pf-exit-inst'
+        New-Item -ItemType Directory -Path (Join-Path $instFail 'scripts\twin'), (Join-Path $instFail 'twin') -Force | Out-Null
+        Copy-Item -LiteralPath $script:TwinModule -Destination (Join-Path $instFail 'scripts\twin\AvdUserTwin.psm1') -Force
+        $csFail = Join-Path $TestDrive 'stub_fail.cs'
+        $exeFail = Join-Path $instFail 'twin\ghosts.exe'
+        Set-Content -LiteralPath $csFail -Value 'class P { static int Main() { System.Console.Error.WriteLine("stub-exit-err"); return 7; } }' -Encoding ascii
+        & $cscPath /nologo /target:exe "/out:$exeFail" $csFail | Out-Null
+        $LASTEXITCODE | Should -Be 0
+
+        {
+            & $script:Session1Script `
+                -Action Start `
+                -BatchId 'b-pf-exit' `
+                -InstallRoot $instFail `
+                -SessionValidator { param($u) return @{ SessionId = 2; InputDesktopName = 'Default'; Username = $u } } `
+                -TaskOperator { param($op, $spec) }
+        } | Should -Throw '*Attempt=1*ExitCode=7*DurationMs=*'
     }
 
     It 'marks BrowserEdge OneShot step failed when exit code is 0 with empty results or HandlerCrashed stderr' {
