@@ -1,5 +1,0 @@
-# Generated test reports and local benchmark output
-testResults.xml
-out/
-*.zip
-__pycache__/
